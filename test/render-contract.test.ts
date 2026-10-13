@@ -210,7 +210,7 @@ test("timeline renderers are available before transformers can replace native ro
 });
 
 test("image user messages contain their controls and shrink within the timeline", () => {
-  const wideFrameSource = String(readFileSync(path.resolve("client/wide-frame.ts")));
+  const wideFrameSource = String(readFileSync(path.resolve("client/host-cards.ts")));
   assert.match(wideFrameSource, /const USER_CARD_IMAGE_OVERLAP = 6/);
   assert.match(wideFrameSource, /const USER_CARD_TEXT_VERTICAL_PADDING = 5/);
   assert.match(wideFrameSource, /const USER_CARD_CONTROLS_BOTTOM_PADDING = 8/);
@@ -254,19 +254,18 @@ test("image user messages contain their controls and shrink within the timeline"
   assert.doesNotMatch(wideFrameSource, /insertBefore\(imageRow/);
 });
 
-test("timeline rows use scoped agent state and an imperatively elected wide-frame controller", () => {
+test("timeline rows use scoped agent state and shared host-card styling", () => {
   const timelineSource = String(readFileSync(path.resolve("client/timeline.tsx")));
-  const controllerSource = String(readFileSync(path.resolve("client/wide-frame-controller.tsx")));
-  const settingsSource = String(readFileSync(path.resolve("client/wide-frame-settings.tsx")));
+  const controllerSource = String(readFileSync(path.resolve("client/host-card-controller.tsx")));
   const entrySource = String(readFileSync(path.resolve("client/plugin-entry.tsx")));
   assert.ok(!timelineSource.includes("useSettings("));
   assert.ok(!timelineSource.includes("(agent) => agent)"));
   assert.match(timelineSource, /turnFinalScopeKey\(host\.id, agentId\)/);
   assert.match(timelineSource, /subscribeTurnIndex\(turnScopeId, listener\)/);
-  assert.doesNotMatch(timelineSource, /useWideFrameControllerOwner/);
-  assert.match(timelineSource, /<WideFrameController[\s\S]{0,180}anchorRef=\{wideFrameAnchor\}/);
+  assert.doesNotMatch(timelineSource, /useHostCardControllerOwner/);
+  assert.match(timelineSource, /<HostCardController[\s\S]{0,180}anchorRef=\{hostCardAnchor\}/);
   assert.ok(
-    timelineSource.indexOf("<FinalCardShell") < timelineSource.indexOf("<WideFrameController"),
+    timelineSource.indexOf("<FinalCardShell") < timelineSource.indexOf("<HostCardController"),
     "the anchor-bearing card mounts before its imperative controller",
   );
   assert.match(controllerSource, /registerWideFrameOwner\(root, host\.id, \(active\) =>/);
@@ -274,17 +273,12 @@ test("timeline rows use scoped agent state and an imperatively elected wide-fram
     controllerSource,
     /anchorRef\?\.subscribe\?\.\(\(anchor\) => \{[\s\S]{0,100}owner\.setRoot\(timelineRootFor\(anchor\)\)/,
   );
-  assert.match(controllerSource, /configureWideFrameLease\([\s\S]{0,180}value\.host\.id/);
+  assert.match(controllerSource, /configureHostCardLease\([\s\S]{0,180}value\.host\.id/);
   assert.match(controllerSource, /\n\s+anchorRef,\n/);
-  assert.match(timelineSource, /rootRef=\{wideFrameAnchor\.attach\}/);
-  assert.match(timelineSource, /anchorRef=\{wideFrameAnchor\}/);
-  assert.match(settingsSource, /configureWideFrameLease\([\s\S]{0,100}host\.id/);
-  assert.doesNotMatch(settingsSource, /configureWideFrameLease\([\s\S]{0,100}\bnull,/);
-  assert.match(controllerSource, /value\.settings\.status !== "ready"/);
-  assert.match(entrySource, /const wideFrameLease = retainWideFrameLease\(\)/);
-  assert.match(entrySource, /return async \(\) => \{[\s\S]{0,240}releaseWideFrameLease\(wideFrameLease\)/);
-  assert.match(entrySource, /const removeSettingsScreen = client\.addSettingsScreen/);
-  assert.match(entrySource, /removeSettingsScreen\(\)/);
+  assert.match(timelineSource, /rootRef=\{hostCardAnchor\.attach\}/);
+  assert.match(timelineSource, /anchorRef=\{hostCardAnchor\}/);
+  assert.match(entrySource, /const hostCardLease = retainHostCardLease\(\)/);
+  assert.match(entrySource, /return async \(\) => \{[\s\S]{0,240}releaseHostCardLease\(hostCardLease\)/);
 });
 
 test("turn finality subscriptions and fragment mounts run before paint", () => {
@@ -297,13 +291,14 @@ test("turn finality subscriptions and fragment mounts run before paint", () => {
   assert.match(assistant, /useLayoutEffect\(\(\) => \{[\s\S]{0,240}mountTurnFinalFragment/);
 });
 
-test("wide-frame ownership is elected before the browser can paint", () => {
-  const controllerSource = String(readFileSync(path.resolve("client/wide-frame-controller.tsx")));
+test("host-card ownership is elected before the browser can paint", () => {
+  const controllerSource = String(readFileSync(path.resolve("client/host-card-controller.tsx")));
   const controller = controllerSource.slice(
-    controllerSource.indexOf("export function WideFrameController"),
+    controllerSource.indexOf("export function HostCardController"),
   );
-  assert.match(controller, /useLayoutEffect\(\(\) => \{[\s\S]{0,240}registerWideFrameOwner/);
-  assert.doesNotMatch(controller, /useEffect\(\(\) => \{[\s\S]{0,240}registerWideFrameOwner/);
+  const registration = controller.slice(controller.indexOf("useLayoutEffect"), controller.indexOf("// Theme updates"));
+  assert.match(registration, /^useLayoutEffect\([\s\S]*const owner = registerWideFrameOwner/);
+  assert.doesNotMatch(registration, /useEffect\(/);
 });
 
 test("assistant renderers never suppress host timeline rows", () => {
@@ -336,7 +331,7 @@ test("local markdown images load bounded thumbnails and full images stay explici
 });
 
 test("compact remote markdown images wait for explicit interaction", () => {
-  assert.match(gallerySource, /const \[enabled, setEnabled\] = useState\(!compact\)/);
+  assert.match(gallerySource, /const \[enabled, setEnabled\] = useState\(!compact \|\| viewerOnly\)/);
   assert.match(gallerySource, /const uri = remoteError \? null : target/);
   assert.match(gallerySource, /enabled \? image\.url : null/);
   assert.match(gallerySource, /onLoad=\{\(\) => setEnabled\(true\)\}/);

@@ -11,40 +11,39 @@ import { registerPills } from "./pills";
 import { registerTimeline } from "./timeline";
 import { disposeTurnIndexes } from "./turn-final-store";
 import { disposeImagePreviews } from "./image-preview-store";
+import { disposeUserImages } from "./user-image-store";
 import { clearMarkdownCache } from "./markdown-compile";
 import {
-  releaseWideFrameLease,
-  retainWideFrameLease,
-} from "./wide-frame";
+  releaseHostCardLease,
+  retainHostCardLease,
+} from "./host-cards";
 import {
   releaseUserCardStyles,
   retainUserCardStyles,
 } from "./user-card-styles";
-import { WideFrameSettingsScreen } from "./wide-frame-settings";
 
 export default function contribute(client: PluginClientContext) {
   // A new bundle is ready before the previous instance finishes cleanup.
-  // Cancel its delayed DOM rollback so the host never paints the default
-  // timeline between two healthy plugin instances.
-  const wideFrameLease = retainWideFrameLease();
+  // Cancel its delayed card rollback while the replacement takes ownership.
+  const hostCardLease = retainHostCardLease();
   try {
-    return registerContributions(client, wideFrameLease);
+    return registerContributions(client, hostCardLease);
   } catch (error) {
     // Setup failures never return a PluginCleanup to the host. Release the
     // lease here so a broken replacement cannot preserve stale DOM forever.
-    releaseWideFrameLease(wideFrameLease);
+    releaseHostCardLease(hostCardLease);
     throw error;
   }
 }
 
 function registerContributions(
   client: PluginClientContext,
-  wideFrameLease: ReturnType<typeof retainWideFrameLease>,
+  hostCardLease: ReturnType<typeof retainHostCardLease>,
 ): PluginCleanup {
   // Timeline replacement is the only startup-critical contribution. Register
   // it before panels and background synchronization to shorten the native-to-
   // plugin render gap owned by this bundle.
-  const removeTimeline = registerTimeline(client, wideFrameLease);
+  const removeTimeline = registerTimeline(client, hostCardLease);
   const userCardStyles = retainUserCardStyles();
   // The panel tab title is read live from the plugin registry, so panels
   // can be re-registered with a new title and open tabs update at once.
@@ -60,15 +59,6 @@ function registerContributions(
     });
   }
   setPanelTitle("Review summary");
-
-  const removeSettingsScreen = client.addSettingsScreen({
-    id: "wide-frame",
-    title: "Feature flags",
-    icon: "ToggleRight",
-    Component: (props) => (
-      <WideFrameSettingsScreen {...props} wideFrameLease={wideFrameLease} />
-    ),
-  });
 
   // --- File preview tabs -------------------------------------------------
   // Each opened file gets its own panel: a unique id with the file's name
@@ -135,16 +125,16 @@ function registerContributions(
 
   const removePills = registerPills(client);
   return async () => {
-    // Wide-frame is host-scoped rather than owned by a virtualized timeline
+    // Card decoration is host-scoped rather than owned by a virtualized timeline
     // row, so the plugin entrypoint is its final lifecycle boundary.
-    releaseWideFrameLease(wideFrameLease);
+    releaseHostCardLease(hostCardLease);
     releaseUserCardStyles(userCardStyles);
     removeTimeline();
     disposeTurnIndexes();
     disposeImagePreviews();
+    disposeUserImages();
     clearMarkdownCache();
     unregisterFileTabOpener();
-    removeSettingsScreen();
     panelRegistration?.();
     panelRegistration = null;
     for (const [id, remove] of previewPanels) {

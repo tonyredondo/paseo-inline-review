@@ -348,10 +348,23 @@ export type SentReviewData = z.output<typeof sentReviewSchema>;
 /** Data for the plugin-owned native card replacing a plain user message. */
 export const userMessageCardSchema = z.object({
   messageId: z.string().nullable(),
+  clientMessageId: z.string().optional(),
   text: z.string(),
 });
 
 export type UserMessageCardData = z.output<typeof userMessageCardSchema>;
+
+/** Resolve user attachments on the owning daemon; no client-supplied file path. */
+export const userImagesRpc = defineRpc({
+  name: "review.user-images",
+  input: z.object({ agentId: z.string(), messageId: z.string().nullable(), text: z.string(), timestamp: z.number().finite() }),
+  output: z.object({
+    status: z.enum(["ready", "unsupported", "pending", "unavailable", "ambiguous", "error"]),
+    images: z.array(z.object({ path: z.string(), alt: z.string() })).max(20),
+    error: z.string().optional(),
+  }),
+});
+export type UserImageResult = z.output<typeof userImagesRpc.output>;
 
 /**
  * Newer clients may attach host-owned media metadata to a user timeline item

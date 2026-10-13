@@ -1,16 +1,18 @@
 import type { PluginHostProps } from "@getpaseo/plugin/client";
-import { useSettings } from "@getpaseo/plugin/client";
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useAgent, useRpc } from "@getpaseo/plugin/client";
+import { useLayoutEffect, useRef, useState } from "react";
+import { localImagePreviewRpc, userImagesRpc, type UserImageResult } from "../shared/review";
+import { createDesktopUserImages } from "./desktop-user-images";
+import { ImageGallery } from "./image-gallery";
 import {
-  configureWideFrameLease,
-  type WideFrameAnchorRef,
+  configureHostCardLease,
+  type HostCardAnchorRef,
   type WideFrameLease,
-} from "./wide-frame";
+} from "./host-cards";
 import {
   registerWideFrameOwner,
   type WideFrameOwnerCandidate,
 } from "./wide-frame-owner";
-import { wideFrameSettings } from "../shared/wide-frame-settings";
 
 type TimelineRoot = (NonNullable<WideFrameOwnerCandidate["root"]> & {
   parentElement?: TimelineRoot;
@@ -28,40 +30,39 @@ function timelineRootFor(anchor: unknown): TimelineRoot {
 }
 
 /** Registers one row as a candidate; the global registry applies only its elected owner. */
-export function WideFrameController({
+export function HostCardController({
   theme,
   layout,
   host,
-  wideFrameLease,
+  hostCardLease,
   anchorRef,
+  agentId,
 }: Pick<PluginHostProps, "theme" | "layout" | "host"> & {
-  wideFrameLease: WideFrameLease;
-  anchorRef?: WideFrameAnchorRef;
+  hostCardLease: WideFrameLease;
+  anchorRef?: HostCardAnchorRef;
+  agentId: string;
 }) {
-  const settings = useSettings(wideFrameSettings);
-  const enabled = settings.status === "ready" ? settings.values.wideFrame : null;
-  const retried = useRef(false);
+  const load = useRpc(userImagesRpc);
+  const loadPreview = useRpc(localImagePreviewRpc);
+  const provider = useAgent(agentId, agent => agent?.provider ?? null);
+  const [opened, setOpened] = useState<{ images: UserImageResult["images"]; index: number } | null>(null);
   const registration = useRef<ReturnType<typeof registerWideFrameOwner> | null>(null);
-  const current = useRef({ settings, theme, layout, host });
-  current.current = { settings, theme, layout, host };
-
-  useEffect(() => {
-    if (settings.status !== "ready" && settings.status !== "loading" && !retried.current) {
-      retried.current = true;
-      void settings.reload();
-    }
-  }, [settings]);
+  const current = useRef({ theme, layout, host });
+  current.current = { theme, layout, host };
 
   useLayoutEffect(() => {
     const root = timelineRootFor(anchorRef?.current);
+    const media = layout.platform === "web" && provider === "codex" ? createDesktopUserImages({
+      hostId: host.id, agentId, load, loadPreview, open: (images, index) => setOpened({ images, index }), border: theme.colors.border, surface: theme.colors.surface0,
+    }) : null;
     const owner = registerWideFrameOwner(root, host.id, (active) => {
+      media?.setRoot(active ? timelineRootFor(anchorRef?.current) : null);
       if (!active) return;
       const value = current.current;
-      if (value.layout.platform !== "web" || value.settings.status !== "ready") return;
-      configureWideFrameLease(
-        wideFrameLease,
+      if (value.layout.platform !== "web") return;
+      configureHostCardLease(
+        hostCardLease,
         value.host.id,
-        value.settings.values.wideFrame,
         {
           accent: value.theme.colors.accent ?? value.theme.colors.foreground,
           raised: value.theme.colors.surface2,
@@ -78,16 +79,15 @@ export function WideFrameController({
       unsubscribeAnchor?.();
       if (registration.current === owner) registration.current = null;
       owner.release();
+      media?.dispose();
     };
-  }, [anchorRef, wideFrameLease]);
+  }, [anchorRef, hostCardLease, provider, agentId, host.id, load, loadPreview, layout.platform]);
 
-  // Settings and theme updates do not change the registered candidate. Ask
+  // Theme updates do not change the registered candidate. Ask
   // the registry to reapply the elected owner's latest snapshot instead.
   useLayoutEffect(() => {
     registration.current?.reconcile();
   }, [
-    settings.status,
-    enabled,
     host.id,
     layout.platform,
     theme.colors.accent,
@@ -96,5 +96,5 @@ export function WideFrameController({
     theme.colors.border,
   ]);
 
-  return null;
+  return opened ? <ImageGallery key={`${opened.images[opened.index]?.path}:${opened.index}`} images={opened.images.map(image => ({ type: "image", url: image.path, alt: image.alt }))} theme={theme} compact={layout.compact} resolveFile={href => ({ path: href })} viewerOnly initialIndex={opened.index} onViewerClose={() => setOpened(null)} /> : null;
 }

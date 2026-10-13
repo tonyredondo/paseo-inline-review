@@ -33,6 +33,8 @@ import {
   reviewItemSchema,
   sentReviewSchema,
   userMessageCardSchema,
+  userImagesRpc,
+  type UserImageResult,
   userMessageHasHostAttachments,
   findReviewCommentParagraphIndex,
   locateCodeLineAnchor,
@@ -63,14 +65,16 @@ import {
 } from "./review-store";
 import { FileCodeBlock, MarkdownText } from "./markdown";
 import { FullImage } from "./image-gallery";
+import { retainUserImages } from "./user-image-store";
+import { UserImageAttachments } from "./user-image-attachments";
 import type { FullImageLoader } from "./image-preview-store";
 import { downloadLocalFileProgressively, formatFileSize } from "./file-download";
 import { createStableReferenceDefinitions } from "./markdown-stream";
 import { createStableParagraphs } from "./paragraph-stream";
 import { createStreamingTextCoalescer } from "./stream-text";
 import { DownloadCancelledError } from "./web";
-import { WideFrameController } from "./wide-frame-controller";
-import type { WideFrameAnchorRef, WideFrameLease } from "./wide-frame";
+import { HostCardController } from "./host-card-controller";
+import type { HostCardAnchorRef, WideFrameLease } from "./host-cards";
 import { isReviewTargetAtPath } from "../shared/review-target";
 import { finalCardHoverStore } from "./final-card-hover";
 
@@ -172,11 +176,11 @@ function useMessageComments(agentId: string, data: ReviewItemData, sourceKey: st
 
 let nextMessageSourceKey = 1;
 
-type LiveWideFrameAnchorRef = WideFrameAnchorRef & {
+type LiveHostCardAnchorRef = HostCardAnchorRef & {
   attach(node: View | null): void;
 };
 
-function createLiveWideFrameAnchorRef(): LiveWideFrameAnchorRef {
+function createLiveHostCardAnchorRef(): LiveHostCardAnchorRef {
   let current: View | null = null;
   const listeners = new Set<(anchor: unknown) => void>();
   return {
@@ -849,8 +853,19 @@ function UserMessageCard({
   timestamp,
   theme,
   layout,
+  host,
+  agentId,
 }: PluginTimelineItemProps<UserMessageCardData>) {
   const toast = useToast();
+  const loadImages = useRpc(userImagesRpc);
+  const provider = useAgent(agentId, agent => agent?.provider ?? null);
+  const imageIdentity = JSON.stringify([host.id, agentId, item.data.messageId, item.data.text, timestamp.getTime()]);
+  const [media, setMedia] = useState<{ identity: string; result: UserImageResult } | null>(null);
+  useEffect(() => {
+    if (provider !== "codex") return;
+    return retainUserImages(host.id, { agentId, messageId: item.data.messageId, text: item.data.text, timestamp: timestamp.getTime() }, loadImages, result => setMedia({ identity: imageIdentity, result }));
+  }, [provider, host.id, agentId, imageIdentity, item.data.messageId, item.data.text, timestamp, loadImages]);
+  const images = media?.identity === imageIdentity ? media.result.images : [];
   const [copied, setCopied] = useState(false);
   const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mounted = useRef(true);
@@ -901,18 +916,18 @@ function UserMessageCard({
         textAlign: "right",
       } as const,
       footer: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 } as const,
-      copy: { minHeight: 32, minWidth: 44, paddingHorizontal: 4, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6 } as const,
+      copy: { minHeight: 32, minWidth: 18, alignItems: "center", justifyContent: "center" } as const,
     }),
     [theme],
   );
   return (
     <View testID="inline-review-user-message" style={styles.root}>
+      {images.length > 0 ? <UserImageAttachments images={images} theme={theme} compact={layout.compact} /> : null}
       <MarkdownText text={item.data.text} theme={theme} compact={layout.compact} />
       <View style={styles.footer}>
         <Text style={styles.time}>{timestampLabel(timestamp)}</Text>
-        <Pressable accessibilityRole="button" accessibilityLabel="Copy user message" onPress={() => void copy()} style={styles.copy}>
+        <Pressable accessibilityRole="button" accessibilityLabel={copied ? "User message copied" : "Copy user message"} accessibilityLiveRegion="polite" hitSlop={13} onPress={() => void copy()} style={styles.copy}>
           <Icon name={copied ? "Check" : "Copy"} size={14} color={copied ? theme.colors.accent : theme.colors.foregroundMuted} />
-          <Text accessibilityLiveRegion="polite" style={{ color: copied ? theme.colors.accent : theme.colors.foregroundMuted, fontSize: 12 }}>{copied ? "Copied" : "Copy"}</Text>
         </Pressable>
       </View>
     </View>
@@ -1062,8 +1077,8 @@ function ReviewAssistantMessage({
   timestamp,
   theme,
   layout,
-  wideFrameLease,
-}: PluginTimelineItemProps<ReviewItemData> & { wideFrameLease: WideFrameLease }) {
+  hostCardLease,
+}: PluginTimelineItemProps<ReviewItemData> & { hostCardLease: WideFrameLease }) {
   const data = item.data;
   const turnScopeId = turnFinalScopeKey(host.id, agentId);
   const sourceKeyRef = useRef<string | null>(null);
@@ -1126,11 +1141,11 @@ function ReviewAssistantMessage({
     filePreviewRequest.current += 1;
     setFilePreview(null);
   }, []);
-  const wideFrameAnchorRef = useRef<LiveWideFrameAnchorRef | null>(null);
-  if (!wideFrameAnchorRef.current) {
-    wideFrameAnchorRef.current = createLiveWideFrameAnchorRef();
+  const hostCardAnchorRef = useRef<LiveHostCardAnchorRef | null>(null);
+  if (!hostCardAnchorRef.current) {
+    hostCardAnchorRef.current = createLiveHostCardAnchorRef();
   }
-  const wideFrameAnchor = wideFrameAnchorRef.current;
+  const hostCardAnchor = hostCardAnchorRef.current;
   // Host-maintained state updates when the agent snapshot arrives or its cwd changes.
   const agentSnapshot = useAgent(agentId, (agent) => agent
     ? { workspaceId: agent.workspaceId, cwd: agent.cwd, status: agent.status }
@@ -1536,7 +1551,7 @@ function ReviewAssistantMessage({
   return (
     <>
       <FinalCardShell
-        rootRef={wideFrameAnchor.attach}
+        rootRef={hostCardAnchor.attach}
         style={styles.root}
         timestamp={timestamp}
         text={finalCardText}
@@ -1665,28 +1680,22 @@ function ReviewAssistantMessage({
         </Modal>
       )}
       </FinalCardShell>
-      <WideFrameController
+      <HostCardController
         theme={theme}
         layout={layout}
         host={host}
-        wideFrameLease={wideFrameLease}
-        anchorRef={wideFrameAnchor}
+        hostCardLease={hostCardLease}
+        anchorRef={hostCardAnchor}
+        agentId={agentId}
       />
 </>
   );
 }
 
-/**
- * Registers the optional web-only wide reading frame.
- * Every host element capped at MAX_CONTENT_WIDTH (820px) — stream items,
- * tool calls, user messages, the composer — is re-capped inline to the
- * timeline pane width minus breathing room, so the conversation uses the
- * available space and stays aligned. Re-applied on a timer to catch new
- * items.
- */
+/** Registers review renderers before claiming source messages from the host. */
 export function registerTimeline(
   client: PluginClientContext,
-  wideFrameLease: WideFrameLease,
+  hostCardLease: WideFrameLease,
 ): () => void {
   const cleanups: Array<() => void> = [];
   // Make every renderer available before a transformer can replace a native
@@ -1697,7 +1706,7 @@ export function registerTimeline(
     version: 1,
     schema: reviewItemSchema,
     Component: (props) => (
-      <ReviewAssistantMessage {...props} wideFrameLease={wideFrameLease} />
+      <ReviewAssistantMessage {...props} hostCardLease={hostCardLease} />
     ),
   }));
   cleanups.push(client.addTimelineRenderer({
@@ -1773,7 +1782,7 @@ export function registerTimeline(
             type: "plugin",
             kind: "user-message-card",
             version: 1,
-            data: { messageId: item.messageId ?? null, text: item.text },
+            data: { messageId: item.messageId ?? null, ...(item.clientMessageId ? { clientMessageId: item.clientMessageId } : {}), text: item.text },
           },
         ],
       };

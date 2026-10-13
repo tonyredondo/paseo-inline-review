@@ -1,23 +1,11 @@
-/**
- * EXPERIMENT-turned-feature: widen the host reading frame so the timeline
- * uses the available window width (tool calls, user messages, plugin items)
- * with breathing room, instead of the fixed 820px column.
- *
- * Desktop (web) only: re-caps every matching element in the active timeline
- * to the pane width; a MutationObserver keeps freshly mounted elements
- * covered in the same frame. Native platforms (iPad) keep the
- * host's 820px column — the DOM pass is unreachable there.
- * The user flag lives in plugin settings (host scope) as wideFrame.
- */
+/** Refines host user cards; Paseo 0.11 owns content width and row spacing. */
 import { Platform } from "react-native";
 import { parseInline, type InlineToken } from "../shared/markdown-parse";
-import { wideFrameSettings } from "../shared/wide-frame-settings";
 import { createAdaptiveSweep } from "./adaptive-sweep";
 import { updateUserCardStyles } from "./user-card-styles";
 import {
   classifyWideFrameMutations,
   lowestCommonAncestor,
-  pruneDisconnectedNodes,
   type WideFrameMutation,
 } from "./wide-frame-mutations";
 import {
@@ -29,17 +17,16 @@ import {
   type WideFrameLease,
 } from "./wide-frame-lease";
 
-export { wideFrameSettings };
 export { WIDE_FRAME_CLEANUP_GRACE_MS };
 export type { WideFrameLease };
 
-export interface WideFrameColors {
+export interface HostCardColors {
   accent?: string;
   raised?: string;
   border?: string;
 }
 
-export interface WideFrameAnchorRef {
+export interface HostCardAnchorRef {
   readonly current: unknown;
   subscribe?(listener: (anchor: unknown) => void): () => void;
 }
@@ -69,7 +56,6 @@ type WDoc = {
 };
 type WWin = {
   getComputedStyle(el: WNode): { maxWidth: string };
-  innerWidth?: number;
   requestAnimationFrame(cb: () => void): number;
   cancelAnimationFrame?(id: number): void;
   MutationObserver?: new (cb: (mutations: unknown) => void) => {
@@ -83,7 +69,6 @@ type WWin = {
   removeEventListener(type: string, listener: () => void): void;
 };
 
-const BREATHING = 160; // 80px of air per side
 const USER_CARD_IMAGE_OVERLAP = 6;
 const USER_CARD_TEXT_VERTICAL_PADDING = 5;
 const USER_CARD_CONTROLS_BOTTOM_PADDING = 8;
@@ -527,42 +512,11 @@ function styleUserMessages(root: WDoc | WNode, win: WWin, doc: WDoc): void {
   }
 }
 
-/**
- * Tightens the gap under the collapsed tool-call row ("Ran N commands"):
- * the host wrapper carries a 16px bottom margin.
- */
-function tightenToolCallRows(root: WDoc | WNode): void {
-  const badges = queryWithin(root, '[data-testid="tool-call-group"]');
-  for (const badge of Array.from(badges)) {
-    const parent = badge.parentElement;
-    if (parent) {
-      parent.style.marginBottom = "6px";
-      // Hug the paragraph ABOVE: cancel the previous message's bottom
-      // padding + outer margin (host adds ~16px below each message).
-      parent.style.marginTop = "-18px";
-      parent.dataset.inlineReviewTight = "1";
-    }
-  }
-}
-
-function loosenToolCallRows(doc: WDoc): void {
-  const nodes = doc.querySelectorAll('[data-inline-review-tight="1"]');
-  for (const el of Array.from(nodes)) {
-    el.style.marginBottom = "";
-    el.style.marginTop = "";
-    el.dataset.inlineReviewTight = "";
-  }
-}
-
-/**
- * Turn separator: a full-width hairline right before each user message —
- * the marker that the agent's turn above it has ended. Skips the first
- * message of the thread (nothing to separate there). Re-inserted each
- * pass; host re-renders may remove it.
- */
+/** Restore only rows decorated by this plugin, preserving other host styles. */
 function unstyleUserMessages(doc: WDoc): void {
   const nodes = doc.querySelectorAll('[data-testid="user-message"]');
   for (const el of Array.from(nodes)) {
+    if (el.dataset.inlineReviewUser !== "1") continue;
     const rootEl = el as unknown as { querySelectorAll(selector: string): ArrayLike<WNode> };
     el.style.borderRadius = "";
     el.style.borderLeftWidth = "";
@@ -661,24 +615,25 @@ function unstyleUserMessages(doc: WDoc): void {
   }
 }
 
-type WideFrameRuntimeState = {
+type HostCardRuntimeState = {
   stop: (() => void) | null;
   restore: (() => void) | null;
   document: WDoc | null;
-  refresh: ((colors: WideFrameColors | undefined, wideningEnabled: boolean) => void) | null;
+  refresh: ((colors: HostCardColors | undefined) => void) | null;
   owner: WideFrameLease | symbol | null;
   hostId: string | null;
   scope: WNode | WDoc | null;
 };
 type RuntimeHost = typeof globalThis & { [key: symbol]: unknown };
 
+// Keep the pre-0.11 key so reload can stop an older width controller safely.
 const RUNTIME_STATE = Symbol.for("paseo.inline-review.wide-frame-runtime.v1");
 const UNLEASED_RUNTIME_OWNER = Symbol("inline-review-unleased-runtime");
 
-function runtimeState(host = globalThis as RuntimeHost): WideFrameRuntimeState {
-  const existing = host[RUNTIME_STATE] as WideFrameRuntimeState | undefined;
+function runtimeState(host = globalThis as RuntimeHost): HostCardRuntimeState {
+  const existing = host[RUNTIME_STATE] as HostCardRuntimeState | undefined;
   if (existing) return existing;
-  const created: WideFrameRuntimeState = {
+  const created: HostCardRuntimeState = {
     stop: null,
     restore: null,
     document: null,
@@ -691,7 +646,7 @@ function runtimeState(host = globalThis as RuntimeHost): WideFrameRuntimeState {
   return created;
 }
 
-function applyUserCardColors(colors?: WideFrameColors): void {
+function applyUserCardColors(colors?: HostCardColors): void {
   if (!colors) return;
   if (colors.accent) userCardAccent = colors.accent;
   if (colors.raised) userCardRaised = colors.raised;
@@ -699,31 +654,25 @@ function applyUserCardColors(colors?: WideFrameColors): void {
   updateUserCardStyles(colors);
 }
 
-function timelineScopeFor(
-  anchor: unknown,
-  g: WWin,
-  doc: WDoc,
-): WNode | null {
+function timelineScopeFor(anchor: unknown, doc: WDoc): WNode | null {
   if (!anchor || typeof anchor !== "object") return null;
-  let node: WNode | null = anchor as WNode;
-  let cappedFallback: WNode | null = null;
-  while (node && node !== doc.body) {
-    // Paseo virtualizes timeline items as sibling rows. The first 820px
-    // wrapper belongs only to the anchored row, while agent-chat-scroll is
-    // the common root that also receives later user and assistant rows.
+  for (let node = anchor as WNode | null; node && node !== doc.body; node = node.parentElement) {
     if (node.matches?.('[data-testid="agent-chat-scroll"]')) return node;
-    if (
-      !cappedFallback &&
-      (
-        node.dataset?.inlineReviewWide === "1" ||
-        g.getComputedStyle(node).maxWidth === "820px"
-      )
-    ) {
-      cappedFallback = node.parentElement ?? node;
-    }
-    node = node.parentElement;
   }
-  return cappedFallback;
+  return null;
+}
+
+/** Clear only width and spacing overrides owned by a pre-0.11 plugin bundle. */
+function restoreLegacyLayout(root: WNode | WDoc): void {
+  for (const node of queryWithin(root, '[data-inline-review-wide="1"]')) {
+    node.style.maxWidth = "";
+    delete node.dataset.inlineReviewWide;
+  }
+  for (const node of queryWithin(root, '[data-inline-review-tight="1"]')) {
+    node.style.marginTop = "";
+    node.style.marginBottom = "";
+    delete node.dataset.inlineReviewTight;
+  }
 }
 
 function isWithin(node: WNode, ancestor: WNode | WDoc): boolean {
@@ -738,13 +687,12 @@ function isConnectedTo(node: WNode, root: WNode): boolean {
   return isWithin(node, root);
 }
 
-/** Installs one generation of the web widening pass. */
-function ensureWideFrameRuntime(
+/** Install scoped card refinements without sizing or spacing host rows. */
+function ensureHostCardsRuntime(
   owner: WideFrameLease | symbol,
   hostId: string | null,
-  wideningEnabled: boolean,
-  colors: WideFrameColors | undefined,
-  anchorRef: WideFrameAnchorRef | undefined,
+  colors: HostCardColors | undefined,
+  anchorRef: HostCardAnchorRef | undefined,
   allowDocumentFallback: boolean,
 ): boolean {
   if (Platform.OS !== "web") return false;
@@ -752,36 +700,22 @@ function ensureWideFrameRuntime(
   const doc = g.document;
   if (!doc || typeof g.getComputedStyle !== "function") return false;
   const runtime = runtimeState();
-  const requestedScope = timelineScopeFor(anchorRef?.current, g, doc);
-  const scope: WNode | WDoc | null = requestedScope ?? (allowDocumentFallback ? doc : null);
+  const requestedScope = timelineScopeFor(anchorRef?.current, doc);
+  const scope = requestedScope ?? (allowDocumentFallback ? doc : null);
   if (!scope) {
-    if (
-      runtime.stop &&
-      runtime.owner === owner &&
-      runtime.hostId === hostId &&
-      runtime.refresh
-    ) {
-      runtime.refresh(colors, wideningEnabled);
+    if (runtime.stop && runtime.owner === owner && runtime.hostId === hostId && runtime.refresh) {
+      runtime.refresh(colors);
       return true;
     }
     return false;
   }
-  if (
-    runtime.stop &&
-    runtime.owner === owner &&
-    runtime.document === doc &&
-    runtime.scope === scope &&
-    runtime.refresh
-  ) {
-    runtime.refresh(colors, wideningEnabled);
+  if (runtime.stop && runtime.owner === owner && runtime.document === doc && runtime.scope === scope && runtime.refresh) {
+    runtime.refresh(colors);
     return true;
   }
   if (runtime.stop) {
-    const preserveDom =
-      runtime.document === doc &&
-      runtime.hostId === hostId &&
-      runtime.scope === scope;
-    const restore = stopWideFrameRuntime();
+    const preserveDom = runtime.document === doc && runtime.hostId === hostId && runtime.scope === scope;
+    const restore = stopHostCardRuntime();
     if (!preserveDom) restore?.();
   }
   runtime.document = doc;
@@ -789,389 +723,107 @@ function ensureWideFrameRuntime(
   runtime.hostId = hostId;
   runtime.scope = scope;
   applyUserCardColors(colors);
+  restoreLegacyLayout(scope);
 
-  let timelineRoot = scope;
-  let wideningActive = wideningEnabled;
-  let widthsMayNeedRestore = !wideningEnabled;
-
-  const widened = new Set<WNode>();
-  let paneWidthCache = 0;
-  let lastInnerWidth = -1;
-
-  // Measure the pane ABOVE any element we widened: a widened wrapper is
-  // itself >= 860 wide, so a naive climb treats it as the pane and the next
-  // target shrinks by 80px each pass. Start at the parent and skip widened
-  // ancestors — the real pane containers are never 820-capped.
-  const paneWidthFor = (el: WNode): number => {
-    let node: WNode | null = el.parentElement;
-    while (node) {
-      if (node.dataset.inlineReviewWide !== "1" && node.clientWidth >= 860) break;
-      node = node.parentElement;
-    }
-    return node?.clientWidth ?? 0;
-  };
-
+  let timelineRoot: WNode | WDoc = scope;
   let raf = 0;
-  let scanScope: WNode | WDoc | null = null;
-  let fullSweep = false;
-  let stylePassPending = false;
   let disposed = false;
+  const cleanups: Array<() => void> = [];
+  const markerSelector = '[data-testid="user-message"]';
   let rebindObserverRoot = (): void => {};
-  const markerSelector =
-    '[data-testid="inline-review-root"], [data-testid="inline-review-sent"], [data-testid="user-message"], [data-testid="tool-call-group"]';
-  const markerNeedsRepair = (marker: WNode): boolean => {
-    if (marker.matches?.('[data-testid="user-message"]')) {
-      return marker.dataset.inlineReviewUser !== "1";
-    }
-    if (marker.matches?.('[data-testid="tool-call-group"]')) {
-      return (
-        marker.dataset.inlineReviewTight !== "1" &&
-        marker.parentElement?.dataset.inlineReviewTight !== "1"
-      );
-    }
-    if (!wideningActive) return false;
-    for (let current: WNode | null = marker; current; current = current.parentElement) {
-      if (current.dataset.inlineReviewWide === "1") return false;
-      if (current === doc.body) break;
-    }
-    return true;
+  const apply = (root: WNode | WDoc = timelineRoot): void => {
+    styleUserMessages(root, g, doc);
   };
-  const requestRun = (): void => {
-    if (raf) return;
+  const schedule = (): void => {
+    if (raf || disposed) return;
     raf = g.requestAnimationFrame(() => {
       raf = 0;
-      if (disposed) return;
-      const shouldScan = fullSweep || scanScope !== null;
-      const scope = fullSweep ? timelineRoot : scanScope;
-      const shouldStyle = stylePassPending;
-      scanScope = null;
-      fullSweep = false;
-      stylePassPending = false;
-      if (shouldScan) apply(scope);
-      else if (shouldStyle) applyStylesOnly();
+      if (!disposed) apply();
     });
   };
-  const scheduleStyleOnly = (): void => {
-    stylePassPending = true;
-    requestRun();
-  };
-  const schedule = (scope?: WNode | WDoc): void => {
-    if (scope) {
-      // Merge scopes: a full sweep supersedes incremental ones.
-      if (scanScope === null) scanScope = scope;
-      else if (scope !== scanScope) fullSweep = true;
-    } else {
-      fullSweep = true;
-    }
-    requestRun();
-  };
-
-  const pruneWidened = (): void => {
-    if (doc.body) pruneDisconnectedNodes(widened, doc.body);
-  };
-
-  const restoreWidths = (): void => {
-    if (widened.size === 0 && !widthsMayNeedRestore) return;
-    const owned = new Set([
-      ...widened,
-      ...(widthsMayNeedRestore
-        ? queryWithin(timelineRoot, '[data-inline-review-wide="1"]')
-        : []),
-    ]);
-    for (const el of owned) {
-      el.style.maxWidth = "";
-      el.dataset.inlineReviewWide = "";
-    }
-    widened.clear();
-    paneWidthCache = 0;
-    lastInnerWidth = -1;
-    widthsMayNeedRestore = false;
-  };
-
-  const scanCandidates = (root: WNode | WDoc | null): Set<WNode> => {
-    const scope = root ?? timelineRoot;
-    const candidates = new Set<WNode>();
-    if (root && root !== (doc as unknown as WNode)) candidates.add(root as WNode);
-    const boundary = timelineRoot === (doc as unknown as WDoc)
-      ? doc.body
-      : timelineRoot as WNode;
-    for (const marker of queryWithin(scope, markerSelector)) {
-      for (let current: WNode | null = marker; current; current = current.parentElement) {
-        candidates.add(current);
-        // A marker may be inserted after its capped wrapper. Climb to the
-        // active timeline boundary so that wrapper is discovered without
-        // reading layout for unrelated mutations elsewhere in the app.
-        if (current === boundary || current === doc.body) break;
-      }
-    }
-    return candidates;
-  };
-
-  /** Cheap re-apply of already-computed widening (host re-renders wipe it). */
-  const applyStylesOnly = (): void => {
-    if (!wideningActive) {
-      restoreWidths();
-      return;
-    }
-    pruneWidened();
-    const paneWidth = paneWidthCache;
-    if (paneWidth >= 900) {
-      const target = `${paneWidth - BREATHING}px`;
-      for (const el of widened) {
-        if (el.style.maxWidth !== target) el.style.maxWidth = target;
-      }
-    }
-  };
-
-  const applyWidths = (scope: WNode | WDoc | null = null): boolean => {
-    if (!wideningActive) {
-      restoreWidths();
-      return false;
-    }
-    pruneWidened();
-    // Discover newly mounted 820-capped host elements (tool calls, user
-    // messages, plugin items — everything shares the reading frame).
-    for (const el of scanCandidates(scope)) {
-      // A client bundle replacement can leave our DOM marker in place after
-      // the module-local Set is gone. Adopt that wrapper into this instance;
-      // otherwise old rows keep the previous target while new rows use the
-      // newly measured width and the timeline splits into two columns.
-      if (el.dataset.inlineReviewWide === "1") {
-        widened.add(el);
-        continue;
-      }
-      if (g.getComputedStyle(el).maxWidth === "820px") {
-        el.dataset.inlineReviewWide = "1";
-        widened.add(el);
-      }
-    }
-    if (widened.size === 0) return false;
-    const innerWidth = g.innerWidth ?? -1;
-    if (paneWidthCache === 0) {
-      // First pass: measure the pane BEFORE widening anything (clean chain).
-      const first = widened.values().next().value ?? null;
-      paneWidthCache = first ? paneWidthFor(first) : 0;
-      lastInnerWidth = innerWidth;
-    } else if (innerWidth !== lastInnerWidth && innerWidth > 0) {
-      // Window resized: re-measure once against the (now widened) chain.
-      lastInnerWidth = innerWidth;
-      const first = widened.values().next().value ?? null;
-      paneWidthCache = first ? paneWidthFor(first) : 0;
-    }
-    const paneWidth = paneWidthCache;
-    if (paneWidth < 900) return false; // narrow pane: leave the host frame alone
-    const target = `${paneWidth - BREATHING}px`;
-    for (const el of widened) {
-      if (el.style.maxWidth !== target) el.style.maxWidth = target;
-    }
-    return true;
-  };
-
-  const apply = (scope: WNode | WDoc | null = null): void => {
-    // Widening is intentionally disabled in narrow panes, but card styling is
-    // not: compact layouts still need user messages to match review cards.
-    applyWidths(scope);
-    // User messages: review-card look (re-applied; host re-renders wipe it).
-    const styleRoot = scope ?? timelineRoot;
-    styleUserMessages(styleRoot, g, doc);
-    tightenToolCallRows(styleRoot);
-    rebindObserverRoot();
-  };
-
-  runtime.refresh = (
-    nextColors: WideFrameColors | undefined,
-    nextWideningEnabled: boolean,
-  ): void => {
+  runtime.refresh = (nextColors) => {
     applyUserCardColors(nextColors);
-    if (wideningActive && !nextWideningEnabled) widthsMayNeedRestore = true;
-    wideningActive = nextWideningEnabled;
-    apply(timelineRoot);
+    restoreLegacyLayout(timelineRoot);
+    apply();
   };
-  const observerCbs: Array<() => void> = [];
-  apply(timelineRoot);
-  // Zoom hook: browser/app zoom changes devicePixelRatio (the layout width
-  // in CSS px stays constant). Watch the resolution media query; when it
-  // flips, re-measure and re-apply with the new ratio, then re-arm with it.
-  const withZoom = g as unknown as {
-    devicePixelRatio?: number;
-    matchMedia?: (query: string) => {
-      matches: boolean;
-      addEventListener?: (type: string, cb: () => void) => void;
-      removeEventListener?: (type: string, cb: () => void) => void;
-    };
-  };
-  let removeZoomHook = (): void => {};
-  const installZoomHook = (): void => {
-    removeZoomHook();
-    removeZoomHook = () => {};
-    const dpr = withZoom.devicePixelRatio;
-    if (typeof dpr !== "number" || typeof withZoom.matchMedia !== "function") return;
-    const mql = withZoom.matchMedia(`(resolution: ${dpr}dppx)`);
-    const onChange = (): void => {
-      schedule();
-      installZoomHook(); // re-arm with the new ratio
-    };
-    mql.addEventListener?.("change", onChange);
-    removeZoomHook = () => mql.removeEventListener?.("change", onChange);
-  };
-  installZoomHook();
-  observerCbs.push(() => removeZoomHook());
-  // Push widening in the same frame as host re-renders: no visible
-  // "old width" flash while items mount.
+  apply();
+
   const Observer = g.MutationObserver;
   if (Observer && doc.body) {
     const body = doc.body;
     const adaptiveSweep = createAdaptiveSweep({
       run: () => {
-        pruneWidened();
-        const paneWidth = paneWidthCache;
-        const target = paneWidth >= 900 ? `${paneWidth - BREATHING}px` : "";
-        if (target) {
-          for (const element of widened) {
-            if (element.style.maxWidth !== target) {
-              scheduleStyleOnly();
-              break;
-            }
-          }
-        }
-        const markers = queryWithin(timelineRoot, markerSelector);
-        for (let index = 0; index < markers.length; index += 1) {
-          const marker = markers[index];
-          if (markerNeedsRepair(marker)) schedule(marker);
-        }
+        if (queryWithin(timelineRoot, markerSelector).some(node => node.dataset.inlineReviewUser !== "1")) schedule();
       },
     });
     adaptiveSweep.start();
-    observerCbs.push(() => adaptiveSweep.stop());
+    cleanups.push(() => adaptiveSweep.stop());
     let observedRoot: WNode | null = null;
     let observedParent: WNode | null = null;
-    let observerPaused = false;
-    const observer = new Observer((raw: unknown) => {
-      const mutations = raw as WideFrameMutation[];
-      // React re-renders rewrite the host wrappers' style props and wipe
-      // our inline max-width, snapping items back to the 820px frame until
-      // they are re-widened. Style flips on already-widened elements are
-      // fixed by a targeted sweep; new nodes get a scoped scan.
-      const work = classifyWideFrameMutations<WNode>({
-        mutations,
-        markerSelector,
-        // Paseo first mounts an empty 820px turn wrapper and fills it in a
-        // later commit. Claim it immediately so the observer remains on that
-        // row even before a user-message or plugin marker exists.
-        isScanCandidate: (node) =>
-          wideningActive && g.getComputedStyle(node).maxWidth === "820px",
-      });
-      const timelineConnected =
-        timelineRoot === (doc as unknown as WDoc) ||
-        (doc.body ? isConnectedTo(timelineRoot as WNode, doc.body) : false);
-      let replacementRoot: WNode | null = null;
-      if (!timelineConnected && timelineRoot !== (doc as unknown as WDoc)) {
-        const anchoredRoot = timelineScopeFor(anchorRef?.current, g, doc);
-        if (!anchoredRoot || !doc.body || !isConnectedTo(anchoredRoot, doc.body)) return;
-        replacementRoot = anchoredRoot;
-      }
+    const observer = new Observer((raw) => {
+      if (disposed) return;
+      const work = classifyWideFrameMutations<WNode>({ mutations: raw as WideFrameMutation[], markerSelector });
+      const connected = timelineRoot === doc || isConnectedTo(timelineRoot as WNode, body);
+      const replacementRoot = connected ? null : timelineScopeFor(anchorRef?.current, doc);
+      if (!connected && (!replacementRoot || !isConnectedTo(replacementRoot, body))) return;
       const trustedRoot = replacementRoot ?? timelineRoot;
-      const scopes = trustedRoot === (doc as unknown as WDoc)
-        ? work.scopes
-        : work.scopes.filter((candidate) => isWithin(candidate, trustedRoot));
+      const scopes = trustedRoot === doc ? work.scopes : work.scopes.filter(node => isWithin(node, trustedRoot));
       if (!replacementRoot && !work.repairWidenedStyles && scopes.length === 0) return;
-
-      // Mutation callbacks run before paint. Pause observation while applying
-      // the complete scoped repair so our own CSSOM writes cannot enqueue a
-      // recursive batch, while new host rows never expose a native frame.
+      // Pause our own CSSOM notifications while preserving host React nodes.
       observer.disconnect();
       observedRoot = null;
       observedParent = null;
-      observerPaused = true;
       try {
-        if (work.repairWidenedStyles) applyStylesOnly();
         if (replacementRoot) {
           timelineRoot = replacementRoot;
           runtime.scope = replacementRoot;
+          restoreLegacyLayout(replacementRoot);
+          apply();
+        } else {
+          if (work.repairWidenedStyles) restoreLegacyLayout(timelineRoot);
+          const repairRoot = scopes.length === 1 ? scopes[0] : lowestCommonAncestor(scopes);
+          if (repairRoot) apply(repairRoot);
         }
-        if (scopes.length === 1) {
-          apply(scopes[0]);
-        } else if (scopes.length > 1) {
-          apply(lowestCommonAncestor(scopes));
-        }
-      } finally {
-        observerPaused = false;
-        rebindObserverRoot();
-      }
+      } finally { rebindObserverRoot(); }
     });
-    const observerRootForTimeline = (): WNode => {
-      pruneWidened();
-      const common = lowestCommonAncestor([...widened]);
-      const fallback = timelineRoot === (doc as unknown as WDoc)
-        ? body
-        : timelineRoot as WNode;
-      if (!common || common === body) return fallback;
-      // With only one row mounted, observe its parent so the next sibling is
-      // still delivered without falling back to the document-wide subtree.
-      return common.dataset.inlineReviewWide === "1"
-        ? common.parentElement ?? common
-        : common;
-    };
-    rebindObserverRoot = (): void => {
-      if (observerPaused) return;
-      const nextRoot = observerRootForTimeline();
+    rebindObserverRoot = () => {
+      const nextRoot = timelineRoot === doc ? body : timelineRoot as WNode;
       const nextParent = nextRoot.parentElement;
       if (nextRoot === observedRoot && nextParent === observedParent) return;
       if (observedRoot) observer.disconnect();
       observedRoot = nextRoot;
       observedParent = nextParent;
-      observer.observe(nextRoot, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ["style", "data-testid"],
-      });
-      // A shallow sentinel notices replacement of the complete timeline root
-      // without subscribing to style or descendant churn elsewhere in Paseo.
-      if (nextParent) {
-        observer.observe(nextParent, {
-          childList: true,
-          subtree: false,
-        });
-      }
+      observer.observe(nextRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ["style", "data-testid"] });
+      if (nextParent) observer.observe(nextParent, { childList: true, subtree: false });
     };
     rebindObserverRoot();
-    observerCbs.push(() => observer.disconnect());
+    cleanups.push(() => observer.disconnect());
   }
-  const onResize = (): void => schedule();
-  g.addEventListener("resize", onResize);
-  observerCbs.push(() => g.removeEventListener("resize", onResize));
-
+  g.addEventListener("resize", schedule);
+  cleanups.push(() => g.removeEventListener("resize", schedule));
   runtime.stop = () => {
     if (disposed) return;
     disposed = true;
     if (raf) g.cancelAnimationFrame?.(raf);
     raf = 0;
-    for (const cb of observerCbs) cb();
-    observerCbs.length = 0;
-    widened.clear();
-    scanScope = null;
-    paneWidthCache = 0;
+    for (const cleanup of cleanups) cleanup();
+    cleanups.length = 0;
   };
-  runtime.restore = () => restoreWideFrameDom(doc);
+  runtime.restore = () => restoreHostCardDom(doc);
   return true;
 }
 
 /** Legacy/test entrypoint: intentionally owns the whole document. */
-export function ensureWideFrame(colors?: WideFrameColors): void {
-  ensureWideFrameRuntime(UNLEASED_RUNTIME_OWNER, null, true, colors, undefined, true);
+export function ensureHostCards(colors?: HostCardColors): void {
+  ensureHostCardsRuntime(UNLEASED_RUNTIME_OWNER, null, colors, undefined, true);
 }
 
-function restoreWideFrameDom(doc: WDoc): void {
-  for (const el of Array.from(doc.querySelectorAll('[data-inline-review-wide="1"]'))) {
-    el.style.maxWidth = "";
-    el.dataset.inlineReviewWide = "";
-  }
+function restoreHostCardDom(doc: WDoc): void {
+  restoreLegacyLayout(doc);
   unstyleUserMessages(doc);
-  loosenToolCallRows(doc);
 }
 
-function stopWideFrameRuntime(): (() => void) | null {
+function stopHostCardRuntime(): (() => void) | null {
   const runtime = runtimeState();
   const stop = runtime.stop;
   const restore = runtime.restore;
@@ -1186,61 +838,58 @@ function stopWideFrameRuntime(): (() => void) | null {
   return restore;
 }
 
-function restoreCurrentWideFrameDom(): void {
+function restoreCurrentHostCardDom(): void {
   const g = globalThis as unknown as WWin & { document?: WDoc };
-  if (g.document) restoreWideFrameDom(g.document);
+  if (g.document) restoreHostCardDom(g.document);
 }
 
-function undoWideFrameNow(): void {
-  const restore = stopWideFrameRuntime();
+function undoHostCardsNow(): void {
+  const restore = stopHostCardRuntime();
   if (restore) restore();
-  else restoreCurrentWideFrameDom();
+  else restoreCurrentHostCardDom();
 }
 
 /** Immediately restores every plugin-owned DOM change during full teardown. */
-export function undoWideFrame(): void {
+export function undoHostCards(): void {
   cancelPendingWideFrameCleanup();
-  undoWideFrameNow();
+  undoHostCardsNow();
 }
 
-export function retainWideFrameLease(): WideFrameLease {
+export function retainHostCardLease(): WideFrameLease {
   return acquireWideFrameLease();
 }
 
-export function configureWideFrameLease(
+export function configureHostCardLease(
   lease: WideFrameLease,
   hostId: string,
-  enabled: boolean,
-  colors?: WideFrameColors,
-  anchorRef?: WideFrameAnchorRef,
+  colors?: HostCardColors,
+  anchorRef?: HostCardAnchorRef,
 ): void {
   updateWideFrameLease(lease, {
     hostId,
-    // The lease owns baseline card styling even when width expansion is off.
-    // `enabled` controls only the max-width pass inside the active runtime.
+    // The lease owns card styling only; Paseo owns the content width.
     enabled: true,
-    activate: () => ensureWideFrameRuntime(
+    activate: () => ensureHostCardsRuntime(
       lease,
       hostId,
-      enabled,
       colors,
       anchorRef,
       false,
     ),
-    deactivate: undoWideFrame,
+    deactivate: undoHostCards,
   });
 }
 
 /**
  * Plugin disposal gets a grace period so reload/re-entry can transfer DOM
- * ownership without flashing Paseo's default 820px frame between bundles.
+ * card ownership without flashing native bubbles between bundles.
  */
-export function releaseWideFrameLease(lease: WideFrameLease): void {
-  let restore = restoreCurrentWideFrameDom;
+export function releaseHostCardLease(lease: WideFrameLease): void {
+  let restore = restoreCurrentHostCardDom;
   releaseWideFrameCleanupLease(lease, () => restore(), {
     prepareCleanup: () => {
       if (runtimeState().owner !== lease) return false;
-      restore = stopWideFrameRuntime() ?? restoreCurrentWideFrameDom;
+      restore = stopHostCardRuntime() ?? restoreCurrentHostCardDom;
       return true;
     },
   });

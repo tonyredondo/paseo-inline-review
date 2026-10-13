@@ -13,6 +13,8 @@ const bridge = {
   platform: { OS: "ios" },
   errors: [] as string[],
   copy: (_text: string): Promise<void> => Promise.reject(new Error("Missing fixture")),
+  provider: "claude",
+  loadImages: async (_input: unknown) => ({ status: "ready", images: [{ path: "/daemon/photo.png", alt: "Image" }] }),
 };
 const hostModules: Record<string, string> = {
   react: `export const Fragment='Fragment', memo=fn=>fn, useMemo=fn=>fn(), useCallback=fn=>fn;
@@ -23,7 +25,7 @@ const hostModules: Record<string, string> = {
   "react-native": `export const View='View', Text='Text', Pressable='Pressable', Image='Image', ScrollView='ScrollView', Modal='Modal', SafeAreaView='SafeAreaView', ActivityIndicator='ActivityIndicator';
     export const Platform=__bridge.platform, StyleSheet={hairlineWidth:1,create:v=>v}, PanResponder={create:v=>({panHandlers:v})}, Linking={openURL:()=>{}};`,
   "@getpaseo/plugin": "export const defineRpc=v=>v, defineSettings=v=>v;",
-  "@getpaseo/plugin/client": "export const useRpc=()=>{}, usePaseo=()=>{}, useAgent=()=>{}, useSettings=()=>{};",
+  "@getpaseo/plugin/client": "export const useRpc=contract=>contract.name==='review.user-images'?__bridge.loadImages:()=>{}, usePaseo=()=>{}, useAgent=(_id,selector)=>selector({provider:__bridge.provider}), useSettings=()=>{};",
   "@getpaseo/plugin/client/react-native": `export const copyText=text=>__bridge.copy(text), useToast=()=>({error:message=>__bridge.errors.push(message)});
     export const Icon='Icon', Modal='Modal', TextInput='TextInput', FlatList='FlatList', useRevealedText=text=>text;`,
 };
@@ -60,12 +62,12 @@ class Fixture {
   constructor(text: string, compact = true) {
     bridge.errors = []; timers.clear();
     bridge.copy = text => new Promise<void>((resolve, reject) => this.requests.push({ text, resolve, reject }));
-    this.props = { item: { data: { messageId: "m", text } }, timestamp: new Date(0), layout: { platform: bridge.platform.OS, compact }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } };
+    this.props = { host: { id: "host" }, agentId: "agent", item: { data: { messageId: "m", text } }, timestamp: new Date(0), layout: { platform: bridge.platform.OS, compact }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } };
     this.render();
   }
   state(initial: unknown): [unknown, (value: unknown) => void] {
     const slot = this.slots[this.cursor++] ??= { value: initial };
-    return [slot.value, value => { slot.value = value; }];
+    return [slot.value, value => { slot.value = typeof value === "function" ? value(slot.value) : value; }];
   }
   ref(initial: unknown): unknown { return (this.slots[this.cursor++] ??= { value: { current: initial } }).value; }
   effect(effect: () => () => void): void {
@@ -76,8 +78,8 @@ class Fixture {
     this.cursor = 0; bridge.current = this;
     try { this.tree = module.exports.UserMessageCard(this.props); } finally { bridge.current = null; }
   }
-  button(): Element { return descendants(this.tree).find(node => node.props.accessibilityLabel === "Copy user message")!; }
-  copied(): boolean { return descendants(this.tree).some(node => node.props.children === "Copied"); }
+  button(): Element { return descendants(this.tree).find(node => node.props.accessibilityRole === "button")!; }
+  copied(): boolean { return descendants(this.button()).some(node => node.type === "Icon" && node.props.name === "Check"); }
   press(): void { (this.button().props.onPress as () => void)(); }
   async settle(): Promise<void> { await new Promise<void>(resolve => setImmediate(resolve)); this.render(); }
   dispose(): void { this.slots.forEach(slot => slot.cleanup?.()); }
@@ -90,13 +92,17 @@ test("phone and tablet user cards copy the original Markdown and confirm only cl
     const fixture = new Fixture(text, compact);
     try {
       assert.ok(fixture.button());
+      assert.equal(fixture.button().props.accessibilityLabel, "Copy user message");
       const target = fixture.button().props.style as { minHeight: number; minWidth: number };
-      assert.ok(target.minHeight >= 32 && target.minWidth >= 44);
+      const hitSlop = (fixture.button().props.hitSlop as number | undefined) ?? 0;
+      assert.ok(target.minHeight >= 32 && target.minWidth + hitSlop * 2 >= 44);
+      assert.ok(target.minWidth <= 20, "the icon-only control must not retain the text button's empty width");
       fixture.press();
       assert.equal(fixture.requests[0].text, text);
       assert.equal(fixture.copied(), false);
       fixture.requests[0].resolve(); await fixture.settle();
       assert.equal(fixture.copied(), true);
+      assert.equal(fixture.button().props.accessibilityLabel, "User message copied");
       assert.equal(timers.values().next().value?.delay, 1600);
       for (const [id, timer] of timers) { timers.delete(id); timer.callback(); }
       fixture.render();
@@ -130,4 +136,16 @@ test("repeated copies reset feedback and unmount cancels timers and late clipboa
   assert.equal(timers.size, 0);
   fixture.requests[2].resolve(); await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(timers.size, 0);
+});
+
+test("native user cards recover daemon image metadata omitted by the public transformer", async () => {
+  bridge.platform.OS = "ios";
+  bridge.provider = "codex";
+  const fixture = new Fixture("Image attached");
+  try {
+    await fixture.settle();
+    const rail = descendants(fixture.tree).find(node => typeof node.type === "function" && node.type.name === "UserImageAttachments");
+    assert.ok(rail, "the recovered attachment must be visible inside our card");
+    assert.equal((rail.props.images as Array<{ path: string }>)[0].path, "/daemon/photo.png");
+  } finally { fixture.dispose(); bridge.provider = "claude"; }
 });

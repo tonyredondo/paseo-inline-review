@@ -23,12 +23,14 @@ const files = [
   "client/review-store.ts",
   "client/stream-text.ts",
   "client/timeline.tsx",
+  "client/user-image-store.ts",
+  "client/user-image-attachments.tsx",
+  "client/desktop-user-images.ts",
   "client/turn-final-store.ts",
   "client/web.ts",
-  "client/wide-frame-controller.tsx",
+  "client/host-card-controller.tsx",
   "client/wide-frame-mutations.ts",
-  "client/wide-frame-settings.tsx",
-  "client/wide-frame.ts",
+  "client/host-cards.ts",
 ];
 
 const parts = files.map((file) => ({ file, source: readFileSync(resolve(file), "utf8") }));

@@ -1,0 +1,89 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createDesktopUserImages, readDesktopUserIdentity } from "../client/desktop-user-images.ts";
+import { disposeUserImages, retainUserImages } from "../client/user-image-store.ts";
+import { disposeImagePreviews } from "../client/image-preview-store.ts";
+
+class Node {
+  dataset: Record<string, string> = {};
+  style: Record<string, string> = {};
+  attributes: Record<string, string> = {};
+  textContent = ""; isConnected = true;
+  parentElement: Node | null = null; children: Node[] = [];
+  listeners = new Map<string, () => void>();
+  ownerDocument = { createElement: (tag: string) => new Node(tag) };
+  readonly tag: string;
+  constructor(tag = "div") { this.tag = tag; }
+  get firstChild(): Node | null { return this.children[0] ?? null; }
+  appendChild(node: Node): void { this.insertBefore(node, null); }
+  insertBefore(node: Node, before: Node | null): void { node.remove(); node.parentElement = this; const index = before ? this.children.indexOf(before) : -1; this.children.splice(index < 0 ? this.children.length : index, 0, node); }
+  remove(): void { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(node => node !== this); this.parentElement = null; }
+  setAttribute(key: string, value: string): void { this.attributes[key] = value; }
+  addEventListener(type: string, listener: () => void): void { this.listeners.set(type, listener); }
+  querySelector(selector: string): Node | null { return this.querySelectorAll(selector)[0] ?? null; }
+  querySelectorAll(selector: string): Node[] {
+    const all = this.children.flatMap(child => [child, ...child.querySelectorAll("*")]);
+    if (selector === "*") return all;
+    if (selector === "img") return all.filter(node => node.tag === "img");
+    const match = /^\[([^=\]]+)(?:="([^"]+)")?\]$/.exec(selector)!;
+    const key = match[1].startsWith("data-") ? match[1].slice(5).replace(/-([a-z])/g, (_, c: string) => c.toUpperCase()) : match[1];
+    return all.filter(node => { const value = match[1].startsWith("data-") ? node.dataset[key] : node.attributes[key]; return match[2] ? value === match[2] : value !== undefined; });
+  }
+}
+function fixture(message = "Photo") {
+  const root = new Node(); const user = new Node(); user.dataset.testid = "user-message"; root.appendChild(user);
+  const bubble = new Node(); bubble.dataset.inlineReviewUserInner = "1"; user.appendChild(bubble);
+  const text = new Node(); text.dataset.messageText = "true"; text.textContent = message; bubble.appendChild(text);
+  Object.assign(user, { __reactFiber$fixture: { return: { memoizedProps: { serverId: "host", agentId: "agent", messageId: "m", message, timestamp: 1 } } } });
+  return { root, user, bubble, text };
+}
+const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+test("desktop identity is scoped to the native user message and checks its rendered text", () => {
+  const f = fixture(); assert.equal(readDesktopUserIdentity(f.user, "host", "agent")?.messageId, "m");
+  assert.equal(readDesktopUserIdentity(f.user, "other", "agent"), null);
+  assert.equal(readDesktopUserIdentity(f.user, "host", "other"), null);
+  f.text.textContent = "Reused row"; assert.equal(readDesktopUserIdentity(f.user, "host", "agent"), null);
+  assert.equal(readDesktopUserIdentity({}, "host", "agent"), null);
+});
+
+test("the committed desktop tree wins over an old handle retained by a recycled DOM node", () => {
+  const f = fixture(); const state: { current?: object } = {};
+  const oldRoot = { stateNode: state, alternate: undefined as unknown };
+  const currentRoot = { stateNode: state, alternate: oldRoot }; oldRoot.alternate = currentRoot; state.current = currentRoot;
+  const old = { return: { memoizedProps: { serverId: "host", agentId: "agent", messageId: "old", message: "Photo", timestamp: 1 }, return: oldRoot }, alternate: undefined as unknown };
+  old.alternate = { return: { memoizedProps: { serverId: "host", agentId: "agent", messageId: "current", message: "Photo", timestamp: 2 }, return: currentRoot } };
+  Object.assign(f.user, { __reactFiber$fixture: old });
+  assert.equal(readDesktopUserIdentity(f.user, "host", "agent")?.messageId, "current");
+});
+
+test("recovered desktop thumbnails preserve native text/actions, open the shared viewer and clean up", async () => {
+  disposeUserImages(); disposeImagePreviews(); const f = fixture(); const action = new Node("button"); action.setAttribute("aria-label", "Copy message"); f.user.appendChild(action);
+  let opened = -1; let calls = 0;
+  const media = createDesktopUserImages({ hostId: "host", agentId: "agent", border: "#333333", surface: "#222222",
+    load: async () => { calls++; return { status: "ready", images: [{ path: "/daemon/photo.png", alt: "Image" }] }; },
+    loadPreview: async () => ({ ok: true, base64: "AA==", mimeType: "image/png", fileVersion: "v1" }),
+    open: (_images, index) => { opened = index; },
+  });
+  media.setRoot(f.root); await delay(120);
+  const button = f.user.querySelector('[aria-label="Open image attachment"]'); assert.ok(button); button.listeners.get("click")!(); assert.equal(opened, 0);
+  assert.ok(f.user.querySelector("img")?.attributes.src?.startsWith("data:image/png")); assert.equal(calls, 1);
+  assert.equal(f.text.textContent, "Photo"); assert.equal(action.parentElement, f.user);
+  media.dispose(); assert.equal(f.user.querySelector('[aria-label="Open image attachment"]'), null); assert.equal(action.parentElement, f.user);
+  disposeUserImages(); disposeImagePreviews();
+});
+
+test("existing native attachment rails remain untouched and do not trigger recovery", async () => {
+  disposeUserImages(); const f = fixture(); const native = new Node("button"); native.setAttribute("aria-label", "Open image attachment"); f.bubble.appendChild(native);
+  let calls = 0; const media = createDesktopUserImages({ hostId: "host", agentId: "agent", border: "#333", surface: "#222", load: async () => { calls++; return { status: "ready", images: [] }; }, loadPreview: async () => ({ ok: false }), open: () => {} });
+  media.setRoot(f.root); await delay(25); media.dispose(); assert.equal(calls, 0); assert.equal(native.parentElement, f.bubble);
+});
+
+test("metadata subscriptions share requests, isolate hosts and ignore completions after disposal", async () => {
+  disposeUserImages(); let calls = 0; let release: (() => void) | null = null; let updates = 0;
+  const request = { agentId: "agent", messageId: "m", text: "Photo", timestamp: 1 };
+  const load = async () => { calls++; await new Promise<void>(resolve => { release = resolve; }); return { status: "ready" as const, images: [] }; };
+  const one = retainUserImages("host", request, load, () => { updates++; }); const two = retainUserImages("host", request, load, () => { updates++; });
+  assert.equal(calls, 1); one(); two(); disposeUserImages(); const before = updates; (release as unknown as () => void)(); await delay(1); assert.equal(updates, before);
+  const done = retainUserImages("other", request, async () => { calls++; return { status: "ready", images: [] }; }, () => {}); await delay(1); assert.equal(calls, 2); done(); disposeUserImages();
+});

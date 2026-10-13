@@ -1,9 +1,9 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { wideFrameSettings } from "./shared/wide-frame-settings";
 import {
   loadCommentsRpc,
   localImagePreviewRpc,
   openLocalFileRpc,
+  userImagesRpc,
   saveCommentsRpc,
   saveCommentDeltaRpc,
   syncCommentsRpc,
@@ -17,14 +17,15 @@ import {
   syncComments,
 } from "./server/review";
 import { imagePreviewService } from "./server/image-preview";
+import { userImages, userImageService } from "./server/user-images";
 
 export default function contribute(server: PluginServerContext) {
-  server.registerSettings(wideFrameSettings);
   server.handle(loadCommentsRpc, loadComments);
   server.handle(saveCommentsRpc, saveComments);
   server.handle(saveCommentDeltaRpc, saveCommentDelta);
   server.handle(syncCommentsRpc, syncComments);
-  server.handle(localImagePreviewRpc, localImagePreview);
-  server.handle(openLocalFileRpc, openLocalFile);
-  return () => imagePreviewService.dispose();
+  server.handle(userImagesRpc, userImages);
+  server.handle(localImagePreviewRpc, async input => { await userImageService.preparePath(input.path); return localImagePreview(input); });
+  server.handle(openLocalFileRpc, async input => { await userImageService.preparePath(input.path); return openLocalFile(input); });
+  return async () => { imagePreviewService.dispose(); await userImageService.dispose(); };
 }

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { ModuleKind, ScriptTarget, transpileModule } from "typescript";
+import { JsxEmit, ModuleKind, ScriptTarget, transpileModule } from "typescript";
 
 import {
   classifyWideFrameMutations,
@@ -13,6 +13,15 @@ import { selectVisibleWideFrameOwner } from "../client/wide-frame-owner.ts";
 import { parseInline } from "../shared/markdown-parse.ts";
 
 const testDirectory = dirname(fileURLToPath(import.meta.url));
+
+function controllerUiFixture(source: string): string {
+  return source
+    .replace(/import \{ useAgent, useRpc \}[^;]+;/, 'const useAgent = () => "codex"; const useRpc = () => () => {};')
+    .replace(/import \{ localImagePreviewRpc,[^;]+;/, 'const localImagePreviewRpc = {}, userImagesRpc = {};')
+    .replace(/import \{ createDesktopUserImages \}[^;]+;/, 'const createDesktopUserImages = () => ({ setRoot() {}, dispose() {} });')
+    .replace(/import \{ ImageGallery \}[^;]+;/, 'const ImageGallery = () => null; const React = { createElement: () => null }; const useState = () => [null, () => {}];')
+    .replace('import { useLayoutEffect, useRef, useState } from "react";', 'import { useLayoutEffect, useRef } from "react";');
+}
 
 type FakeElement = {
   clientHeight: number;
@@ -330,8 +339,8 @@ test("wide-frame ownership and visibility tracking are shared by independent bun
   m5.release();
 });
 
-test("the wide-frame controller installs before paint and follows a late timeline anchor", async () => {
-  const sourcePath = resolve(testDirectory, "../client/wide-frame-controller.tsx");
+test("host-card styling installs before paint and follows a late timeline anchor", async () => {
+  const sourcePath = resolve(testDirectory, "../client/host-card-controller.tsx");
   const layoutEffects: Array<() => void | (() => void)> = [];
   const passiveEffects: Array<() => void | (() => void)> = [];
   const globals = globalThis as unknown as Record<string, unknown>;
@@ -339,18 +348,10 @@ test("the wide-frame controller installs before paint and follows a late timelin
   globals.__wideFramePassiveEffects = passiveEffects;
   globals.__wideFrameEnsureCalls = 0;
   globals.__wideFrameRootUpdates = [];
-  globals.__wideFrameAnchorListener = null;
-  globals.__wideFrameSettings = {
-    status: "ready",
-    values: { wideFrame: true },
-    reload: async () => {},
-  };
-  const source = readFileSync(sourcePath, "utf8")
+  globals.__hostCardAnchorListener = null;
+  const source = controllerUiFixture(readFileSync(sourcePath, "utf8"))
     .replace(/import type \{ PluginHostProps \}[^;]+;/, "type PluginHostProps = any;")
-    .replace(/import \{ useSettings \}[^;]+;/, `
-      const useSettings = () => globalThis.__wideFrameSettings;
-    `)
-    .replace('import { useEffect, useLayoutEffect, useRef } from "react";', `
+    .replace('import { useLayoutEffect, useRef } from "react";', `
       const useEffect = (effect: () => void | (() => void)) => {
         globalThis.__wideFramePassiveEffects.push(effect);
       };
@@ -359,9 +360,9 @@ test("the wide-frame controller installs before paint and follows a late timelin
       };
       const useRef = (value: unknown) => ({ current: value });
     `)
-    .replace(/import \{\s*configureWideFrameLease,[^;]+;/, `
-      const configureWideFrameLease = (_lease, _hostId, enabled) => {
-        if (enabled) globalThis.__wideFrameEnsureCalls += 1;
+    .replace(/import \{\s*configureHostCardLease,[^;]+;/, `
+      const configureHostCardLease = (_lease, _hostId) => {
+        globalThis.__wideFrameEnsureCalls += 1;
       };
     `)
     .replace(/import \{\s*registerWideFrameOwner,[\s\S]*?\} from "\.\/wide-frame-owner";/, `
@@ -377,10 +378,9 @@ test("the wide-frame controller installs before paint and follows a late timelin
         release() {},
         });
       };
-    `)
-    .replace(/import \{ wideFrameSettings \}[^;]+;/, "const wideFrameSettings = {};");
+    `);
   const output = transpileModule(source, {
-    compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 },
+    compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022, jsx: JsxEmit.React },
   }).outputText;
   const controller = await import(
     `data:text/javascript;base64,${Buffer.from(output).toString("base64")}#wide-frame-layout-${Date.now()}`
@@ -392,25 +392,25 @@ test("the wide-frame controller installs before paint and follows a late timelin
   const anchorRef = {
     current: null,
     subscribe(listener: (nextAnchor: unknown) => void) {
-      globals.__wideFrameAnchorListener = listener;
+      globals.__hostCardAnchorListener = listener;
       return () => {
-        globals.__wideFrameAnchorListener = null;
+        globals.__hostCardAnchorListener = null;
       };
     },
   };
 
-  controller.WideFrameController({
+  controller.HostCardController({
     theme: { colors: { accent: "#123456", foreground: "#ffffff", surface2: "#222222", border: "#333333" } },
     layout: { platform: "web", compact: false },
     host: { id: "M5", label: "M5" },
-    wideFrameLease: Symbol("test"),
+    hostCardLease: Symbol("test"),
     anchorRef,
   });
   assert.equal(globals.__wideFrameEnsureCalls, 0);
   for (const effect of layoutEffects) effect();
   assert.equal(globals.__wideFrameEnsureCalls, 0, "the owner stays provisional while the timeline is absent");
-  assert.equal(typeof globals.__wideFrameAnchorListener, "function");
-  (globals.__wideFrameAnchorListener as (nextAnchor: unknown) => void)(anchor);
+  assert.equal(typeof globals.__hostCardAnchorListener, "function");
+  (globals.__hostCardAnchorListener as (nextAnchor: unknown) => void)(anchor);
   assert.equal(globals.__wideFrameEnsureCalls, 1);
   assert.deepEqual(globals.__wideFrameRootUpdates, [timelineRoot]);
 
@@ -418,28 +418,19 @@ test("the wide-frame controller installs before paint and follows a late timelin
   delete globals.__wideFramePassiveEffects;
   delete globals.__wideFrameEnsureCalls;
   delete globals.__wideFrameRootUpdates;
-  delete globals.__wideFrameAnchorListener;
-  delete globals.__wideFrameSettings;
+  delete globals.__hostCardAnchorListener;
 });
 
-test("a virtualized timeline controller unmount cannot tear down the host-wide frame", async () => {
-  const sourcePath = resolve(testDirectory, "../client/wide-frame-controller.tsx");
+test("a virtualized controller unmount cannot tear down shared card styling", async () => {
+  const sourcePath = resolve(testDirectory, "../client/host-card-controller.tsx");
   const cleanups: Array<() => void> = [];
   const globals = globalThis as unknown as Record<string, unknown>;
   globals.__wideFrameCleanups = cleanups;
   globals.__wideFrameEnsureCalls = 0;
   globals.__wideFrameDisabledCalls = 0;
-  globals.__wideFrameSettings = {
-    status: "ready",
-    values: { wideFrame: true },
-    reload: async () => {},
-  };
-  const source = readFileSync(sourcePath, "utf8")
+  const source = controllerUiFixture(readFileSync(sourcePath, "utf8"))
     .replace(/import type \{ PluginHostProps \}[^;]+;/, "type PluginHostProps = any;")
-    .replace(/import \{ useSettings \}[^;]+;/, `
-      const useSettings = () => globalThis.__wideFrameSettings;
-    `)
-    .replace('import { useEffect, useLayoutEffect, useRef } from "react";', `
+    .replace('import { useLayoutEffect, useRef } from "react";', `
       const useEffect = (effect: () => void | (() => void)) => {
         const cleanup = effect();
         if (typeof cleanup === "function") globalThis.__wideFrameCleanups.push(cleanup);
@@ -447,10 +438,9 @@ test("a virtualized timeline controller unmount cannot tear down the host-wide f
       const useLayoutEffect = useEffect;
       const useRef = (value: unknown) => ({ current: value });
     `)
-    .replace(/import \{\s*configureWideFrameLease,[^;]+;/, `
-      const configureWideFrameLease = (_lease, _hostId, enabled) => {
+    .replace(/import \{\s*configureHostCardLease,[^;]+;/, `
+      const configureHostCardLease = (_lease, _hostId, _colors) => {
         globalThis.__wideFrameEnsureCalls += 1;
-        if (!enabled) globalThis.__wideFrameDisabledCalls += 1;
       };
     `)
     .replace(/import \{\s*registerWideFrameOwner,[\s\S]*?\} from "\.\/wide-frame-owner";/, `
@@ -463,21 +453,20 @@ test("a virtualized timeline controller unmount cannot tear down the host-wide f
         release() {},
         });
       };
-    `)
-    .replace(/import \{ wideFrameSettings \}[^;]+;/, "const wideFrameSettings = {};");
+    `);
   const output = transpileModule(source, {
-    compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 },
+    compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022, jsx: JsxEmit.React },
   }).outputText;
-  const url = `${pathToFileURL(sourcePath).href}?wide-frame-controller-test=${Date.now()}`;
+  const url = `${pathToFileURL(sourcePath).href}?host-card-controller-test=${Date.now()}`;
   const controller = await import(
     `data:text/javascript;base64,${Buffer.from(`${output}\n//# sourceURL=${url}`).toString("base64")}`
   );
 
-  controller.WideFrameController({
+  controller.HostCardController({
     theme: { colors: { accent: "#123456", foreground: "#ffffff", surface2: "#222222", border: "#333333" } },
     layout: { platform: "web", compact: false },
     host: { id: "M5", label: "M5" },
-    wideFrameLease: Symbol("test"),
+    hostCardLease: Symbol("test"),
   });
   assert.equal(globals.__wideFrameEnsureCalls, 1);
   assert.equal(globals.__wideFrameDisabledCalls, 0);
@@ -485,50 +474,26 @@ test("a virtualized timeline controller unmount cannot tear down the host-wide f
   for (const cleanup of cleanups.reverse()) cleanup();
   assert.equal(globals.__wideFrameDisabledCalls, 0);
 
-  cleanups.length = 0;
-  globals.__wideFrameEnsureCalls = 0;
-  globals.__wideFrameDisabledCalls = 0;
-  globals.__wideFrameSettings = {
-    status: "loading",
-    reload: async () => {},
-  };
-  controller.WideFrameController({
-    theme: { colors: { accent: "#123456", foreground: "#ffffff", surface2: "#222222", border: "#333333" } },
-    layout: { platform: "web", compact: false },
-    host: { id: "M5", label: "M5" },
-    wideFrameLease: Symbol("test"),
-  });
-  assert.equal(globals.__wideFrameEnsureCalls, 0);
-  assert.equal(globals.__wideFrameDisabledCalls, 0);
-  for (const cleanup of cleanups.reverse()) cleanup();
-  assert.equal(globals.__wideFrameDisabledCalls, 0);
-
-  cleanups.length = 0;
-  globals.__wideFrameEnsureCalls = 0;
-  globals.__wideFrameDisabledCalls = 0;
-  globals.__wideFrameSettings = {
-    status: "ready",
-    values: { wideFrame: false },
-    reload: async () => {},
-  };
-  controller.WideFrameController({
-    theme: { colors: { accent: "#123456", foreground: "#ffffff", surface2: "#222222", border: "#333333" } },
-    layout: { platform: "web", compact: false },
-    host: { id: "M5", label: "M5" },
-    wideFrameLease: Symbol("test"),
-  });
-  assert.equal(globals.__wideFrameEnsureCalls, 1);
-  assert.equal(globals.__wideFrameDisabledCalls, 1);
-  for (const cleanup of cleanups.reverse()) cleanup();
-  assert.equal(globals.__wideFrameDisabledCalls, 1);
+  for (const platform of ["ios", "android"]) {
+    cleanups.length = 0;
+    globals.__wideFrameEnsureCalls = 0;
+    controller.HostCardController({
+      theme: { colors: { accent: "#123456", foreground: "#ffffff", surface2: "#222222", border: "#333333" } },
+      layout: { platform, compact: true },
+      host: { id: "M5", label: "M5" },
+      hostCardLease: Symbol("native-test"),
+    });
+    assert.equal(globals.__wideFrameEnsureCalls, 0, "native cards never run DOM decoration");
+    for (const cleanup of cleanups.reverse()) cleanup();
+    assert.equal(globals.__wideFrameDisabledCalls, 0, "virtualized unmount never disposes the shared lease");
+  }
 
   delete globals.__wideFrameCleanups;
   delete globals.__wideFrameEnsureCalls;
   delete globals.__wideFrameDisabledCalls;
-  delete globals.__wideFrameSettings;
 });
 
-test("wide-frame styling is idempotent, bounded, and completely reversible", async () => {
+test("host-card styling preserves native width, is bounded, and is completely reversible", async () => {
   const body = fakeElement({ width: 1440 });
   const sidebar = fakeElement({ width: 200 });
   const pane = fakeElement({
@@ -565,10 +530,15 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
   // 820px wrapper would scope the runtime to this row and miss every sibling.
   const anchorRow = fakeElement();
   append(anchorRow, compactionCapped);
-  append(pane, staleCapped, capped, reviewCapped, anchorRow);
+  // Paseo 0.11 keeps native Claude reasoning in its own sibling row.
+  const reasoningCapped = fakeElement({ width: 820, maxWidth: "820px" });
+  const reasoning = fakeElement({ attributes: { "aria-label": "Thinking" } });
+  append(reasoningCapped, reasoning);
+  append(pane, staleCapped, capped, reviewCapped, anchorRow, reasoningCapped);
   const foreignPane = fakeElement({ width: 1200 });
   const foreignCapped = fakeElement({ width: 820, maxWidth: "820px" });
   const foreignMessage = fakeElement({ attributes: { "data-testid": "user-message" } });
+  foreignMessage.style.borderRadius = "24px";
   append(foreignCapped, foreignMessage);
   append(foreignPane, foreignCapped);
   append(body, sidebar, pane, foreignPane);
@@ -636,11 +606,11 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
     },
   };
 
-  const sourcePath = resolve(testDirectory, "../client/wide-frame.ts");
+  const sourcePath = resolve(testDirectory, "../client/host-cards.ts");
   const source = readFileSync(sourcePath, "utf8")
     .replace('import { Platform } from "react-native";', "const Platform = globalThis.__wideFramePlatform;")
     .replace(/import \{ updateUserCardStyles \}[^;]+;/, "const updateUserCardStyles = () => {};")
-    .replace(/import \{ wideFrameSettings \}[^;]+;/, "const wideFrameSettings = {};")
+
     .replace(/import \{ parseInline[^;]+;/, "const parseInline = globalThis.__wideFrameParseInline;")
     .replace(/import \{\s*acquireWideFrameLease,[\s\S]*?\} from "\.\/wide-frame-lease";/, `
       const WIDE_FRAME_CLEANUP_GRACE_MS = 5000;
@@ -691,40 +661,49 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
   );
 
   const anchorRef = { current: compactionDivider };
-  const lease = module.retainWideFrameLease();
-  module.configureWideFrameLease(
+  const lease = module.retainHostCardLease();
+  module.configureHostCardLease(
     lease,
     "M5",
-    false,
     { accent: "#58a6ff", raised: "#242636", border: "#30363d" },
     anchorRef,
   );
-  assert.equal(observerConstructions, 1, "cards install even when widening starts disabled");
-  assert.equal(capped.style.maxWidth, undefined, "disabled widening keeps the host width");
+  assert.equal(observerConstructions, 1, "cards install independently of the old widening flag");
+  assert.equal(capped.style.maxWidth, undefined, "card styling keeps the host width");
   assert.equal(message.dataset.inlineReviewUser, "1", "the user card is always active");
   assert.equal(message.querySelectorAll('[data-inline-review-user-backdrop="1"]').length, 1);
   // Clearing the stale inline override exposes Paseo's stylesheet cap.
   staleCapped.computedMaxWidth = "820px";
 
-  module.configureWideFrameLease(
+  module.configureHostCardLease(
     lease,
     "M5",
-    true,
     { accent: "#58a6ff", raised: "#242636", border: "#30363d" },
     anchorRef,
   );
   assert.equal(observerConstructions, 1);
   assert.equal(foreignCapped.style.maxWidth, undefined, "another workspace stays untouched");
+  assert.equal(
+    reviewCapped.style.maxWidth,
+    reasoningCapped.style.maxWidth,
+    "assistant cards and native Claude reasoning must share Paseo's content width",
+  );
+  for (const nativeWidth of ["600px", "1600px", "4000px"]) {
+    for (const row of [capped, reviewCapped, compactionCapped, reasoningCapped]) row.computedMaxWidth = nativeWidth;
+    module.configureHostCardLease(lease, "M5", undefined, anchorRef);
+    for (const row of [capped, reviewCapped, compactionCapped, reasoningCapped]) {
+      assert.equal(row.style.maxWidth, undefined, `Paseo's ${nativeWidth} preference remains authoritative`);
+    }
+  }
   compactionDivider.clientWidth = 1040;
   const disconnectionsBeforeHandoff = observerDisconnections;
   const secondModule = await import(
     `data:text/javascript;base64,${Buffer.from(output).toString("base64")}#wide-frame-dom-peer-${Date.now()}`
   );
-  const replacementLease = secondModule.retainWideFrameLease();
-  secondModule.configureWideFrameLease(
+  const replacementLease = secondModule.retainHostCardLease();
+  secondModule.configureHostCardLease(
     replacementLease,
     "M5",
-    true,
     { accent: "#58a6ff", raised: "#242636", border: "#30363d" },
   );
   assert.equal(
@@ -733,10 +712,9 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
     "a bundle without a mounted timeline cannot replace the active runtime",
   );
   assert.equal(observerDisconnections, disconnectionsBeforeHandoff);
-  secondModule.configureWideFrameLease(
+  secondModule.configureHostCardLease(
     replacementLease,
     "M5",
-    true,
     { accent: "#58a6ff", raised: "#242636", border: "#30363d" },
     anchorRef,
   );
@@ -761,19 +739,19 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
   assert.equal(observations[1].options.attributes, undefined);
   assert.equal(
     staleCapped.style.maxWidth,
-    "1040px",
-    "a new plugin instance must adopt and normalize wrappers marked by the previous instance",
+    "",
+    "a replacement clears the previous plugin width override",
   );
-  assert.equal(capped.style.maxWidth, "1040px");
+  assert.equal(capped.style.maxWidth, undefined);
   assert.equal(
     reviewCapped.style.maxWidth,
-    "1040px",
-    "the compact sent-review widget must share the widened timeline frame",
+    undefined,
+    "sent reviews keep the native content width",
   );
   assert.equal(
     compactionCapped.style.maxWidth,
-    "1040px",
-    "the context-compaction divider must share the widened timeline frame",
+    undefined,
+    "compaction keeps the native content width",
   );
   assert.equal(message.style.maxWidth, "100%");
   assert.equal(message.style.paddingBottom, "8px");
@@ -846,9 +824,7 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
     });
   }
 
-  // React can rewrite an already widened host wrapper after the current frame
-  // has started. Waiting for another animation frame leaves one visible paint
-  // at the native 820px width; the observer must repair it synchronously.
+  // React can update its own content width. Card repair must preserve it.
   capped.style.maxWidth = "820px";
   const deliverMutations = observerCallback as unknown as (mutations: unknown) => void;
   assert.equal(typeof deliverMutations, "function");
@@ -874,7 +850,7 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
     attributeName: "style",
     addedNodes: [],
   }]);
-  assert.equal(capped.style.maxWidth, "1040px");
+  assert.equal(capped.style.maxWidth, "820px", "host style rewrites remain untouched");
 
   const liveCapped = fakeElement({ width: 820, maxWidth: "820px" });
   const liveMessage = fakeElement({ attributes: { "data-testid": "user-message" } });
@@ -884,7 +860,7 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
     target: pane,
     addedNodes: [liveCapped],
   }]);
-  assert.equal(liveCapped.style.maxWidth, "1040px");
+  assert.equal(liveCapped.style.maxWidth, undefined);
   assert.equal(liveMessage.style.backgroundColor, "#242636");
   assert.equal(frames.size, 0, "new content is fully decorated before the next paint");
 
@@ -898,8 +874,8 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
   }]);
   assert.equal(
     liveReviewCapped.style.maxWidth,
-    "1040px",
-    "a sent-review widget mounted after startup must widen before paint",
+    undefined,
+    "a sent review mounted after startup keeps Paseo's content width",
   );
 
   const reenteredCapped = fakeElement({ width: 820, maxWidth: "820px" });
@@ -915,10 +891,10 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
   append(pane, reenteredCapped);
 
   const disconnectionsBeforeRefresh = observerDisconnections;
-  secondModule.configureWideFrameLease(replacementLease, "M5", true, undefined, anchorRef);
+  secondModule.configureHostCardLease(replacementLease, "M5", undefined, anchorRef);
   assert.equal(observerConstructions, 2, "same-generation refresh reuses the observer");
   assert.equal(observerDisconnections, disconnectionsBeforeRefresh);
-  assert.equal(reenteredCapped.style.maxWidth, "1040px");
+  assert.equal(reenteredCapped.style.maxWidth, undefined);
   assert.equal(reenteredMessage.style.backgroundColor, "#242636");
   assert.equal(reenteredText.style.display, undefined, "plain or incomplete Markdown stays native");
   assert.equal(
@@ -926,7 +902,7 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
     0,
   );
   const parseCallsAfterPlainMessage = parseInlineCalls;
-  secondModule.configureWideFrameLease(replacementLease, "M5", true, undefined, anchorRef);
+  secondModule.configureHostCardLease(replacementLease, "M5", undefined, anchorRef);
   assert.equal(
     parseInlineCalls,
     parseCallsAfterPlainMessage,
@@ -955,7 +931,7 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
     "a disconnected timeline cannot adopt another workspace without its live anchor",
   );
 
-  const replacementPane = fakeElement({ width: 1200 });
+  const replacementPane = fakeElement({ width: 1200, attributes: { "data-testid": "agent-chat-scroll" } });
   const replacementCapped = fakeElement({ width: 820, maxWidth: "820px" });
   const replacementMessage = fakeElement();
   const replacementBubble = fakeElement({ backgroundColor: "rgb(36, 38, 54)" });
@@ -997,8 +973,8 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
   }]);
   assert.equal(
     replacementCapped.style.maxWidth,
-    "1040px",
-    "a marker added after root replacement is observed and widened",
+    undefined,
+    "late user markers are styled without sizing their parent",
   );
   assert.equal(replacementMessage.style.backgroundColor, "#242636");
   assert.equal(
@@ -1040,7 +1016,7 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
     attributeName: "data-testid",
     addedNodes: [],
   }]);
-  assert.equal(lateCapped.style.maxWidth, "1040px");
+  assert.equal(lateCapped.style.maxWidth, undefined);
   assert.equal(lateMessage.style.backgroundColor, "#242636");
   assert.equal(frames.size, 0, "a late marker cannot expose an unstyled card for one frame");
 
@@ -1070,34 +1046,30 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
   );
   assert.equal(narrowMessage.style.borderLeftWidth, "5px");
 
-  // The feature flag controls only the reading-frame width. User cards are
-  // part of the plugin's baseline presentation and must remain active when
-  // widening is disabled.
-  secondModule.configureWideFrameLease(
+  // Reapplying card colors never changes the host reading frame.
+  secondModule.configureHostCardLease(
     replacementLease,
     "M5",
-    false,
     { accent: "#58a6ff", raised: "#242636", border: "#30363d" },
     anchorRef,
   );
   assert.equal(
     replacementCapped.style.maxWidth,
-    "",
-    "disabling widening restores the native timeline width",
+    undefined,
+    "card refresh keeps the native timeline width",
   );
   assert.equal(
     narrowMessage.style.backgroundColor,
     "#242636",
-    "disabling widening must not remove the user-card skin",
+    "refreshing card colors preserves the user-card skin",
   );
   assert.equal(narrowMessage.style.borderLeftWidth, "5px");
 
   replacementPane.clientWidth = 1200;
   (globals.__wideFrameWindow as { innerWidth: number }).innerWidth = 1200;
-  secondModule.configureWideFrameLease(
+  secondModule.configureHostCardLease(
     replacementLease,
     "M5",
-    true,
     { accent: "#58a6ff", raised: "#242636", border: "#30363d" },
     anchorRef,
   );
@@ -1108,7 +1080,7 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
 
   const staleResize = [...resizeListeners][0];
   const disconnectionsBeforeRelease = observerDisconnections;
-  secondModule.releaseWideFrameLease(replacementLease);
+  secondModule.releaseHostCardLease(replacementLease);
   assert.equal(
     observerDisconnections,
     disconnectionsBeforeRelease + 1,
@@ -1119,11 +1091,11 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
   const scheduledRestore = globals.__wideFrameScheduledRestore as (() => void) | null;
   assert.equal(typeof scheduledRestore, "function");
   scheduledRestore?.();
-  assert.equal(capped.style.maxWidth, "");
-  assert.equal(capped.dataset.inlineReviewWide, "");
-  assert.equal(reviewCapped.style.maxWidth, "");
-  assert.equal(compactionCapped.style.maxWidth, "");
-  assert.equal(liveReviewCapped.style.maxWidth, "");
+  assert.equal(capped.style.maxWidth, "820px", "cleanup preserves later host width changes");
+  assert.equal(capped.dataset.inlineReviewWide, undefined);
+  assert.equal(reviewCapped.style.maxWidth, undefined);
+  assert.equal(compactionCapped.style.maxWidth, undefined);
+  assert.equal(liveReviewCapped.style.maxWidth, undefined);
   assert.equal(message.style.paddingBottom, "");
   assert.equal(bubble.style.paddingTop, "");
   assert.equal(images.style.overflowX, "");
@@ -1132,10 +1104,11 @@ test("wide-frame styling is idempotent, bounded, and completely reversible", asy
   assert.equal(message.querySelectorAll('[data-inline-review-user-backdrop="1"]').length, 0);
   assert.equal(message.querySelectorAll('[data-inline-review-user-markdown="1"]').length, 0);
   assert.equal(messageText.style.display, "", "cleanup restores the host text node");
+  assert.equal(foreignMessage.style.borderRadius, "24px", "cleanup never clears styles on an unowned native row");
 
   staleResize();
   for (const callback of frames.values()) callback();
-  assert.equal(capped.style.maxWidth, "");
+  assert.equal(capped.style.maxWidth, "820px", "cleanup preserves later host width changes");
 
   delete globals.__wideFramePlatform;
   delete globals.__wideFrameDocument;

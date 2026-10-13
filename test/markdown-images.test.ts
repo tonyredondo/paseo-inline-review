@@ -383,6 +383,22 @@ function visibleText(tree: unknown): string {
   return visibleText((tree as Element).props.children);
 }
 
+test("user attachment viewers open the selected daemon image without adding another inline gallery", () => {
+  hooks.platform.OS = "ios";
+  const scope = new HookScope();
+  const images = ["one", "two"].map(name => ({ type: "image", alt: name, url: `/daemon/${name}.png` }));
+  let closed = 0;
+  try {
+    const tree = scope.render(module.exports.ImageGallery, { images, theme, compact: true, viewerOnly: true, initialIndex: 1, resolveFile: classifyLocalFileLink, onViewerClose: () => { closed++; } });
+    const full = descendants(tree).find(element => typeof element.type === "function" && element.type.name === "FullImage")!;
+    assert.equal((full.props.target as { path: string }).path, "/daemon/two.png");
+    assert.equal(descendants(tree).some(element => typeof element.type === "function" && element.type.name === "ImagePreview"), false);
+    const close = descendants(tree).find(element => element.props.accessibilityLabel === "Close image viewer")!;
+    (close.props.onPress as () => void)();
+    assert.equal(closed, 1);
+  } finally { scope.dispose(); hooks.platform.OS = "web"; }
+});
+
 test("expanded galleries download the selected original in bounded chunks while navigation stays usable", async () => {
   for (const compact of [true, false]) {
     hooks.platform.OS = "web";

@@ -147,7 +147,7 @@ export function FullImage({ image, target, theme, compact, openFile, onOpenFile,
 }
 
 /** A consecutive image run, with bounded previews and an explicit full viewer. */
-export function ImageGallery({ images, theme, compact, resolveFile, onLocalFilePress, onLinkPress, onImageComment }: {
+export function ImageGallery({ images, theme, compact, resolveFile, onLocalFilePress, onLinkPress, onImageComment, viewerOnly = false, initialIndex = 0, onViewerClose }: {
   images: GalleryImage[];
   theme: PluginTheme;
   compact: boolean;
@@ -155,12 +155,16 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   onLocalFilePress?: (target: LocalFileTarget) => void;
   onLinkPress?: (href: string) => void;
   onImageComment?: (image: GalleryImage, index: number) => void;
+  /** Reuse the full viewer for the user message's compact attachment rail. */
+  viewerOnly?: boolean;
+  initialIndex?: number;
+  onViewerClose?: () => void;
 }) {
   const openFile = useRpc(openLocalFileRpc);
   const toast = useToast();
-  const [selected, setSelected] = useState(0);
-  const [expanded, setExpanded] = useState(false);
-  const [enabled, setEnabled] = useState(!compact);
+  const [selected, setSelected] = useState(initialIndex);
+  const [expanded, setExpanded] = useState(viewerOnly);
+  const [enabled, setEnabled] = useState(!compact || viewerOnly);
   const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
   const downloading = useRef(false);
   const mounted = useRef(true);
@@ -175,6 +179,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   const closeRef = useRef<View>(null);
   const thumbnails = useRef<NativeFlatList<GalleryImage>>(null);
   const select = (next: number): void => { setSelected(Math.max(0, Math.min(next, images.length - 1))); };
+  const close = (): void => { setExpanded(false); onViewerClose?.(); };
   useEffect(() => {
     if (selected !== index) setSelected(index);
     if (images.length === 0) setExpanded(false);
@@ -183,7 +188,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   useEffect(() => {
     if (!expanded || images.length === 0) return;
     return listenImageViewerKeys((key) => {
-      if (key === "Escape") setExpanded(false);
+      if (key === "Escape") close();
       else select(index + (key === "ArrowRight" ? 1 : -1));
     });
   }, [expanded, index, images.length]);
@@ -268,7 +273,8 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
     </View>
   ) : null;
   return (
-    <View accessibilityLabel="Image gallery" style={{ alignSelf: "center", width: "100%", maxWidth: compact ? 380 : 560, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 12, backgroundColor: theme.colors.surface1, overflow: "hidden" }}>
+    <View accessibilityLabel="Image gallery" style={viewerOnly ? { position: "absolute", width: 0, height: 0 } : { alignSelf: "center", width: "100%", maxWidth: compact ? 380 : 560, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 12, backgroundColor: theme.colors.surface1, overflow: "hidden" }}>
+      {!viewerOnly ? <>
       <View {...swipe.panHandlers} style={{ height: compact ? 210 : 300, padding: 8, backgroundColor: theme.colors.surface0 }}>
         <ImagePreview key={`${index}:${target?.path ?? image.url}`} image={image} target={target} theme={theme} compact={compact} enabled={enabled} onLoad={() => setEnabled(true)} onOpen={open} />
       </View>
@@ -280,6 +286,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
       </View>
       {image.linkUrl && onLinkPress ? <Pressable accessibilityRole="link" accessibilityLabel="Open image link" onPress={() => onLinkPress(image.linkUrl!)} style={{ paddingHorizontal: 12, paddingBottom: 10 }}><Text style={{ color: theme.colors.accent, fontSize: 12 }}>Open link</Text></Pressable> : null}
       {!expanded && strip ? <View style={{ paddingBottom: 12 }}>{strip}</View> : null}
+      </> : null}
       {expanded ? (
         <Modal
           visible
@@ -288,7 +295,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
           animationType="none"
           presentationStyle="overFullScreen"
           supportedOrientations={["portrait", "landscape"]}
-          onRequestClose={() => setExpanded(false)}
+          onRequestClose={close}
           onShow={() => closeRef.current?.focus()}
         >
           <SafeAreaView accessibilityLabel="Image viewer content" style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
@@ -302,7 +309,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
                   {downloadProgress === null ? <Icon name="Download" size={18} color={theme.colors.foreground} /> : <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{`${Math.round(downloadProgress * 100)}%`}</Text>}
                 </Pressable> : null}
                 {onImageComment ? <Pressable accessibilityRole="button" accessibilityLabel="Comment on image" onPress={() => { setExpanded(false); onImageComment(image, index); }} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 8, backgroundColor: theme.colors.surface2 }}><Icon name="MessageSquare" size={17} color={theme.colors.foreground} /></Pressable> : null}
-                <Pressable ref={closeRef} accessibilityRole="button" accessibilityLabel="Close image viewer" onPress={() => setExpanded(false)} style={{ width: 44, height: 44, borderRadius: 8, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.surface2 }}><Icon name="X" size={20} color={theme.colors.foreground} /></Pressable>
+                <Pressable ref={closeRef} accessibilityRole="button" accessibilityLabel="Close image viewer" onPress={close} style={{ width: 44, height: 44, borderRadius: 8, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.surface2 }}><Icon name="X" size={20} color={theme.colors.foreground} /></Pressable>
               </View>
               {compact && canDownload && controls ? <View style={{ alignItems: "center" }}>{controls}</View> : null}
             </View>

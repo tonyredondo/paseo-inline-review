@@ -1,5 +1,135 @@
 # Performance hardening implementation plan
 
+## Paseo 0.11.2 compatibility update (2026-10-13)
+
+Verified locally on M5 against Paseo app/daemon 0.11.2 and release commit
+`75953250959979b8f088bbca8dbd6ee61d0151b1`. Changes remain uncommitted.
+
+The public timeline transformer, renderer, host-hook and RPC contracts used by
+this plugin remain compatible with the former 0.8.0 target. The SDK is now pinned
+to 0.11.2, and the manifest requires that version in both the app and daemon.
+Managed-install documentation uses the current `github:` source selector.
+
+[Paseo's native Content width](https://github.com/getpaseo/paseo/pull/5680)
+now owns timeline width. The plugin's 820 px wrapper detection, widening settings
+and native tool-row margin overrides have been removed. This prevents assistant
+cards and independent Claude reasoning rows from receiving different widths.
+`HostCardController` retains our web user-card appearance and native actions;
+the existing custom iPhone/iPad card remains by explicit user choice.
+
+The controller removes only legacy plugin-owned width and spacing overrides.
+Existing cross-bundle symbols and the five-second lease remain compatible with
+the prior bundle. Cleanup now also leaves unowned native user-row styles intact.
+Saved Paseo appearance preferences and retired plugin settings are not modified.
+
+Verification on the final source tree:
+
+- Two focused regressions failed before correction and pass afterward: mixed
+  assistant/Claude reasoning width, and preservation of unowned native styles.
+- TypeScript and all 377 tests pass; startup checks pass 3/3. Performance and
+  import-boundary checks pass, with zero forbidden client imports.
+- The client prebundle is 162,693 raw / 52,719 gzip bytes. After `npm run reload`,
+  the running daemon serves 231,762 raw / 57,885 gzip bytes, SHA-256
+  `1632c8dd4d957e3e5a0fc12c753e0c991c6e5bdaa9a571fdb788d9eb918a767f`.
+  The gzip warning compares against the older September baseline; removing the
+  widening code reduces the prebundle from this task's 168,315-byte starting point.
+- The installed SDK successfully loads comments through the local plugin RPC and
+  rejects invalid input. Desktop inspection finds no remaining widening markers.
+- A browser fixture using the real plugin components and the 0.11.2 host row
+  shape aligns user, assistant, reasoning and tool rows at native 820/1,200 px
+  widths. At a 390 px viewport, all rows fit within 366 px without page overflow;
+  light appearance and creating a table-cell comment also work.
+
+The browser fixture substitutes host hooks and persistence. The subsequent
+Codex attachment recovery below was also verified on the physical iPhone.
+The SDK's user-message projection still omits attachment metadata; recovery
+therefore uses the daemon's Codex session. No commit, push, remote deployment
+or host SDK extension is part of this update.
+
+### User-card icon follow-up (2026-10-13)
+
+The custom mobile user card now shows only the Copy icon, followed by a Check
+icon after clipboard success. The accessible label announces the copied state;
+the existing 44 by 32 px touch target, error handling and feedback timer remain.
+All 377 tests, TypeScript, three startup checks and performance checks pass.
+An HTML visual fixture projected from the actual component confirms both footer
+states at a 390 px viewport; this is not a physical-device layout test.
+After the local M5 reload, the installed bundle is 231,612 raw / 57,866 gzip bytes.
+
+The spacing follow-up reduces the icon's layout width from 44 to 18 px and uses
+`hitSlop={13}` to retain its horizontal touch area. The resulting visible gap
+between timestamp and icon is 8 px rather than 21 px. The existing copy tests
+reproduce the oversized control before correction and pass afterward; all 377
+tests and required checks pass. M5 has been reloaded with this correction.
+
+### Codex user attachment recovery: verified on M5 (2026-10-13)
+
+Paseo's `projectPluginTimelineItems` receives a native user row with `images`,
+but its `sourceTimelineItem` passes only text and message IDs to the plugin.
+Our native replacement therefore hides the original attachment rail.
+`userMessageHasHostAttachments` cannot protect a row when the metadata has
+already been omitted. The same projection exists in both 0.8.0 and 0.11.2;
+this is not a newly removed SDK field. Live daemon timeline entries also lack
+the app-local attachment metadata, so fetching history cannot restore it.
+
+A focused reproduction combines the exact 0.11.2 host projection with our real
+transformer: one native image becomes a plugin row with no images. Reading the
+iPhone's private native tree failed to recover attachments after three
+corrections. That experiment and its temporary diagnostics have been removed.
+The user authorized a separate Codex-only daemon recovery implementation.
+
+`review.user-images` derives the Codex session from the authoritative agent
+snapshot. The server streams user records from that session, indexes text hashes,
+IDs, timestamps and image references, and associates a request by canonical ID
+or a unique exact-text/time match. Repeated captions, including plain messages,
+must remain unambiguous. The client cache includes host and agent identity;
+released or reused rows cannot receive an older request's result.
+
+Existing materialized images are accepted only from Paseo's content-named
+attachment directories. When those files are gone, the matching embedded image
+is reconstructed in a plugin-owned temporary directory after validating the
+record ID, image hash and MIME. Original files and Codex sessions are read only.
+An evicted backup can be regenerated by the existing preview/full-image RPC;
+archived rollouts remain discoverable. Cleanup removes only the owned directory.
+
+Bounds: four session indexes and concurrent scans, 2,000 user records / 2 MiB
+metadata per index, 256 MiB per scan, 64 MiB per record and a ten-second scan
+deadline. Backup payloads use a 32 MiB disk LRU, with at most 512 references and
+20 MiB per recovered image. The client metadata cache evicts inactive entries
+above 256; pending loads are shared and retries are bounded. Image bytes stay in
+the existing bounded preview cache. Recovery errors, unavailable sessions and
+ambiguous associations return explicit statuses rather than another message's
+image. This relies on Codex's internal JSONL format and UUIDv7 session layout;
+other providers are unsupported by this fallback.
+
+Our mobile cards render an 80 px thumbnail rail and open the existing shared
+viewer, preserving the 3 MiB image-transfer limit and zoom controls. Desktop
+keeps Paseo's native row, attachments, Copy and Rewind. A bounded read-only DOM
+adapter reads only its message identity and adds an owned rail when the native
+rail is absent. It does not inspect native mobile fibers or replace desktop
+content; cleanup removes only the added rail and listeners.
+
+Runtime proof on M5: the real RPC recovered the iPhone-origin image from
+«Y ahora? Probemos a ver cómo renderizas esto.» and its thumbnail transferred
+10,984 bytes. Desktop inspection showed that image inside its user card; opening
+it displayed the shared viewer and zooming reached 200%. The user also confirmed
+that the thumbnail appears in the physical iPhone app and opens the viewer.
+No Paseo/app changes, commit, push or remote deployment were performed.
+
+Final verification: TypeScript, 392/392 tests, three startup checks and the
+performance/import audit pass, with zero forbidden client imports. After the
+final `npm run reload`, M5 is enabled and running; the real attachment and preview
+RPCs still succeed. The prebundle is 169,885 raw / 55,055 gzip bytes; the installed
+bundle is 241,742 raw / 60,730 gzip bytes. The existing size warning compares
+against September's baseline. Relative to the clean pre-recovery bundle
+(235,484 raw / 59,051 gzip), recovery adds 6,258 raw / 1,679 gzip bytes. The startup
+benchmark confirms reduced transfer size versus direct bundling, not faster
+compilation. Regression coverage includes ambiguous captions, image-only
+messages, concurrent requests, incremental/partial/truncated sessions, archived
+rollouts, backup eviction/regeneration, row reuse and complete owned DOM cleanup.
+
+## Previous performance hardening record
+
 Status: base implementation verified; 2026-09-23 follow-up implemented locally with automated verification complete; runtime reload withheld by request; physical iPhone verification pending
 Baseline revision: `f09ebdb5cb62c2960edff345d1f21284d090c991` (`main`)
 Scope: changes owned by `paseo-inline-review`; no Paseo host changes
