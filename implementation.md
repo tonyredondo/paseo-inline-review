@@ -3,11 +3,12 @@
 ## Paseo 0.11.2 compatibility update (2026-10-13)
 
 Verified locally on M5 against Paseo app/daemon 0.11.2 and release commit
-`75953250959979b8f088bbca8dbd6ee61d0151b1`. Changes remain uncommitted.
+`75953250959979b8f088bbca8dbd6ee61d0151b1`. Published in `eee0974`.
 
 The public timeline transformer, renderer, host-hook and RPC contracts used by
 this plugin remain compatible with the former 0.8.0 target. The SDK is now pinned
-to 0.11.2, and the manifest requires that version in both the app and daemon.
+to 0.11.2. The manifest requires 0.11.1 or later in both the app and daemon;
+the compatibility follow-up below explains that minimum.
 Managed-install documentation uses the current `github:` source selector.
 
 [Paseo's native Content width](https://github.com/getpaseo/paseo/pull/5680)
@@ -127,6 +128,21 @@ benchmark confirms reduced transfer size versus direct bundling, not faster
 compilation. Regression coverage includes ambiguous captions, image-only
 messages, concurrent requests, incremental/partial/truncated sessions, archived
 rollouts, backup eviction/regeneration, row reuse and complete owned DOM cleanup.
+
+### Paseo 0.11.1 minimum-version follow-up (2026-10-13)
+
+All four remote daemons use 0.11.1. Comparing release commits
+`ab10a6694ccf068959d1a6b67b6c915e21a9fe91` (0.11.1) and
+`75953250959979b8f088bbca8dbd6ee61d0151b1` (0.11.2) shows unchanged plugin,
+client, protocol, server and app JavaScript sources. The patch release changes
+package versions and removes the iOS native-text-reflow patch. The SDK stays
+pinned to 0.11.2; the runtime minimum is corrected to `>=0.11.1` so those existing
+daemons can install the plugin. This does not change the image-recovery or
+rendering implementation. The release record in the task state tracks each
+daemon's identity, exact plugin revision, ready logs, bundle and RPC verification.
+The protocol's actual compatibility check accepts 0.11.1 and 0.11.2 and rejects
+0.11.0 for both app and daemon. TypeScript and all 392 tests pass; the M5 reload
+is running and serves the same 241,742 raw / 60,730 gzip byte client bundle.
 
 ## Previous performance hardening record
 

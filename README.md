@@ -70,6 +70,6 @@ use a five-second cross-bundle lease: a healthy reload takes ownership without
 flashing native bubbles, while a plugin that does not return still has its
 old card styles removed after the grace period.
 
-Requires Paseo >= 0.11.2 in both the app and daemon, with plugins enabled on the daemon (`Settings → Plugins → Enable plugins`, or `pluginsEnabled: true` in the daemon config).
+Requires Paseo >= 0.11.1 in both the app and daemon, with plugins enabled on the daemon (`Settings → Plugins → Enable plugins`, or `pluginsEnabled: true` in the daemon config). The plugin is built against SDK 0.11.2; its APIs are also available in 0.11.1.
 
 Paseo controls the reading width through **Settings → Appearance → Layout → Content width**. The plugin no longer widens timeline wrappers or changes native tool-row spacing. Existing experimental widening settings are ignored; reloading clears width overrides left by the old plugin without changing your saved Paseo appearance settings.
