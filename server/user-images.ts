@@ -9,7 +9,7 @@ import { userImagesRpc, type UserImageResult } from "../shared/review.ts";
 
 type ImageRef = { path: string | null; mime: string; index: number; hash: string };
 type Row = { id: string; textHash: string; timestamp: number; offset: number; bytes: number; images: ImageRef[] };
-type Index = { file: string; size: number; mtime: number; inode: number; offset: number; rows: Row[] };
+type Index = { file: string; size: number; mtime: number; inode: number; offset: number; partialStart: boolean; rows: Row[] };
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const MAX_RECORD = 64 * 1024 * 1024;
@@ -40,8 +40,8 @@ function imageRecord(line: string, offset: number, bytes: number): Row | null {
 }
 
 /** Stream records with byte offsets; incomplete last writes are retried next time. */
-async function scan(file: string, start: number, end: number, consume: (row: Row) => void): Promise<number> {
-  if (end - start > MAX_SCAN) throw new Error("The Codex session exceeds the image-index scan budget.");
+async function scan(file: string, start: number, end: number, consume: (row: Row) => void, maxBytes: number, skipFirst: boolean): Promise<number> {
+  if (end - start > maxBytes) throw new Error("The Codex session exceeds the image-index scan budget.");
   let offset = start, pieces: Buffer[] = [], length = 0;
   const deadline = Date.now() + 10_000;
   if (start >= end) return start;
@@ -52,6 +52,8 @@ async function scan(file: string, start: number, end: number, consume: (row: Row
     while (from < buffer.length) {
       const newline = buffer.indexOf(10, from);
       const until = newline < 0 ? buffer.length : newline + 1;
+      // A recent window may begin inside a record; discard that fragment without buffering it.
+      if (skipFirst) { offset += until - from; if (newline >= 0) skipFirst = false; from = until; continue; }
       pieces.push(buffer.subarray(from, until)); length += until - from;
       if (length > MAX_RECORD) throw new Error("A Codex session record exceeds the image-index budget.");
       if (newline >= 0) {
@@ -65,7 +67,7 @@ async function scan(file: string, start: number, end: number, consume: (row: Row
   return offset;
 }
 
-export function createUserImageService({ codexHome = process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex"), maxBackupBytes = MAX_BACKUP } = {}) {
+export function createUserImageService({ codexHome = process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex"), maxBackupBytes = MAX_BACKUP, maxScanBytes = MAX_SCAN } = {}) {
   const indexes = new Map<string, Index>();
   const pending = new Map<string, Promise<Index>>();
   const pendingBackups = new Map<string, Promise<void>>();
@@ -107,14 +109,14 @@ export function createUserImageService({ codexHome = process.env.CODEX_HOME ?? p
         previous.file = file;
         indexes.delete(sessionId); indexes.set(sessionId, previous); return previous;
       }
-      const append = previous && info.ino === previous.inode && info.size > previous.size;
-      const next: Index = { file, size: info.size, mtime: info.mtimeMs, inode: info.ino, offset: append ? previous.offset : 0, rows: append ? [...previous.rows] : [] };
-      const start = next.offset;
+      const append = previous && info.ino === previous.inode && info.size > previous.size && info.size - previous.offset <= maxScanBytes;
+      const start = append ? previous.offset : Math.max(0, info.size - maxScanBytes);
+      const next: Index = { file, size: info.size, mtime: info.mtimeMs, inode: info.ino, offset: start, partialStart: append ? previous.partialStart : start > 0, rows: append ? [...previous.rows] : [] };
       let metadataBytes = next.rows.reduce((sum, row) => sum + JSON.stringify(row).length * 2, 0);
       next.offset = await scan(file, start, info.size, row => {
         next.rows.push(row); metadataBytes += JSON.stringify(row).length * 2;
-        while (next.rows.length > 2_000 || metadataBytes > 2 * 1024 * 1024) metadataBytes -= JSON.stringify(next.rows.shift()!).length * 2;
-      });
+        while (next.rows.length > 2_000 || metadataBytes > 2 * 1024 * 1024) { metadataBytes -= JSON.stringify(next.rows.shift()!).length * 2; next.partialStart = true; }
+      }, maxScanBytes, !append && start > 0);
       scans++; scannedBytes += info.size - start;
       if (!disposed) {
         indexes.delete(sessionId); indexes.set(sessionId, next);
@@ -189,6 +191,8 @@ export function createUserImageService({ codexHome = process.env.CODEX_HOME ?? p
       const source = await index(sessionId);
       const id = input.messageId?.replace(/^msg_/, "");
       const exact = id ? source.rows.filter(row => row.id.replace(/^msg_/, "") === id) : [];
+      // Near a clipped start, an omitted earlier message could make a text/time match ambiguous.
+      if (!exact.length && source.partialStart && source.rows[0] && input.timestamp - 2_000 < source.rows[0].timestamp) return { status: "unavailable", images: [] };
       const textHash = hash(input.text);
       const candidates = exact.length ? exact : source.rows.filter(row => row.textHash === textHash && row.timestamp >= input.timestamp - 2_000 && row.timestamp <= input.timestamp + 60_000);
       if (candidates.length > 1) return { status: "ambiguous", images: [] };

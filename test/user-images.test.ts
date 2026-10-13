@@ -11,11 +11,11 @@ const time = Date.parse("2026-10-13T14:16:16Z");
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
 const roots: string[] = [];
 after(async () => { for (const root of roots) await rm(root, { recursive: true, force: true }); });
-async function fixture() {
+async function fixture(maxScanBytes?: number) {
   const home = await mkdtemp(join(tmpdir(), "inline-review-codex-")); roots.push(home);
   const directory = join(home, "sessions", "2026", "10", "01"); await mkdir(directory, { recursive: true });
   const file = join(directory, `rollout-fixture-${sessionId}.jsonl`);
-  const service = createUserImageService({ codexHome: home, maxBackupBytes: png.length });
+  const service = createUserImageService({ codexHome: home, maxBackupBytes: png.length, maxScanBytes });
   const request = { messageId: "client-id", text: "Photo", timestamp: time };
   return { file, service, request };
 }
@@ -103,6 +103,26 @@ test("a quoted arbitrary file path cannot become an attachment, and invalid sess
     const result = await f.service.resolve(sessionId, f.request);
     assert.notEqual(result.images[0].path, secret); assert.deepEqual(await readFile(result.images[0].path), png);
     assert.equal((await f.service.resolve("../other-session", f.request)).status, "error");
+  } finally { await f.service.dispose(); }
+});
+
+test("large sessions index a bounded recent window and preserve backup offsets across window resets", async () => {
+  const limit = 1_024; const f = await fixture(limit);
+  const padding = JSON.stringify({ type: "event_msg", payload: { padding: "x".repeat(2_000) } }) + "\n";
+  await writeFile(f.file, row("outside", "Boundary", time - 500) + "\n" + padding + row("boundary", "Boundary", time) + "\n" + row("recent", "Photo", time + 10_000) + "\n");
+  try {
+    const recent = await f.service.resolve(sessionId, { ...f.request, timestamp: time + 10_000 });
+    assert.ok(f.service.diagnostics().scannedBytes <= limit, "initial reads must remain inside the scan budget");
+    assert.equal(recent.status, "ready"); assert.deepEqual(await readFile(recent.images[0].path), png);
+    assert.equal((await f.service.resolve(sessionId, { ...f.request, text: "Boundary" })).status, "unavailable", "a clipped time window cannot prove a unique match");
+    assert.equal((await f.service.resolve(sessionId, { ...f.request, messageId: "boundary" })).status, "ready");
+    const previousBytes = f.service.diagnostics().scannedBytes;
+    await appendFile(f.file, padding + row("newest", "New", time + 100_000) + "\n");
+    const newest = await f.service.resolve(sessionId, { ...f.request, messageId: "newest" });
+    assert.equal(newest.status, "ready"); assert.deepEqual(await readFile(newest.images[0].path), png);
+    assert.ok(f.service.diagnostics().scannedBytes - previousBytes <= limit);
+    await f.service.preparePath(recent.images[0].path);
+    assert.deepEqual(await readFile(recent.images[0].path), png);
   } finally { await f.service.dispose(); }
 });
 

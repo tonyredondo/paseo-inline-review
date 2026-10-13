@@ -95,7 +95,11 @@ archived rollouts remain discoverable. Cleanup removes only the owned directory.
 
 Bounds: four session indexes and concurrent scans, 2,000 user records / 2 MiB
 metadata per index, 256 MiB per scan, 64 MiB per record and a ten-second scan
-deadline. Backup payloads use a 32 MiB disk LRU, with at most 512 references and
+deadline. Larger sessions start within the most recent 256 MiB and skip the
+leading record fragment without buffering it. An append exceeding that budget
+resets the recent window. Text/time matching near a clipped start returns
+unavailable because an omitted earlier record could make it ambiguous; a
+canonical ID still identifies a retained record. Backup payloads use a 32 MiB disk LRU, with at most 512 references and
 20 MiB per recovered image. The client metadata cache evicts inactive entries
 above 256; pending loads are shared and retries are bounded. Image bytes stay in
 the existing bounded preview cache. Recovery errors, unavailable sessions and
@@ -143,6 +147,15 @@ daemon's identity, exact plugin revision, ready logs, bundle and RPC verificatio
 The protocol's actual compatibility check accepts 0.11.1 and 0.11.2 and rejects
 0.11.0 for both app and daemon. TypeScript and all 392 tests pass; the M5 reload
 is running and serves the same 241,742 raw / 60,730 gzip byte client bundle.
+
+The real M2 Codex session exceeded the initial scan budget during rollout.
+A focused regression now covers bounded initial reads, mid-record starts,
+unsafe boundary matching, window resets and exact backup regeneration from
+absolute offsets. It failed before the bounded-window correction and passes
+afterward. The scan and transfer limits are unchanged; earlier messages outside
+the retained window remain unavailable. TypeScript and all 393 tests pass; after
+the M5 reload, the original iPhone attachment and its 10,984-byte thumbnail still
+load successfully. The authored client graph and its installed size are unchanged.
 
 ## Previous performance hardening record
 
