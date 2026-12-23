@@ -1,4 +1,5 @@
 import { useReviewTranslation } from "./translations";
+import { useStepFocus } from "./web";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -36,6 +37,7 @@ export function ZoomableImage({ uri, label, theme, onError, onNavigate, sideCont
   const [frame, setFrame] = useState<Size>({ width: 0, height: 0 });
   const [source, setSource] = useState<Size | null>(null);
   const [position, setPosition] = useState(FIT);
+  const focus = useStepFocus(position.scale, 1, MAX_ZOOM);
   const current = useRef(FIT);
   const gesture = useRef<Gesture | null>(null);
   useEffect(() => {
@@ -111,16 +113,20 @@ export function ZoomableImage({ uri, label, theme, onError, onNavigate, sideCont
   const zoomButton = (step: 1 | -1) => {
     const disabled = position.scale === (step === 1 ? MAX_ZOOM : 1);
     return (
-      <Pressable key={step} accessibilityRole="button" accessibilityLabel={t(step === 1 ? "zoomIn" : "zoomOut")}
+      <Pressable key={step} ref={step === 1 ? focus.next : focus.previous}
+        accessibilityRole="button" accessibilityLabel={t(step === 1 ? "zoomIn" : "zoomOut")}
         accessibilityState={{ disabled }} disabled={disabled}
-        onPress={() => update({ ...current.current, scale: current.current.scale + step })}
+        onPress={() => {
+          focus.remember();
+          update({ ...current.current, scale: current.current.scale + step });
+        }}
         style={[buttonStyle, { opacity: disabled ? 0.3 : 1 }]}>
         <Icon name={step === 1 ? "ZoomIn" : "ZoomOut"} size={20} color={theme.colors.foreground} />
       </Pressable>
     );
   };
   return (
-    <View style={{ flex: 1, minHeight: 0, flexDirection: sideControlWidth ? "row-reverse" : "column", gap: 8 }}>
+    <View ref={focus.group} style={{ flex: 1, minHeight: 0, flexDirection: sideControlWidth ? "row-reverse" : "column", gap: 8 }}>
       <View
         {...responder.panHandlers}
         accessibilityLabel={t("zoomable")}

@@ -312,6 +312,12 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
 
 const noteSchema = z.string();
 
+type PanelAction = "header" | "clear" | "cancel" | `edit:${string}`;
+
+function editAction(comment?: ReviewComment): PanelAction {
+  return comment ? `edit:${comment.id}` : "header";
+}
+
 export function ReviewPanel({ params: { agentId }, tab, theme, layout, getComposer }: PluginAgentPanelProps & {
   getComposer(): PluginComposer | undefined;
 }) {
@@ -322,7 +328,8 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
   const saveFailed = useSyncExternalStore(subscribePersistence, () => hasSaveError(agentId));
   const [composer] = useComposers({ agentId });
   const [note, setNote] = useTabState(tab, noteSchema, "");
-  const [editing, setEdit] = useState<{ original: ReviewComment; text: string } | null>(null);
+  const [editing, setEdit] = useState<{ original: ReviewComment; text: string; index: number } | null>(null);
+  const returnFocus = useRef<PanelAction | null>(null);
   const [confirmClear, setConfirmClear] = useState<ReviewComment[] | null>(null);
   useEffect(() => {
     if (confirmClear && confirmClear !== comments) {
@@ -331,9 +338,10 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
     }
   }, [comments, confirmClear, toast, t]);
   const conflict = editing ? editConflict(editing.original) : false;
-  // Keep the draft and its editor mounted even when the daemon removes the source.
+  // Keep the draft in its slot when another device deletes the source.
+  // Moving a focused editor to the end of a long review puts it offscreen.
   const cards = editing && !comments.some(comment => comment.id === editing.original.id)
-    ? [...comments, editing.original] : comments;
+    ? [...comments.slice(0, editing.index), editing.original, ...comments.slice(editing.index)] : comments;
   const hasContent = pending.length > 0 || note.trim().length > 0;
   const canSend = hasContent && !busy && !editing && !confirmClear && status === "ready";
   const title = pending.length ? `${t("review")} (${pending.length})` : t("title");
@@ -356,9 +364,31 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
     padding: 10, borderRadius: 8, minHeight: 60, maxHeight: 160, textAlignVertical: "top",
   } as const;
 
+  // Actions can replace the focused button or move a saved draft to another
+  // card. Only the requested control should reclaim focus after the update.
+  function actionRef(key: PanelAction) {
+    return (view: View | null) => {
+      if (!view || returnFocus.current !== key) return;
+      returnFocus.current = null;
+      if (layout.platform === "web") view.focus();
+    };
+  }
+
+  function finishEdit(comment?: ReviewComment) {
+    returnFocus.current = editAction(comment);
+    setEdit(null);
+  }
+
+  function cancelEdit() {
+    if (!editing) return;
+    finishEdit(comments.find(comment => comment.id === editing.original.id)
+      ?? comments[Math.min(editing.index, comments.length - 1)]);
+  }
+
   function saveEdit() {
     if (!editing?.text.trim() || readStatus(agentId) !== "ready") return;
-    if (saveCommentEdit(editing.original, editing.text, conflict)) setEdit(null);
+    const saved = saveCommentEdit(editing.original, editing.text, conflict);
+    if (saved) finishEdit(saved);
   }
 
   async function submit() {
@@ -395,13 +425,15 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
       style={{ flex: 1, backgroundColor: colors.surface0 }}
       contentContainerStyle={{ flexGrow: 1, padding: layout.compact ? 14 : 20, gap: 12 }}
       keyboardShouldPersistTaps="handled">
-      <View style={{ ...row, justifyContent: "space-between" }}>
+      <View ref={actionRef("header")} tabIndex={layout.platform === "web" ? -1 : undefined}
+        style={{ ...row, justifyContent: "space-between" }}>
         <Text style={{ color: colors.foreground, fontSize: fontSize?.xl ?? 19, fontWeight: "600" }}>{title}</Text>
         {!confirmClear && !editing && !busy && (
           <View style={row}>
             {pending.length > 0 && (
               <Pressable accessibilityRole="button" disabled={stale} style={changeAction} hitSlop={6} onPress={() => {
                 if (readStatus(agentId) !== "ready") return;
+                returnFocus.current = editAction(pending[0]);
                 markCommentsSent(pending);
                 saveStatus(true);
               }}>
@@ -409,7 +441,10 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
               </Pressable>
             )}
             {(comments.length > 0 || Boolean(note)) && (
-              <Pressable accessibilityRole="button" disabled={stale} style={changeAction} hitSlop={6} onPress={() => setConfirmClear(comments)}>
+              <Pressable ref={actionRef("clear")} accessibilityRole="button" disabled={stale} style={changeAction} hitSlop={6} onPress={() => {
+                returnFocus.current = "cancel";
+                setConfirmClear(comments);
+              }}>
                 <Text style={danger}>{t("clear")}</Text>
               </Pressable>
             )}
@@ -428,7 +463,10 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
       {confirmClear && (
         <View style={row}>
           <Text style={{ ...muted, flexShrink: 1 }}>{t("confirmClear")}</Text>
-          <Pressable accessibilityRole="button" style={action} hitSlop={6} onPress={() => setConfirmClear(null)}>
+          <Pressable ref={actionRef("cancel")} accessibilityRole="button" style={action} hitSlop={6} onPress={() => {
+            returnFocus.current = "clear";
+            setConfirmClear(null);
+          }}>
             <Text style={button}>{t("cancel")}</Text>
           </Pressable>
           <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale} onPress={() => {
@@ -438,6 +476,7 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
               toast.show(t("clearChanged"));
               return;
             }
+            returnFocus.current = "header";
             setNote("");
             setConfirmClear(null);
             saveStatus();
@@ -454,7 +493,7 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
             {t("empty")} {t(hasTouchInput(layout) ? "touchHint" : "desktopHint")}
           </Text>
         )}
-        {cards.map(comment => (
+        {cards.map((comment, index) => (
           <View key={comment.id} style={{
             borderRadius: 10, backgroundColor: colors.surface1, borderColor: colors.border, borderWidth: 1,
             borderLeftWidth: 3, borderLeftColor: comment.status === "pending" ? colors.accent : colors.border,
@@ -482,7 +521,7 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
                   value={editing.text}
                   onChangeText={text => setEdit({ ...editing, text })}
                   save={saveEdit}
-                  cancel={() => setEdit(null)}
+                  cancel={cancelEdit}
                   style={input}
                 />
                 <View style={row}>
@@ -491,7 +530,7 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
                     <Text style={button}>{t(conflict ? "saveAsNew" : "save")}</Text>
                   </Pressable>
                   <Shortcut action="save-comment" />
-                  <Pressable accessibilityRole="button" style={action} hitSlop={6} onPress={() => setEdit(null)}>
+                  <Pressable accessibilityRole="button" style={action} hitSlop={6} onPress={cancelEdit}>
                     <Text style={muted}>{t("cancel")}</Text>
                   </Pressable>
                 </View>
@@ -501,12 +540,14 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
                 <Text selectable style={{ color: colors.foreground, fontSize: fontSize?.content ?? 14 }}>{comment.text}</Text>
                 {!editing && !confirmClear && (
                   <View style={row}>
-                    <Pressable accessibilityRole="button" style={action} hitSlop={6} onPress={() => setEdit({ original: comment, text: comment.text })}>
+                    <Pressable ref={actionRef(editAction(comment))} accessibilityRole="button" style={action} hitSlop={6}
+                      onPress={() => setEdit({ original: comment, text: comment.text, index })}>
                       <Text style={button}>{t("edit")}</Text>
                     </Pressable>
                     {comment.status === "sent" ? (
                       <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale} onPress={() => {
                         if (readStatus(agentId) !== "ready") return;
+                        returnFocus.current = editAction(comment);
                         reopenComment(comment);
                         saveStatus();
                       }}>
@@ -514,7 +555,11 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
                       </Pressable>
                     ) : (
                       <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale}
-                        onPress={() => { if (readStatus(agentId) === "ready") removeComment(comment); }}>
+                        onPress={() => {
+                          if (readStatus(agentId) !== "ready") return;
+                          returnFocus.current = editAction(comments[index + 1] ?? comments[index - 1]);
+                          removeComment(comment);
+                        }}>
                         <Text style={danger}>{t("delete")}</Text>
                       </Pressable>
                     )}

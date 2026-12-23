@@ -11,7 +11,7 @@ import {
 import { decodeMarkdownPath, type InlineToken, type LocalFileTarget } from "../shared/markdown-parse";
 import { COMPACT_IMAGE_VIEWER_MAX_BYTES, FILE_TRANSFER_CHUNK_BYTES, localImagePreviewRpc, openLocalFileRpc } from "../shared/review";
 import { retainFullImage, retainImagePreview, retryFullImage, retryImagePreview, type FullImageLoader, type ThumbnailState } from "./image-preview-store";
-import { listenImageViewerKeys } from "./web";
+import { listenImageViewerKeys, useStepFocus } from "./web";
 import { useDownload } from "./use-download";
 import { ZoomableImage } from "./image-zoom";
 
@@ -211,8 +211,12 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   const enlargeRef = useRef<View>(null);
   const afterClose = useRef<(() => void) | undefined>(undefined);
   const thumbnails = useRef<NativeFlatList<GalleryImage>>(null);
+  const previewFocus = useStepFocus(index, 0, images.length - 1);
+  const viewerFocus = useStepFocus(index, 0, images.length - 1);
   const select = (next: number): void => {
-    if (images[next] && next !== index) setSelected({ index: next, image: images[next] });
+    if (!images[next] || next === index) return;
+    (expanded ? viewerFocus : previewFocus).remember();
+    setSelected({ index: next, image: images[next] });
   };
   const dismiss = (next?: () => void): void => {
     afterClose.current = next;
@@ -258,10 +262,11 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   if (!image) return null;
   const open = (source: "preview" | "controls"): void => { setEnabled(true); setExpanded(source); };
   const controlSize = compact ? 44 : 36;
-  const arrow = (direction: -1 | 1, size: number) => {
+  const arrow = (direction: -1 | 1, size: number, focus: typeof previewFocus) => {
     const disabled = direction < 0 ? index === 0 : index === images.length - 1;
     return (
       <Pressable
+        ref={direction < 0 ? focus.previous : focus.next}
         accessibilityRole="button"
         accessibilityLabel={direction < 0 ? t("previousImage") : t("nextImage")}
         accessibilityState={{ disabled }}
@@ -302,18 +307,18 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
       )}
     />
   ) : null;
-  const controls = (size: number, spread = false) => images.length > 1 ? (
+  const controls = (focus: typeof previewFocus, size = controlSize, spread = false) => images.length > 1 ? (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginRight: spread ? "auto" : undefined }}>
-      {arrow(-1, size)}
+      {arrow(-1, size, focus)}
       <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foregroundMuted, fontSize: 12, minWidth: 38, textAlign: "center" }}>{`${index + 1} / ${images.length}`}</Text>
-      {arrow(1, size)}
+      {arrow(1, size, focus)}
     </View>
   ) : null;
   // Keep the 44-point navigation targets out of the caption row on narrow screens.
-  const navigationRow = stackPreview && images.length > 1 ? <View style={{ alignItems: "center" }}>{controls(controlSize)}</View> : null;
+  const navigationRow = (focus: typeof previewFocus) => <View style={{ alignItems: "center" }}>{controls(focus)}</View>;
   const caption = <ImageCaption image={image} theme={theme} fontSize={14} />;
   return (
-    <View accessibilityLabel={t("gallery")}
+    <View ref={previewFocus.group} accessibilityLabel={t("gallery")}
       onLayout={viewerOnly ? undefined : event => setNarrowPane(event.nativeEvent.layout.width < 352)}
       style={viewerOnly ? { position: "absolute", width: 0, height: 0 } : { alignSelf: "center", width: "100%", maxWidth: compact ? 380 : 560, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 12, backgroundColor: theme.colors.surface1, overflow: "hidden" }}>
       {!viewerOnly ? <>
@@ -322,11 +327,11 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 10, padding: 12 }}>
         <ImageCaption image={image} theme={theme} />
-        {stackPreview ? null : controls(controlSize)}
+        {stackPreview ? null : controls(previewFocus)}
         {onImageComment ? <Pressable accessibilityRole="button" accessibilityLabel={t("commentImage")} onPress={() => onImageComment(image, index)} style={{ width: controlSize, height: controlSize, alignItems: "center", justifyContent: "center", borderRadius: 8, backgroundColor: theme.colors.surface2 }}><Icon name="MessageSquare" size={17} color={theme.colors.foreground} /></Pressable> : null}
         <Pressable ref={enlargeRef} accessibilityRole="button" accessibilityLabel={t("enlarge")} onPress={() => open("controls")} style={{ width: controlSize, height: controlSize, borderRadius: 8, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.surface2 }}><Icon name="Maximize2" size={17} color={theme.colors.foreground} /></Pressable>
       </View>
-      {navigationRow && <View style={{ paddingBottom: 8 }}>{navigationRow}</View>}
+      {stackPreview && images.length > 1 ? <View style={{ paddingBottom: 8 }}>{navigationRow(previewFocus)}</View> : null}
       {image.linkUrl && onLinkPress ? <Pressable accessibilityRole="link" accessibilityLabel={t("imageLink")} onPress={() => onLinkPress(image.linkUrl!)} style={{ minHeight: compact ? 44 : 32, justifyContent: "center", paddingHorizontal: 12 }}><Text style={{ color: readableInk(theme.colors.accent, theme.colors.surface1), fontSize: 12 }}>{t("openLink")}</Text></Pressable> : null}
       {!expanded && strip ? <View style={{ paddingBottom: 12 }}>{strip}</View> : null}
       </> : null}
@@ -341,7 +346,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
           onRequestClose={close}
           onShow={() => closeRef.current?.focus()}
         >
-          <SafeAreaView accessibilityLabel={t("viewerContent")} style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
+          <SafeAreaView ref={viewerFocus.group} accessibilityLabel={t("viewerContent")} style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
             onLayout={({ nativeEvent: { layout: { width, height } } }) => {
               // Stacked controls use up to 260 points, even in a square split pane.
               const short = height <= 420 || (height <= 500 && width > height);
@@ -351,7 +356,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
               {stackCaption && <View style={{ flexDirection: "row" }}>{caption}</View>}
               <View style={{ flexDirection: "row", alignItems: "center", gap: stackCaption ? 6 : compact || sideControls ? 8 : 12 }}>
                 {!stackCaption && caption}
-                {sideControls ? controls(44, stackCaption) : compact ? null : controls(controlSize)}
+                {sideControls ? controls(viewerFocus, 44, stackCaption) : compact ? null : controls(viewerFocus)}
                 {canDownload ? <Pressable accessibilityRole="button" accessibilityLabel={t("original")} accessibilityState={{ disabled: downloadProgress !== null }}
                   disabled={downloadProgress !== null} onPress={() => download(target.path, imageLabel(image, t))}
                   style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
@@ -360,7 +365,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
                 {onImageComment ? <Pressable accessibilityRole="button" accessibilityLabel={t("commentImage")} onPress={() => dismiss(() => onImageComment(image, index))} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 8, backgroundColor: theme.colors.surface2 }}><Icon name="MessageSquare" size={17} color={theme.colors.foreground} /></Pressable> : null}
                 <Pressable ref={closeRef} accessibilityRole="button" accessibilityLabel={t("closeViewer")} onPress={close} style={{ width: 44, height: 44, borderRadius: 8, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.surface2 }}><Icon name="X" size={20} color={theme.colors.foreground} /></Pressable>
               </View>
-              {!sideControls && compact && navigationRow}
+              {!sideControls && compact && images.length > 1 ? navigationRow(viewerFocus) : null}
             </View>
             <View style={[{ flex: 1, minHeight: 0 }, sideControls
               ? { flexDirection: "row", paddingHorizontal: 8, paddingBottom: 8, gap: 8 }

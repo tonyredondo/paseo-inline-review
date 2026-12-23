@@ -82,6 +82,31 @@ type WebGlobals = typeof globalThis & {
   showSaveFilePicker?(options: { suggestedName: string }): Promise<SaveFileHandle>;
 };
 
+type FocusDocument = { activeElement: unknown; body: unknown };
+
+/** Browsers drop focus when a step disables its button or replaces the
+ * image's zoom controls. Continue in the same direction when possible. */
+export function useStepFocus(value: number, min: number, max: number) {
+  const group = useRef<View>(null);
+  const previous = useRef<View>(null);
+  const next = useRef<View>(null);
+  const pending = useRef<{ page: FocusDocument; from: number } | null>(null);
+  function remember() {
+    if (Platform.OS !== "web" || !group.current) return;
+    const root = group.current as unknown as { ownerDocument: FocusDocument; contains(node: unknown): boolean };
+    const page = root.ownerDocument;
+    pending.current = root.contains(page.activeElement) ? { page, from: value } : null;
+  }
+  useLayoutEffect(() => {
+    const saved = pending.current;
+    pending.current = null;
+    if (!saved || saved.page.activeElement !== saved.page.body || min === max) return;
+    const forward = value === min || (value < max && value > saved.from);
+    (forward ? next : previous).current?.focus();
+  }, [value, min, max]);
+  return { group, previous, next, remember };
+}
+
 /** Keyboard navigation belongs only to an open image viewer. */
 export function listenImageViewerKeys(onKey: (key: "ArrowLeft" | "ArrowRight" | "Escape") => void): () => void {
   if (Platform.OS !== "web") return () => {};

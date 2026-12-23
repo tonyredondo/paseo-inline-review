@@ -76,6 +76,34 @@ test("shortenQuote flattens whitespace and truncates", () => {
   assert.equal(shortenQuote("short"), "short");
 });
 
+test("embedded pictures leave room for their labels and surrounding words in review quotes", () => {
+  const uri = "data:image/jpeg;base64," + "ABCD".repeat(90);
+  const text = `![Chart](${uri}) ![](<${uri}> "Photo")\n\nCheck the totals.`;
+  const paragraphText = shortenQuote(text);
+  assert.equal(paragraphText, "[Chart] [Image] Check the totals.");
+  assert.equal(reviewCommentQuote({ paragraphText, target: { kind: "response" } }),
+    "Entire response: [Chart] [Image] Check the totals.");
+  assert.equal(reviewCommentQuote({ paragraphText: text }), paragraphText);
+  assert.equal(shortenQuote("![File](file:///report.png)"), "![File](file:///report.png)");
+  assert.doesNotMatch(shortenQuote(`![Chart][id]\n[id]: <${uri}>\nCheck the totals.`), /base64|ABCD/);
+  assert.equal(shortenQuote(`![Chart](${uri}`), "[Chart]…", "a streaming URL need not be complete");
+});
+
+test("a truncated review never splits a non-BMP character at either quote boundary", () => {
+  const nearEnd = "a".repeat(278);
+  assert.equal(shortenQuote(nearEnd + "📷."), nearEnd + "…");
+  assert.equal(shortenQuote(nearEnd + "📷"), nearEnd + "📷");
+  assert.equal(shortenQuote("a".repeat(277) + "📷.."), "a".repeat(277) + "📷…");
+  const prefix = "Entire response: ";
+  const before = "a".repeat(278 - prefix.length);
+  const comment = reviewCommentSchema.parse({
+    agentId: "a", messageId: "m", paragraphText: shortenQuote(before + "📷 after"),
+    paragraphIndex: -1, target: { kind: "response" }, status: "pending",
+    id: "c", text: "Which camera?", createdAt: "2026-03-08",
+  });
+  assert.equal(parseReviewMessage(formatReview([comment])).entries[0].quote, prefix + before + "…");
+});
+
 test("formatReview emits numbered quotes and comments", () => {
   const out = formatReview([
     {

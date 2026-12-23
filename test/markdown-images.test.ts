@@ -1103,6 +1103,80 @@ class ZoomFixture {
 }
 const touch = (...points: [number, number][]) => ({ nativeEvent: { touches: points.map(([locationX, locationY]) => ({ locationX, locationY })) } });
 
+// Simulate the browser moving focus to the document when a control
+// becomes disabled, or when changing photos replaces the zoom controls.
+function focusGroup(tree: unknown, lower: string, higher: string) {
+  const page = { body: {}, activeElement: {} };
+  const button = (label: string) => {
+    const el = descendants(tree).find(node => node.props.accessibilityLabel === label)!;
+    const node = { focus() { page.activeElement = node; } };
+    const ref = el.props.ref as { current: unknown } | undefined;
+    if (ref) ref.current = node;
+    return node;
+  };
+  const less = button(lower), more = button(higher), zoom = {};
+  const root = tree as Element;
+  const ref = root.props.ref as { current: unknown } | undefined;
+  if (ref) ref.current = { ownerDocument: page, contains: (node: object) => [less, more, zoom].includes(node) };
+  return { less, more, zoom, page };
+}
+
+test("gallery navigation restores lost focus at both ends without taking it from another control", () => {
+  const gallery = new GalleryFixture();
+  try {
+    const { less, more, page } = focusGroup(gallery.tree, "Previous image", "Next image");
+    const step = (name: string, after: object) => {
+      const button = descendants(gallery.tree).find(node => node.props.accessibilityLabel === name)!;
+      (button.props.onPress as () => void)();
+      page.activeElement = after;
+      gallery.render();
+    };
+    more.focus();
+    step("Next image", more);
+    assert.equal(page.activeElement, more);
+    step("Next image", page.body);
+    assert.equal(page.activeElement, less);
+    step("Previous image", less);
+    step("Previous image", page.body);
+    assert.equal(page.activeElement, more);
+    step("Next image", more);
+    const other = {};
+    step("Next image", other);
+    assert.equal(page.activeElement, other);
+  } finally { gallery.dispose(); }
+});
+
+test("arrow keys keep focus in the viewer when switching images replaces zoom buttons", () => {
+  const gallery = new GalleryFixture();
+  try {
+    gallery.press("Enlarge image");
+    const modal = descendants(gallery.tree).find(node => node.type === "SafeAreaView")!;
+    const { more, zoom, page } = focusGroup(modal, "Previous image", "Next image");
+    page.activeElement = zoom;
+    for (const listener of keys) listener({ key: "ArrowRight", preventDefault() {} });
+    page.activeElement = page.body;
+    gallery.render();
+    assert.equal(page.activeElement, more);
+  } finally { gallery.dispose(); }
+});
+
+test("the keyboard can reverse zoom at either limit without losing focus", () => {
+  const zoom = new ZoomFixture();
+  try {
+    const { less, more, page } = focusGroup(zoom.tree, "Zoom out", "Zoom in");
+    for (const [label, from, to] of [["Zoom in", more, less], ["Zoom out", less, more]] as const) {
+      from.focus();
+      for (let i = 0; i < 3; i++) zoom.press(label);
+      assert.equal(page.activeElement, from);
+      const button = descendants(zoom.tree).find(node => node.props.accessibilityLabel === label)!;
+      (button.props.onPress as () => void)();
+      page.activeElement = page.body;
+      zoom.render();
+      assert.equal(page.activeElement, to);
+    }
+  } finally { zoom.scope.dispose(); }
+});
+
 test("zoom buttons follow visual order by keyboard and fit inside narrow side controls", () => {
   const fixture = new ZoomFixture();
   try {

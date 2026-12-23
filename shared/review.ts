@@ -1,6 +1,6 @@
 import { defineRpc, defineSubscription, type SubscriptionEvent } from "@getpaseo/plugin";
 import { z } from "zod";
-import { extractRefDefs, parseBlocks, parseInline, reviewParagraphSource, type InlineToken } from "./markdown-parse.ts";
+import { compactQuotedImages, extractRefDefs, parseBlocks, parseInline, reviewParagraphSource, type InlineToken } from "./markdown-parse.ts";
 import { locateReviewTarget, reviewTargetQuote, reviewTargetSchema, sameReviewTarget } from "./review-target.ts";
 export { blockReviewTarget, imageReviewTarget, locateReviewTarget, reviewTargetLabel, sameReviewTarget, tableCellReviewTarget } from "./review-target.ts";
 export type { ReviewTarget } from "./review-target.ts";
@@ -557,8 +557,11 @@ export function splitParagraphs(text: string): string[] {
 const quoteLimit = 280;
 
 export function shortenQuote(text: string): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > quoteLimit ? flat.slice(0, quoteLimit - 1) + "\u2026" : flat;
+  const flat = compactQuotedImages(text).replace(/\s+/g, " ").trim();
+  if (flat.length <= quoteLimit) return flat;
+  // Keep the 280-unit limit without leaving half a surrogate pair before the ellipsis.
+  const end = quoteLimit - 1;
+  return flat.slice(0, /[\uD800-\uDBFF]/.test(flat[end - 1]) ? end - 1 : end) + "\u2026";
 }
 
 export function reviewCommentQuote(

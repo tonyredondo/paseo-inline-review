@@ -342,6 +342,20 @@ const destination = /\([ \t]*(<[^>\n]*>|(?:[^\s()<>]|\((?:[^\s()<>]|\([^\s()<>]*
 const linkLabel = /\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]/.source;
 const reference = /\[([^\]\n]*)\]/.source;
 const imageDestination = "(?:" + destination + "|" + reference + ")";
+const partialImage = /\([ \t]*<?data:image\/[^\s)<>]*$/.source;
+const quotedImage = new RegExp("!" + linkLabel + "(?:" + destination + "|" + partialImage + ")", "gi");
+
+/** Leave original anchors intact. Only the short quote needs a readable
+ * substitute for an embedded image, including a URL still streaming in. */
+export function compactQuotedImages(text: string): string {
+  if (!/data:image\//i.test(text)) return text;
+  return text.replace(quotedImage, (markup, alt: string, url?: string) => {
+    if (url && !/^<?data:image\//i.test(url)) return markup;
+    // Older quotes can end mid-URL at the character limit.
+    return `[${alt.trim() || "Image"}]${url ? "" : "…"}`;
+  }).replace(/<?data:image\/[^\s,<>]+,[^\s)<>]*>?/gi, "…");
+}
+
 const inlinePattern = new RegExp([
   /\*\*(?:[^*]|\*(?!\*))+\*\*|__[^_]+__|~~[^~]+~~|`[^`]+`|\*[^*\n]+\*|_[^_\n]+_|<br\s*\/?>/.source,
   /\[!/.source + linkLabel + imageDestination + "?" + /\]/.source + imageDestination,

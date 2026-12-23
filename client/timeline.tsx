@@ -9,7 +9,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useAgent, usePaseo, useRpc } from "@getpaseo/plugin/client";
-import { classifyLocalFileLink, type LocalFileTarget } from "../shared/markdown-parse";
+import { classifyLocalFileLink, compactQuotedImages, type LocalFileTarget } from "../shared/markdown-parse";
 import { CommentInput } from "./comment-input";
 import { AgentMessageCard, agentMessageSchema } from "./agent-message";
 import { FileRequest } from "./panel";
@@ -31,7 +31,7 @@ import {
   updateTurnAgentStatus,
 } from "./turn-final-store";
 import { z } from "zod";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type TextInputProps, type ViewStyle } from "react-native";
 import {
   reviewItemSchema,
@@ -91,7 +91,8 @@ type EditingTarget = CommentAnchor & {
   /** When set, the editor updates an existing comment instead of adding one. */
   original?: ReviewComment;
 };
-type EditorRequest = EditingTarget & { draft: string };
+type EditorButton = RefObject<View | null>;
+type EditorRequest = EditingTarget & { draft: string; trigger?: EditorButton };
 
 type CodeLineComment = ReviewComment & { codeAnchor: CodeLineAnchor };
 const NO_COMMENTS: ReviewComment[] = [];
@@ -159,10 +160,11 @@ function CommentCard({
   comment: ReviewComment;
   theme: PluginTheme;
   targetLabel?: string;
-  onEdit(comment: ReviewComment): void;
+  onEdit(trigger: EditorButton): void;
   onRemove(comment: ReviewComment): void;
 }) {
   const t = useReviewTranslation();
+  const editButton = useRef<View>(null);
   const sent = comment.status === "sent";
   const stale = useReviewReadStatus(sent ? undefined : comment.agentId) !== "ready";
   const surface = sent ? theme.colors.surface1 : theme.colors.surface2;
@@ -200,7 +202,7 @@ function CommentCard({
           {[t("yourComment"), targetLabel, sent ? t("sent") + " ✓" : t("pending")].filter(Boolean).join(" \u00b7 ")}
         </Text>
         <View style={{ flexDirection: "row", gap: 10, flexShrink: 0 }}>
-          <Pressable accessibilityRole="button" accessibilityLabel={t("editComment")} onPress={() => onEdit(comment)} style={styles.action} hitSlop={4}>
+          <Pressable ref={editButton} accessibilityRole="button" accessibilityLabel={t("editComment")} onPress={() => onEdit(editButton)} style={styles.action} hitSlop={4}>
             <Text style={styles.edit}>{t("edit")}</Text>
           </Pressable>
           {/* Sent comments are part of the conversation: no delete. */}
@@ -281,7 +283,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
       {activeTarget && isReviewTargetAtPath(activeTarget, path) ? editorNode : null}
       {resolvedTargets.filter(entry => isReviewTargetAtPath(entry.target, path)).map(({ comment, target }) => (
         <CommentCard key={comment.id} comment={comment} theme={theme} targetLabel={targetLabel(target, t)}
-          onEdit={() => onSetEditing({ paragraphIndex: index, paragraphText: paragraph, target, draft: comment.text, original: comment })}
+          onEdit={trigger => onSetEditing({ paragraphIndex: index, paragraphText: paragraph, target, draft: comment.text, original: comment, trigger })}
           onRemove={onRemove} />
       ))}
     </>
@@ -302,8 +304,9 @@ const ReviewParagraph = memo(function ReviewParagraph({
           key={comment.id}
           comment={comment}
           theme={theme}
-          onEdit={() =>
+          onEdit={trigger =>
             onSetEditing({
+              trigger,
               paragraphIndex: index,
               itemIndex,
               paragraphText: comment.paragraphText,
@@ -332,8 +335,9 @@ const ReviewParagraph = memo(function ReviewParagraph({
             comment={comment}
             theme={theme}
             targetLabel={t("line", { line: comment.codeAnchor.lineIndex + 1 })}
-            onEdit={() =>
+            onEdit={trigger =>
               onSetEditing({
+                trigger,
                 paragraphIndex: index,
                 paragraphText: comment.paragraphText,
                 codeAnchor: comment.codeAnchor,
@@ -397,8 +401,9 @@ const ReviewParagraph = memo(function ReviewParagraph({
           key={comment.id}
           comment={comment}
           theme={theme}
-          onEdit={() =>
+          onEdit={trigger =>
             onSetEditing({
+              trigger,
               paragraphIndex: index,
               paragraphText: comment.paragraphText,
               draft: comment.text,
@@ -822,7 +827,7 @@ function SentReviewCard({
                     </View>
                   </View>
                 ) : (
-                  <Text style={styles.quote}>{`"${entry.quote}"`}</Text>
+                  <Text style={styles.quote}>{`"${compactQuotedImages(entry.quote)}"`}</Text>
                 )}
                 <Text style={styles.comment}>{entry.comment}</Text>
               </View>
@@ -997,7 +1002,8 @@ function ReviewAssistantMessage({
       }
     }
   }, [byParagraph, responseComments, unattachedComments, data.messageId, data.phase, fragmentRole]);
-  const [editor, setEditor] = useState<{ anchor: EditingTarget; atOpen: string; draft: string } | null>(null);
+  const responseButton = useRef<View>(null);
+  const [editor, setEditor] = useState<{ anchor: EditingTarget; atOpen: string; draft: string; trigger?: EditorButton } | null>(null);
   // Moving the draft can remount its input while the user is typing elsewhere.
   const [focusEditor, setFocusEditor] = useState(true);
   const editorSelection = useRef<TextInputProps["selection"]>(undefined);
@@ -1012,7 +1018,7 @@ function ReviewAssistantMessage({
   const conflict = editing?.original ? editConflict(editing.original) : false;
   const unsaved = conflict || draft !== (editing?.original?.text ?? "");
   const lastTap = useRef<{ anchor: CommentAnchor; time: number; source: string } | null>(null);
-  const openEditor = useCallback(({ draft, ...anchor }: EditorRequest) => {
+  const openEditor = useCallback(({ draft, trigger, ...anchor }: EditorRequest) => {
     lastTap.current = null;
     if (unsaved) {
       toast.show(t("finishComment"));
@@ -1020,8 +1026,13 @@ function ReviewAssistantMessage({
     }
     editorSelection.current = undefined;
     setFocusEditor(true);
-    setEditor({ anchor, atOpen: paragraphStream.current!.text, draft });
+    setEditor({ anchor, atOpen: paragraphStream.current!.text, draft, trigger });
   }, [unsaved, toast, t]);
+  function closeEditor() {
+    // Paragraph gestures have no button, and a moved or deleted card can unmount its own.
+    if (layout.platform === "web") editor?.trigger?.current?.focus();
+    setEditor(null);
+  }
   // Reveal the mounted editor before the next paint. A delayed scroll can
   // move Save under a user's finger and steal focus from a different target.
   const editorRef = useCallback((view: View | null) => {
@@ -1178,7 +1189,7 @@ function ReviewAssistantMessage({
         sourceKey: data.messageId === null || (fragmentRole !== "only" && data.phase === "complete") ? commentKey : null,
       });
     }
-    setEditor(null);
+    closeEditor();
   }
 
   // The inline editor renders either at chunk level (paragraph comments) or
@@ -1205,7 +1216,7 @@ function ReviewAssistantMessage({
         onFocusChange={setFocusEditor}
         selectionRef={editorSelection}
         save={save}
-        cancel={() => setEditor(null)}
+        cancel={closeEditor}
         value={draft}
         onChangeText={(draft) => setEditor({ ...editor, draft })}
         placeholder={t(editing.target?.kind === "response" ? "responseHint" : "commentHint")}
@@ -1217,7 +1228,7 @@ function ReviewAssistantMessage({
           style={[styles.save, !canSave && { opacity: 0.5 }]} onPress={save}>
           <Text style={styles.saveText}>{t(conflict ? "saveAsNew" : editing.original ? "update" : "save")}</Text>
         </Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel={t("cancelComment")} style={styles.cancel} onPress={() => setEditor(null)}>
+        <Pressable accessibilityRole="button" accessibilityLabel={t("cancelComment")} style={styles.cancel} onPress={closeEditor}>
           <Text style={styles.cancelText}>{t("cancel")}</Text>
         </Pressable>
       </View>
@@ -1236,8 +1247,8 @@ function ReviewAssistantMessage({
         hoverKey={finalCardHoverKey}
         compact={layout.compact}
       >
-        {finalCardPosition === "single" || finalCardPosition === "start" ? <Pressable accessibilityRole="button" accessibilityLabel={t("commentResponse")}
-          onPress={() => openEditor({ paragraphIndex: -1, paragraphText: shortenQuote(data.text), target: { kind: "response" }, draft: "" })}
+        {finalCardPosition === "single" || finalCardPosition === "start" ? <Pressable ref={responseButton} accessibilityRole="button" accessibilityLabel={t("commentResponse")}
+          onPress={() => openEditor({ paragraphIndex: -1, paragraphText: shortenQuote(data.text), target: { kind: "response" }, draft: "", trigger: responseButton })}
           style={{ position: "absolute", top: 0, left: 4, minHeight: layout.compact ? 27 : 32, paddingTop: layout.compact ? 5 : 0, paddingHorizontal: 4, flexDirection: "row", alignItems: "center", gap: 6 }}>
           <Icon name="MessageSquare" size={14} color={theme.colors.foregroundMuted} />
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>{t("onResponse")}</Text>
@@ -1246,7 +1257,7 @@ function ReviewAssistantMessage({
         {editing?.target?.kind === "response" ? editorNode : null}
         {responseComments.map(comment => (
           <CommentCard key={comment.id} comment={comment} theme={theme} targetLabel={t("entireResponse")}
-            onEdit={() => openEditor({ paragraphIndex: -1, paragraphText: comment.paragraphText, target: comment.target, draft: comment.text, original: comment })}
+            onEdit={trigger => openEditor({ paragraphIndex: -1, paragraphText: comment.paragraphText, target: comment.target, draft: comment.text, original: comment, trigger })}
             onRemove={removeComment} />
         ))}
       </View> : null}
@@ -1277,7 +1288,7 @@ function ReviewAssistantMessage({
       {unattachedComments.map(comment => (
         <CommentCard key={comment.id} comment={comment} theme={theme}
           targetLabel={comment.target ? `${targetLabel(comment.target, t)} · ${t("sourceChanged")}` : t("sourceChanged")}
-          onEdit={() => openEditor({ ...comment, draft: comment.text, original: comment })}
+          onEdit={trigger => openEditor({ ...comment, draft: comment.text, original: comment, trigger })}
           onRemove={removeComment} />
       ))}
       {finalCardPosition === "start" || finalCardPosition === "middle" ? (

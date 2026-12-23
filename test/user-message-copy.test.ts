@@ -21,7 +21,7 @@ const bridge = {
   loadImages: async (_input: unknown) => ({ status: "ready", images: [{ path: "/daemon/photo.png", alt: "Image" }] }),
 };
 const hostModules: Record<string, string> = {
-  react: `export const Fragment='Fragment', memo=fn=>fn, useMemo=fn=>fn(), useCallback=fn=>fn;
+  react: `export const Fragment='Fragment', memo=fn=>fn, useMemo=(fn,deps)=>__bridge.current.memo(fn,deps), useCallback=fn=>fn;
     export const useState=value=>__bridge.current.state(value), useRef=value=>__bridge.current.ref(value);
     export const useEffect=(effect,deps)=>__bridge.current.effect(effect,deps), useLayoutEffect=useEffect;
     export const useSyncExternalStore=(_subscribe,snapshot)=>snapshot();`,
@@ -41,6 +41,7 @@ const bundle = await build({
   stdin: { contents: `
     export { AgentMessageCard } from "./client/agent-message";
     export { ReviewPanel } from "./client/panel";
+    export { hydrate } from "./client/review-store";
     export { UserMessageCard, SentReviewCard, registerTimeline } from "./client/timeline";
     export { publishTimelineUsers } from "./client/timeline-users";
     export { disposeTurnIndexes } from "./client/turn-final-store";
@@ -60,6 +61,7 @@ type Card = (props: Record<string, unknown>) => Element;
 const module = { exports: {} as {
   AgentMessageCard: Card;
   ReviewPanel: Card;
+  hydrate: typeof import("../client/review-store.ts").hydrate;
   registerTimeline(client: object, lease: symbol, cleanups: unknown[]): void;
   UserMessageCard: Card;
   SentReviewCard: Card;
@@ -91,6 +93,14 @@ class HookScope {
     }];
   }
   ref(initial: unknown): unknown { return (this.slots[this.cursor++] ??= { value: { current: initial } }).value; }
+  memo(fn: () => unknown, deps?: unknown[]): unknown {
+    const index = this.cursor++;
+    const previous = this.slots[index];
+    if (deps && previous?.deps?.length === deps.length && deps.every((value, i) => Object.is(value, previous.deps![i]))) {
+      return previous.value;
+    }
+    return (this.slots[index] = { value: fn(), deps }).value;
+  }
   effect(effect: () => (() => void) | undefined, deps?: unknown[]): void {
     const index = this.cursor++;
     const previous = this.slots[index];
@@ -278,13 +288,14 @@ function draftFixture(compact = false) {
     item: { data: { messageId: "reply", text: "First\n\nSecond", phase: "complete" } },
     layout: { platform: "web", compact }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) },
   };
-  function nodes() {
+  function elements() {
     const row = scope.run(() => {
       const card = render(props);
       return (card.type as Card)(card.props);
     });
-    return descendants(row).filter(node => node.props.onSetEditing);
+    return descendants(row);
   }
+  const nodes = () => elements().filter(node => node.props.onSetEditing);
   const paragraphs = () => nodes().map(node => node.props);
   function start(index: number) {
     const paragraph = paragraphs()[index];
@@ -294,7 +305,7 @@ function draftFixture(compact = false) {
     return descendants(paragraphs()[index].editorNode).find(node => node.props.onChangeText);
   }
   return {
-    paragraphs, start,
+    elements, paragraphs, start,
     markdown(index = 0) {
       const chunk = nodes()[index];
       const child = chunks.get(index) ?? new HookScope();
@@ -430,6 +441,30 @@ test("a moved draft only reclaims the keyboard while the comment still has focus
   } finally { dispose(); }
 });
 
+test("closing the inline response editor returns to its button only for that draft", () => {
+  const { elements, start, input, dispose } = draftFixture();
+  const scope = new HookScope();
+  try {
+    module.exports.hydrate("agent", [{
+      agentId: "agent", id: "feedback", messageId: "reply", paragraphIndex: -1, paragraphText: "First Second",
+      target: { kind: "response" }, text: "Clarify this", status: "pending", createdAt: "2026-01-02", revision: 1,
+    }]);
+    let focused = 0;
+    const card = elements().find(node => node.props.onEdit)!;
+    const controls = descendants(scope.run(() => (card.type as Card)(card.props)));
+    const button = controls.find(node => node.props.accessibilityLabel === "Edit comment")!;
+    const ref = button.props.ref as { current: unknown } | undefined;
+    if (ref) ref.current = { focus() { focused++; } };
+    (button.props.onPress as () => void)();
+    const response = elements().find(node => node.props.onChangeText)!;
+    (response.props.cancel as () => void)();
+    assert.equal(focused, 1);
+    start(0);
+    (input()!.cancel as () => void)();
+    assert.equal(focused, 1, "a paragraph gesture must not refocus an unrelated button");
+  } finally { scope.dispose(); dispose(); module.exports.hydrate("agent", [], ["feedback"]); }
+});
+
 test("a second comment gesture preserves unsaved text at its original paragraph", () => {
   const { paragraphs, start, input, dispose } = draftFixture();
   bridge.notices = [];
@@ -445,6 +480,82 @@ test("a second comment gesture preserves unsaved text at its original paragraph"
     start(1);
     assert.ok(paragraphs()[1].editorNode);
   } finally { dispose(); }
+});
+
+function panelFixture(agentId: string) {
+  const scope = new HookScope();
+  const props = {
+    params: { agentId }, layout: { platform: "web", compact: true },
+    theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) },
+    tab: { setTitle() {}, setModified() {} },
+  };
+  const render = () => descendants(scope.run(() => module.exports.ReviewPanel(props)));
+  const comments = ["one", "two", "three"].map((id, paragraphIndex) => ({
+    agentId, messageId: "reply", id, paragraphIndex, paragraphText: id, text: id,
+    status: "pending" as const, createdAt: "2026-01-02", revision: 1,
+  }));
+  module.exports.hydrate(agentId, comments);
+  return { scope, render, comments };
+}
+
+test("clearing a review focuses Cancel first and returns to Clear on cancellation", () => {
+  const { scope, render } = panelFixture("clear-focus");
+  const focused: string[] = [];
+  function actions() {
+    const buttons = new Map<string, () => void>();
+    for (const button of render().filter(node => node.type === "Pressable")) {
+      const label = (button.props.children as Element).props.children as string;
+      (button.props.ref as ((el: unknown) => void) | undefined)?.({ focus: () => focused.push(label) });
+      buttons.set(label, button.props.onPress as () => void);
+    }
+    return buttons;
+  }
+  try {
+    actions().get("Clear")!();
+    const confirm = actions();
+    assert.ok(confirm.has("Delete all"));
+    assert.deepEqual(focused, ["Cancel"]);
+    confirm.get("Cancel")!();
+    actions();
+    actions();
+    assert.deepEqual(focused, ["Cancel", "Clear"]);
+  } finally { scope.dispose(); }
+});
+
+test("a remote deletion leaves the active editor between its neighbors until the user decides", () => {
+  const agentId = "review-in-progress";
+  const { scope, render, comments } = panelFixture(agentId);
+  const rows = () => render().filter(node => node.type === "View" && node.key);
+  const input = (row: Element) => descendants(row).find(node => typeof node.props.save === "function")!.props;
+  try {
+    const edit = descendants(rows()[1]).find(node => node.type === "Pressable")!;
+    (edit.props.onPress as () => void)();
+    (input(rows()[1]).onChangeText as (text: string) => void)("Still typing");
+    module.exports.hydrate(agentId, [comments[0], comments[2]], ["two"]);
+    const changed = rows();
+    assert.deepEqual(changed.map(row => row.key), ["one", "two", "three"]);
+    assert.equal(input(changed[1]).value, "Still typing");
+    assert.ok(descendants(changed[1]).some(node => node.props.accessibilityLabel === "Save as new"));
+    (input(changed[1]).cancel as () => void)();
+    const remaining = rows();
+    assert.deepEqual(remaining.map(row => row.key), ["one", "three"]);
+    // Cancel should return to the next Edit button if the old one is gone.
+    const focused: string[] = [];
+    function mountActions() {
+      for (const row of rows()) {
+        const edit = descendants(row).find(node => node.type === "Pressable")!;
+        (edit.props.ref as ((el: unknown) => void) | undefined)?.({ focus: () => focused.push(row.key!) });
+      }
+    }
+    mountActions();
+    mountActions();
+    assert.deepEqual(focused, ["three"]);
+    const first = descendants(remaining[0]).find(node => node.type === "Pressable")!;
+    (first.props.onPress as () => void)();
+    (input(rows()[0]).cancel as () => void)();
+    mountActions();
+    assert.deepEqual(focused, ["three", "one"]);
+  } finally { scope.dispose(); }
 });
 
 test("resizing a short review panel follows the note only while it has focus", () => {
@@ -485,6 +596,18 @@ test("a photo-only message has no empty copy action", () => {
     assert.ok(descendants(fixture.tree).some(node => node.props.images));
     assert.equal(fixture.button(), undefined);
     assert.equal(descendants(fixture.tree).some(node => node.type === "Markdown"), false);
+  } finally { fixture.dispose(); }
+});
+
+test("historical review cards hide a truncated embedded image only in the quote", () => {
+  const uri = "data:image/jpeg;base64," + "ABCD".repeat(48) + "…";
+  const message = `Review:\n\n[1] On: "Entire response: ![Chart](${uri}"\nComment: "Keep ${uri}"`;
+  const fixture = new Fixture(message, true, "review");
+  try {
+    fixture.press(); fixture.render();
+    const text = descendants(fixture.tree).filter(node => node.type === "Text").map(node => node.props.children);
+    assert.ok(text.includes('"Entire response: [Chart]…"'));
+    assert.ok(text.includes(`Keep ${uri}`));
   } finally { fixture.dispose(); }
 });
 
