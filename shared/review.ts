@@ -1,7 +1,7 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, defineSubscription, type SubscriptionEvent } from "@getpaseo/plugin";
 import { z } from "zod";
-import { parseBlocks } from "./markdown-parse.ts";
-import { locateReviewTarget, reviewTargetQuote, reviewTargetSchema } from "./review-target.ts";
+import { parseBlocks, type InlineToken } from "./markdown-parse.ts";
+import { locateReviewTarget, reviewTargetQuote, reviewTargetSchema, sameReviewTarget } from "./review-target.ts";
 export { blockReviewTarget, imageReviewTarget, locateReviewTarget, reviewTargetLabel, sameReviewTarget, tableCellReviewTarget } from "./review-target.ts";
 export type { ReviewTarget } from "./review-target.ts";
 
@@ -34,8 +34,8 @@ export const reviewCommentSchema = z.object({
   /** Zero-based paragraph index inside the commented assistant message. */
   paragraphIndex: z.number().int(),
   /**
-   * When the comment targets one markdown list item: zero-based index of that
-   * item inside its list block. Null/absent = the whole paragraph.
+   * Zero-based position across all ordered and unordered lists in the
+   * paragraph. Omit for comments that do not target a single item.
    */
   itemIndex: z.number().int().nullable().optional(),
   /** A precise source-line target inside this paragraph's Markdown code block. */
@@ -50,9 +50,9 @@ export const reviewCommentSchema = z.object({
   revision: z.number().int().nonnegative().default(0),
   /** Last local mutation time; breaks equal-revision conflicts deterministically. */
   updatedAt: z.string().optional(),
-  /** Mounted renderer identity while a streaming message has no messageId yet. */
+  /** Renderer identity while streaming or a stable key for an anonymous completed row. */
   sourceKey: z.string().nullable().optional(),
-  /** pending = will be attached to the next message; sent = already context. */
+  /** Pending comments join the next review. Sent includes queued or manually marked comments. */
   status: z.enum(["pending", "sent"]),
 });
 
@@ -159,14 +159,39 @@ function commentVersionTime(comment: ReviewComment): string {
   return comment.updatedAt ?? comment.createdAt;
 }
 
+function sameComment(a: ReviewComment, b: ReviewComment): boolean {
+  return (
+    a.id === b.id &&
+    a.agentId === b.agentId &&
+    a.createdAt === b.createdAt &&
+    a.status === b.status &&
+    a.text === b.text &&
+    a.paragraphIndex === b.paragraphIndex &&
+    a.itemIndex === b.itemIndex &&
+    sameCodeLineAnchor(a.codeAnchor, b.codeAnchor) &&
+    sameReviewTarget(a.target, b.target) &&
+    a.messageId === b.messageId &&
+    a.paragraphText === b.paragraphText &&
+    a.sourceKey === b.sourceKey &&
+    a.revision === b.revision &&
+    a.updatedAt === b.updatedAt
+  );
+}
+
 /** Orders two copies so every client and the daemon resolve conflicts alike. */
 export function compareReviewCommentVersions(a: ReviewComment, b: ReviewComment): number {
+  if (a === b) return 0;
   const aRevision = a.revision ?? 0;
   const bRevision = b.revision ?? 0;
   if (aRevision !== bRevision) return aRevision - bRevision;
-  const time = commentVersionTime(a).localeCompare(commentVersionTime(b));
-  if (time !== 0) return time;
-  return JSON.stringify(a).localeCompare(JSON.stringify(b));
+  const leftTime = commentVersionTime(a);
+  const rightTime = commentVersionTime(b);
+  if (leftTime !== rightTime) return leftTime < rightTime ? -1 : 1;
+  if (sameComment(a, b)) return 0;
+  // Device locales and object insertion order must not decide concurrent edits.
+  const left = JSON.stringify(reviewCommentSchema.parse(a));
+  const right = JSON.stringify(reviewCommentSchema.parse(b));
+  return left === right ? 0 : left < right ? -1 : 1;
 }
 
 /** Prevents id-less streaming comments from leaking into sibling messages. */
@@ -179,33 +204,68 @@ export function commentBelongsToReviewSource(
   return comment.sourceKey !== null && comment.sourceKey !== undefined && comment.sourceKey === sourceKey;
 }
 
-/** A streaming paragraph snapshot may be a prefix of the completed paragraph. */
-export function reviewCommentMatchesParagraph(
-  comment: Pick<ReviewComment, "codeAnchor" | "itemIndex" | "paragraphText" | "target">,
-  paragraph: string | undefined,
-  refs?: Map<string, string>,
-): boolean {
-  if (paragraph === undefined) return false;
-  if (comment.target) return comment.target.kind !== "response" && locateReviewTarget(paragraph, comment.target, refs) !== null;
-  if (comment.codeAnchor) return locateCodeLineAnchor(paragraph, comment.codeAnchor) !== null;
-  if (comment.itemIndex !== null && comment.itemIndex !== undefined) {
-    return paragraph.includes(comment.paragraphText);
-  }
-  if (paragraph === comment.paragraphText) return true;
-  return comment.paragraphText.length >= 40 && paragraph.startsWith(comment.paragraphText);
+/** Number items across all list blocks in one paragraph, in render order. */
+export function listItemText(spans: readonly InlineToken[]): string {
+  return spans.map(token => "text" in token ? token.text : "").join("");
 }
 
-/** Finds the completed paragraph for both block-level and list-item comments. */
+export function locateListItem(paragraph: string, preferred: number, text: string): number {
+  const items = parseBlocks(paragraph).flatMap(block =>
+    block.kind === "bullet" || block.kind === "ordered" ? block.items.map(item => listItemText(item.spans)) : [],
+  );
+  if (items[preferred] === text) return preferred;
+  const found = items.indexOf(text);
+  return found >= 0 && items.lastIndexOf(text) === found ? found : -1;
+}
+
+type CommentAnchor = Pick<ReviewComment, "codeAnchor" | "itemIndex" | "paragraphIndex" | "paragraphText" | "target">;
+
+/** Resolve the paragraph and its precise inline anchor together, including after edits. */
+export function locateReviewComment<T extends CommentAnchor>(
+  comment: T,
+  paragraphs: readonly string[],
+  refs?: Map<string, string>,
+): T | null {
+  if (comment.target?.kind === "response") return null;
+  function at(paragraphIndex: number): T | null {
+    const paragraph = paragraphs[paragraphIndex];
+    if (paragraph === undefined) return null;
+    if (comment.target) {
+      const target = locateReviewTarget(paragraph, comment.target, refs);
+      return target ? { ...comment, paragraphIndex, target } : null;
+    }
+    if (comment.codeAnchor) {
+      const codeAnchor = locateCodeLineAnchor(paragraph, comment.codeAnchor);
+      return codeAnchor ? { ...comment, paragraphIndex, codeAnchor } : null;
+    }
+    if (comment.itemIndex != null) {
+      const itemIndex = locateListItem(paragraph, comment.itemIndex, comment.paragraphText);
+      return itemIndex === -1 ? null : { ...comment, paragraphIndex, itemIndex };
+    }
+    // A snapshot taken during streaming may be a prefix of the final paragraph.
+    if (paragraph !== comment.paragraphText &&
+        !(comment.paragraphText.length >= 40 && paragraph.startsWith(comment.paragraphText))) return null;
+    return paragraphIndex === comment.paragraphIndex ? comment : { ...comment, paragraphIndex };
+  }
+  const exact = at(comment.paragraphIndex);
+  if (exact) return exact;
+  let match: T | null = null;
+  for (let index = 0; index < paragraphs.length; index++) {
+    if (index === comment.paragraphIndex) continue;
+    const candidate = at(index);
+    if (!candidate) continue;
+    if (match) return null;
+    match = candidate;
+  }
+  return match;
+}
+
 export function findReviewCommentParagraphIndex(
-  comment: Pick<ReviewComment, "codeAnchor" | "itemIndex" | "paragraphIndex" | "paragraphText" | "target">,
+  comment: CommentAnchor,
   paragraphs: readonly string[],
   refs?: Map<string, string>,
 ): number {
-  if (comment.target?.kind === "response") return -1;
-  if (reviewCommentMatchesParagraph(comment, paragraphs[comment.paragraphIndex], refs)) {
-    return comment.paragraphIndex;
-  }
-  return paragraphs.findIndex((paragraph) => reviewCommentMatchesParagraph(comment, paragraph, refs));
+  return locateReviewComment(comment, paragraphs, refs)?.paragraphIndex ?? -1;
 }
 
 /** Pulls the persisted comments for one agent into the client store. */
@@ -218,6 +278,20 @@ export const loadCommentsRpc = defineRpc({
     deleted: z.array(z.string()).optional(),
   }),
 });
+
+const pendingCount = z.object({ agentId: z.string(), count: z.number().int().nonnegative() });
+
+/** Send only counts and invalidations. Visible agents fetch the changed buckets. */
+export const commentChanges = defineSubscription({
+  name: "review.comment-changes",
+  input: z.object({}),
+  event: z.discriminatedUnion("type", [
+    z.object({ type: z.literal("snapshot"), pending: z.array(pendingCount) }),
+    pendingCount.extend({ type: z.literal("changed") }),
+  ]),
+});
+
+export type CommentChange = SubscriptionEvent<typeof commentChanges>;
 
 const commentSyncBucketSchema = z.object({
   agentId: z.string(),
@@ -297,23 +371,41 @@ export const localImagePreviewRpc = defineRpc({
   }),
 });
 
+export const downloadInfoRpc = defineRpc({
+  name: "review.download-info",
+  input: z.object({ path: z.string().min(1) }),
+  output: z.object({
+    size: z.number().int().nonnegative().max(MAX_DOWNLOAD_BYTES),
+    fileVersion: z.string().min(1),
+  }),
+});
+
+export const downloadChunkRpc = defineRpc({
+  name: "review.download-chunk",
+  input: z.object({
+    path: z.string().min(1),
+    fileVersion: z.string().min(1),
+    offset: z.number().int().nonnegative().max(MAX_DOWNLOAD_BYTES),
+    length: z.number().int().positive().max(FILE_TRANSFER_CHUNK_BYTES),
+  }),
+  // A byte array must be the entire result to use Paseo's binary transport.
+  output: z.instanceof(Uint8Array),
+});
+
 export const openLocalFileRpc = defineRpc({
   name: "review.open-local-file",
   input: z.object({
     path: z.string(),
     lineStart: z.number().int().optional(),
     lineEnd: z.number().int().optional(),
-    mode: z.enum(["open", "read", "image", "download"]).optional(),
+    mode: z.enum(["open", "read", "image"]),
     /** Mode read: detect an image without transferring it; the viewer loads a bounded preview. */
     imageMetadataOnly: z.boolean().optional(),
     /** For mode image, derive a detailed preview when the original exceeds imageMaxBytes. */
     optimizeImage: z.boolean().optional(),
     /** Maximum image file bytes before Base64; defaults to 5 MiB independently of download chunks. */
     imageMaxBytes: z.number().int().positive().max(FILE_TRANSFER_CHUNK_BYTES).optional(),
-    /** Chunked download: byte offset and max chunk size (client-driven). */
-    offset: z.number().int().min(0).optional(),
-    length: z.number().int().positive().max(FILE_TRANSFER_CHUNK_BYTES).optional(),
-    /** Download chunk identity, or a cached image version to revalidate. */
+    /** A cached image version to revalidate. */
     fileVersion: z.string().optional(),
   }),
   output: z.object({
@@ -324,13 +416,11 @@ export const openLocalFileRpc = defineRpc({
     size: z.number().optional(),
     /** True when the file looks binary: no text content is served. */
     binary: z.boolean().optional(),
-    /** Base64 payload for a download chunk or a complete image preview. */
+    /** Base64 for the complete image preview data URI. */
     base64: z.string().optional(),
     /** Validated image media type for mode "image". */
     mimeType: z.string().optional(),
-    /** Chunked download: false while more chunks remain. */
-    done: z.boolean().optional(),
-    /** Stable source-file identity for downloads and image previews. */
+    /** Stable source-file identity for image previews. */
     fileVersion: z.string().optional(),
     /** Mode image: the client's cached version still matches; no payload is sent. */
     unchanged: z.boolean().optional(),
@@ -381,7 +471,7 @@ export function userMessageHasHostAttachments(item: unknown): boolean {
 
 /** Matches the user messages produced by formatReview (optionally after a note). */
 export function looksLikeSentReview(text: string): boolean {
-  return /(?:^|\n)Review:\s*\n/.test(text) && /\[\d+\] On: /.test(text);
+  return text.includes("Review:") && parseReviewMessage(text).entries.length > 0;
 }
 
 /** Splits comment-anchorable chunks while keeping fences and details whole,
@@ -503,25 +593,41 @@ export function parseCodeReviewQuote(quote: string): ParsedCodeReviewQuote | nul
 
 /** Parses current JSON-escaped reviews and preserves compatibility with history. */
 export function parseReviewMessage(text: string): ParsedReview {
-  const headerIndex = text.search(/(?:^|\n)Review:\s*\n/);
-  const note = headerIndex > 0 ? text.slice(0, headerIndex).trim() : "";
-  const body = headerIndex >= 0 ? text.slice(headerIndex).replace(/^(?:\n)?Review:\s*\n/, "") : text;
+  // A note can itself contain a Review: heading. Only a complete suffix
+  // emitted by the plugin may replace the original row in the conversation.
+  const raw = { note: text, entries: [] };
+  const lines = text.replace(/\r\n?/g, "\n").trimEnd().split("\n");
+  let header = lines.length - 1;
+  while (header >= 0 && lines[header].trimEnd() !== "Review:") header--;
+  if (header < 0) return raw;
   const entries: ParsedReview["entries"] = [];
-  const currentPattern = /^\[\d+\] On: ("(?:\\.|[^"\\])*")\nComment: ("(?:\\.|[^"\\])*")(?=\n\s*\n|\n\[\d+\] On: |$)/gm;
-  for (const match of body.matchAll(currentPattern)) {
-    try {
-      entries.push({ quote: JSON.parse(match[1]), comment: JSON.parse(match[2]) });
-    } catch {
-      // A malformed current entry may still be readable by the legacy parser.
+  let i = header + 1;
+  while (i < lines.length) {
+    if (!lines[i].trim()) { i++; continue; }
+    const match = /^\[(\d+)\] On: (".*")$/.exec(lines[i++]);
+    if (!match || Number(match[1]) !== entries.length + 1 || !lines[i]?.startsWith("Comment: ")) return raw;
+    const value = lines[i++].slice("Comment: ".length);
+    if (value.startsWith('"')) {
+      try {
+        const quote: unknown = JSON.parse(match[2]);
+        const comment: unknown = JSON.parse(value);
+        if (typeof quote !== "string" || typeof comment !== "string" || !comment.trim()) return raw;
+        entries.push({ quote, comment });
+      } catch {
+        return raw;
+      }
+    } else {
+      // Early releases stored plain comments and unescaped quoted passages.
+      const legacy = [value];
+      while (i < lines.length && lines[i].trim() && !/^\[\d+\] On: /.test(lines[i])) {
+        legacy.push(lines[i++]);
+      }
+      const comment = legacy.join("\n").trim();
+      if (!comment) return raw;
+      entries.push({ quote: match[2].slice(1, -1), comment });
     }
   }
-  if (entries.length > 0) return { note, entries };
-
-  const legacyPattern = /\[\d+\] On: "([^"]*)"[^\n]*\nComment: ((?:.|\n)*?)(?=\n\s*\n|\n\[\d+\] On: |$)/g;
-  for (const match of body.matchAll(legacyPattern)) {
-    entries.push({ quote: match[1], comment: match[2].trim() });
-  }
-  return { note, entries };
+  return { note: lines.slice(0, header).join("\n").trim(), entries };
 }
 
 /** Accepts only external links the client may hand to its local OS opener. */

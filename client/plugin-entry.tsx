@@ -1,148 +1,67 @@
 import type { PluginCleanup } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { FilePreviewPanel, ReviewPanel } from "./panel";
-import {
-  clearPreview,
-  getPreviewTarget,
-  registerFileTabOpener,
-  requestPreview,
-} from "./preview-store";
+import { fileIdentity, fileParams } from "./file-tabs";
+import { Preferences } from "./preferences";
 import { registerPills } from "./pills";
 import { registerTimeline } from "./timeline";
+import { messages } from "./translations";
+import { openReview } from "./use-review";
 import { disposeTurnIndexes } from "./turn-final-store";
 import { disposeImagePreviews } from "./image-preview-store";
 import { disposeUserImages } from "./user-image-store";
 import { clearMarkdownCache } from "./markdown-compile";
-import {
-  releaseHostCardLease,
-  retainHostCardLease,
-} from "./host-cards";
-import {
-  releaseUserCardStyles,
-  retainUserCardStyles,
-} from "./user-card-styles";
+import { releaseHostCardLease, retainHostCardLease } from "./host-cards";
+import { releaseUserCardStyles, retainUserCardStyles } from "./user-card-styles";
 
 export default function contribute(client: PluginClientContext) {
-  // A new bundle is ready before the previous instance finishes cleanup.
-  // Cancel its delayed card rollback while the replacement takes ownership.
   const hostCardLease = retainHostCardLease();
-  try {
-    return registerContributions(client, hostCardLease);
-  } catch (error) {
-    // Setup failures never return a PluginCleanup to the host. Release the
-    // lease here so a broken replacement cannot preserve stale DOM forever.
+  const cleanups: PluginCleanup[] = [];
+  let disposed = false;
+  async function dispose() {
+    if (disposed) return;
+    disposed = true;
     releaseHostCardLease(hostCardLease);
+    // Start every cleanup synchronously, including when a later registration failed.
+    const results = await Promise.allSettled(cleanups.splice(0).reverse().map(async cleanup => cleanup()));
+    const failure = results.find(result => result.status === "rejected");
+    if (failure) throw failure.reason;
+  }
+
+  try {
+    registerTimeline(client, hostCardLease, cleanups);
+    const userCardStyles = retainUserCardStyles();
+    cleanups.push(() => releaseUserCardStyles(userCardStyles),
+      disposeTurnIndexes, disposeImagePreviews, disposeUserImages, clearMarkdownCache);
+
+    const catalog = messages();
+    cleanups.push(client.addAgentPanel({
+      id: "review", title: catalog.message("title"), icon: "MessageSquareQuote", Component: ReviewPanel,
+    }));
+    cleanups.push(client.addAgentPanel({
+      id: "file-preview", title: catalog.message("preview"), icon: "FileText",
+      params: fileParams, identity: fileIdentity, Component: FilePreviewPanel,
+    }));
+    cleanups.push(client.addSettingsScreen({
+      id: "preferences", title: catalog.message("preferences"), icon: "MessageSquareQuote", Component: Preferences,
+    }));
+    cleanups.push(client.addAction({
+      id: "open", context: "agent", title: catalog.message("open"), icon: "MessageSquareQuote",
+      run: ({ workspaceLayout, agent }) => openReview(workspaceLayout, agent.id),
+    }));
+    cleanups.push(client.addCommandCenterItem({ id: "open", action: "open", keywords: ["review", "comments", "revisión"] }));
+    for (const [action, title, combo, scope] of [
+      ["send", "sendReview", "Mod+Shift+Enter", "review-panel"],
+      ["save-comment", "saveComment", "Mod+Enter", "comment-editor"],
+      ["cancel-comment", "cancel", "Escape", "comment-editor"],
+    ] as const) {
+      cleanups.push(client.addAction({ id: action, context: "global", title: catalog.message(title) }));
+      cleanups.push(client.addKeybinding({ action, combo, when: { scope } }));
+    }
+    registerPills(client, cleanups);
+    return dispose;
+  } catch (error) {
+    void dispose().catch(() => {});
     throw error;
   }
-}
-
-function registerContributions(
-  client: PluginClientContext,
-  hostCardLease: ReturnType<typeof retainHostCardLease>,
-): PluginCleanup {
-  // Timeline replacement is the only startup-critical contribution. Register
-  // it before panels and background synchronization to shorten the native-to-
-  // plugin render gap owned by this bundle.
-  const removeTimeline = registerTimeline(client, hostCardLease);
-  const userCardStyles = retainUserCardStyles();
-  // The panel tab title is read live from the plugin registry, so panels
-  // can be re-registered with a new title and open tabs update at once.
-  let panelRegistration: PluginCleanup | null = null;
-  function setPanelTitle(title: string): void {
-    panelRegistration?.();
-    panelRegistration = client.addWorkspacePanel({
-      id: "review",
-      title,
-      icon: "MessageSquareQuote",
-      context: "agent",
-      Component: ReviewPanel,
-    });
-  }
-  setPanelTitle("Review summary");
-
-  // --- File preview tabs -------------------------------------------------
-  // Each opened file gets its own panel: a unique id with the file's name
-  // as the tab title, so several files and the review summary can be open
-  // at once. The least-recently-used registration is removed when too many
-  // pile up; a new id prevents another agent's open tab changing in place.
-  const previewPanels = new Map<string, PluginCleanup>();
-  const previewOrder: string[] = [];
-  const MAX_FILE_TABS = 6;
-  let nextPreviewId = 1;
-
-  function registerPreviewPanel(id: string, title: string): void {
-    previewPanels.get(id)?.();
-    previewPanels.set(
-      id,
-      client.addWorkspacePanel({
-        id,
-        title,
-        icon: "FileText",
-        context: "agent",
-        Component: (props) => (
-          <FilePreviewPanel panelId={id} {...props} />
-        ),
-      }),
-    );
-  }
-
-  function unregisterPreviewPanel(id: string): void {
-    previewPanels.get(id)?.();
-    previewPanels.delete(id);
-    const orderIndex = previewOrder.indexOf(id);
-    if (orderIndex >= 0) previewOrder.splice(orderIndex, 1);
-    clearPreview(id);
-  }
-
-  const unregisterFileTabOpener = registerFileTabOpener((path, lineStart, lineEnd, workspaceId, agentId) => {
-    // Reuse only a tab owned by the same agent/workspace. Moving it to the
-    // end makes the bounded list a real least-recently-used queue.
-    const existing = [...previewPanels.keys()].find(
-      (id) => {
-        const target = getPreviewTarget(id);
-        return target?.path === path && target.workspaceId === workspaceId && target.agentId === agentId;
-      },
-    );
-    if (existing) {
-      const index = previewOrder.indexOf(existing);
-      if (index >= 0) previewOrder.splice(index, 1);
-      previewOrder.push(existing);
-      requestPreview(path, workspaceId, agentId, lineStart, lineEnd, existing);
-      client.openPanel(existing, { workspaceId, agentId });
-      return;
-    }
-
-    if (previewOrder.length >= MAX_FILE_TABS) {
-      const evicted = previewOrder[0];
-      if (evicted) unregisterPreviewPanel(evicted);
-    }
-    const id = `file-preview-${nextPreviewId++}`;
-    previewOrder.push(id);
-    const { target } = requestPreview(path, workspaceId, agentId, lineStart, lineEnd, id);
-    registerPreviewPanel(id, target.path.split("/").pop() ?? "File preview");
-    client.openPanel(id, { workspaceId, agentId });
-  });
-
-  const removePills = registerPills(client);
-  return async () => {
-    // Card decoration is host-scoped rather than owned by a virtualized timeline
-    // row, so the plugin entrypoint is its final lifecycle boundary.
-    releaseHostCardLease(hostCardLease);
-    releaseUserCardStyles(userCardStyles);
-    removeTimeline();
-    disposeTurnIndexes();
-    disposeImagePreviews();
-    disposeUserImages();
-    clearMarkdownCache();
-    unregisterFileTabOpener();
-    panelRegistration?.();
-    panelRegistration = null;
-    for (const [id, remove] of previewPanels) {
-      remove();
-      clearPreview(id);
-    }
-    previewPanels.clear();
-    previewOrder.length = 0;
-    await removePills();
-  };
 }

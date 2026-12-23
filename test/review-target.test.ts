@@ -83,8 +83,8 @@ test("target identity survives store persistence, streaming relocation and devic
     const second = addComment({ agentId, messageId: null, sourceKey: "source", paragraphIndex: 0, paragraphText: table, target: tableCellReviewTarget(parsedTable, [0], 0, 1), text: "Same text" });
     assert.notEqual(first.id, second.id);
     const response = addComment({ agentId, messageId: null, sourceKey: "source", paragraphIndex: -1, paragraphText: "Response", target: { kind: "response" }, text: "General" });
-    relocateComment(first.id, "message", 1, undefined, { ...cell, path: [1] });
-    relocateComment(response.id, "message", -1, undefined, response.target);
+    relocateComment(first, "message", 1, undefined, { ...cell, path: [1] });
+    relocateComment(response, "message", -1, undefined, response.target);
     await persistAgentNow(agentId);
     assert.equal(saved.length, 3);
     hydrate(agentId, saved.map(comment => reviewCommentSchema.parse(JSON.parse(JSON.stringify(comment)))));

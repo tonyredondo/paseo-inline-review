@@ -2,15 +2,23 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   addComment,
+  editConflict,
+  finishStreamingComments,
+  getCommentsForAgent,
   getCommentsForSource,
   getComments,
   hasPendingSaves,
+  hasSaveError,
+  subscribePersistence,
   hydrate,
   markAgentCommentsSent,
   markCommentsSent,
   persistAgentNow,
   relocateComment,
   registerPersist,
+  saveCommentEdit,
+  removeComment,
+  setCommentStatus,
   subscribeCommentsForSource,
   updateComment,
 } from "../client/review-store.ts";
@@ -66,9 +74,14 @@ test("immediate persistence exposes RPC failures", async () => {
     paragraphText: "paragraph",
     text: "comment",
   });
+  const failures: boolean[] = [];
+  const release = subscribePersistence(id => { if (id === agentId) failures.push(hasSaveError(id)); });
   await assert.rejects(persistAgentNow(agentId), /disk full/);
   assert.equal(hasPendingSaves(agentId), true);
+  assert.deepEqual(failures, [true]);
   await unregister();
+  release();
+  assert.deepEqual(failures, [true, false]);
 });
 
 test("a comment edited during a send stays pending", async () => {
@@ -81,7 +94,7 @@ test("a comment edited during a send stays pending", async () => {
     paragraphText: "paragraph",
     text: "original",
   });
-  updateComment(original.id, "edited");
+  updateComment(original, "edited");
   markCommentsSent([original]);
   assert.equal(getComments().find((comment) => comment.id === original.id)?.status, "pending");
   await persistAgentNow(agentId);
@@ -98,15 +111,16 @@ test("a comment changed and restored during a send stays pending", async () => {
     paragraphText: "paragraph",
     text: "original",
   });
-  updateComment(original.id, "temporary edit");
-  updateComment(original.id, "original");
+  updateComment(original, "temporary edit");
+  updateComment(original, "original");
   markCommentsSent([original]);
   assert.equal(getComments().find((comment) => comment.id === original.id)?.status, "pending");
   await persistAgentNow(agentId);
   await unregister();
 });
 
-test("failed saves retry and clear dirty state after recovery", async () => {
+test("failed saves retry and clear dirty state after recovery", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `save-retry-${Date.now()}`;
   let calls = 0;
   const unregister = registerPersist(async () => {
@@ -121,7 +135,8 @@ test("failed saves retry and clear dirty state after recovery", async () => {
     text: "comment",
   });
   await assert.rejects(persistAgentNow(agentId), /temporary outage/);
-  await new Promise<void>((resolve) => setTimeout(resolve, 550));
+  t.mock.timers.tick(500);
+  await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(calls, 2);
   assert.equal(hasPendingSaves(agentId), false);
   await unregister();
@@ -152,7 +167,8 @@ test("persistence cleanup waits for the final dirty snapshot", async () => {
   assert.equal(finished, true);
 });
 
-test("persistence cleanup retries a transient final-save failure", async () => {
+test("persistence cleanup retries a transient final-save failure", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `cleanup-retry-${Date.now()}`;
   let attempts = 0;
   const unregister = registerPersist(async () => {
@@ -166,12 +182,18 @@ test("persistence cleanup retries a transient final-save failure", async () => {
     paragraphText: "paragraph",
     text: "comment",
   });
-  await unregister();
+  const cleanup = unregister();
+  for (const delay of [100, 200]) {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    t.mock.timers.tick(delay);
+  }
+  await cleanup;
   assert.equal(attempts, 3);
   assert.equal(hasPendingSaves(agentId), false);
 });
 
-test("persistence cleanup is bounded when the daemon never answers", async () => {
+test("persistence cleanup is bounded when the daemon never answers", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `cleanup-timeout-${Date.now()}`;
   let releaseSave: (() => void) | null = null;
   const unregister = registerPersist(
@@ -187,11 +209,14 @@ test("persistence cleanup is bounded when the daemon never answers", async () =>
   });
 
   try {
-    const result = await Promise.race([
-      unregister().then(() => "finished" as const),
-      new Promise<"timed-out">((resolve) => setTimeout(() => resolve("timed-out"), 25)),
-    ]);
-    assert.equal(result, "finished");
+    let finished = false;
+    const cleanup = unregister().then(() => { finished = true; });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(finished, false);
+    t.mock.timers.tick(5);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(finished, true);
+    await cleanup;
     assert.equal(hasPendingSaves(agentId), true, "the unsaved snapshot must remain dirty");
   } finally {
     (releaseSave as unknown as (() => void) | null)?.();
@@ -335,7 +360,7 @@ test("relocating a streaming comment notifies its old and completed sources", ()
 
   assert.equal(streamingNotifications, 1);
   assert.equal(completedNotifications, 0);
-  relocateComment(comment.id, "message-final", 0);
+  relocateComment(comment, "message-final", 0);
   assert.equal(streamingNotifications, 2);
   assert.equal(completedNotifications, 1);
   assert.equal(getCommentsForSource(agentId, null, "stream-source").length, 0);
@@ -369,9 +394,151 @@ test("relocating a streaming code comment persists its final line context", () =
     codeAnchor: originalAnchor,
     text: "comment",
   });
-  relocateComment(comment.id, "message-final", 2, finalAnchor);
+  relocateComment(comment, "message-final", 2, finalAnchor);
   const relocated = getComments().find((candidate) => candidate.id === comment.id);
   assert.equal(relocated?.paragraphIndex, 2);
   assert.deepEqual(relocated?.codeAnchor, finalAnchor);
   assert.equal(relocated?.sourceKey, null);
+});
+
+test("a streaming comment stays reachable when its renderer acquires a message ID", () => {
+  const agentId = "stream-upgrade";
+  const comment = addComment({
+    agentId, messageId: null, sourceKey: "local", paragraphIndex: 0,
+    paragraphText: "body", text: "feedback",
+  });
+  assert.deepEqual(getCommentsForSource(agentId, "final", "local"), [comment]);
+  assert.equal(getCommentsForSource(agentId, "final", "other").length, 0);
+  relocateComment(comment, "final", 0);
+  assert.equal(getCommentsForSource(agentId, "final", "local")[0]?.messageId, "final");
+});
+
+test("a remote target-only correction reaches the same-version local snapshot", () => {
+  const agentId = "target-only";
+  const comment = addComment({
+    agentId, messageId: "m", paragraphIndex: 0, paragraphText: "body", text: "feedback",
+  });
+  const corrected = { ...comment, target: { kind: "response" as const } };
+  hydrate(agentId, [corrected]);
+  assert.equal(getCommentsForSource(agentId, "m", "source")[0]?.target?.kind, "response");
+});
+
+test("relocation invalidates a combined source once and a repeated sent comment is pending again", () => {
+  const agentId = "relocated-twice";
+  const input = { agentId, messageId: null, sourceKey: "src", paragraphIndex: 0, paragraphText: "OK", text: "Check" };
+  const existing = addComment(input);
+  let calls = 0;
+  const off = subscribeCommentsForSource(agentId, "finished", "src", () => { calls++; });
+  relocateComment(existing, "finished", 0);
+  off();
+  assert.equal(calls, 1);
+  markAgentCommentsSent(agentId);
+  const added = addComment({ ...input, messageId: "finished", sourceKey: null });
+  assert.equal(added.status, "pending");
+  assert.notEqual(added.id, existing.id);
+  assert.equal(addComment({ ...input, messageId: "finished", sourceKey: null }), added);
+});
+
+
+test("anonymous completed comments survive remounts without taking a sibling stream's drafts", async () => {
+  const { completedSourceKey } = await import("../client/markdown-compile.ts");
+  const agentId = "id-less-complete";
+  const base = { agentId, messageId: null, paragraphIndex: 0, paragraphText: "Same text", text: "Check" };
+  const draft = addComment({ ...base, sourceKey: "live-one" });
+  const sibling = addComment({ ...base, sourceKey: "live-two" });
+  const completed = completedSourceKey(10, "Same text");
+  finishStreamingComments(agentId, "live-one", completed, null);
+  const mounted = getCommentsForSource(agentId, null, completedSourceKey(10, "Same text"));
+  assert.equal(mounted.length, 1);
+  assert.equal(mounted[0].id, draft.id);
+  assert.equal(getCommentsForSource(agentId, null, completedSourceKey(11, "Same text")).length, 0);
+  assert.equal(getCommentsForSource(agentId, null, completedSourceKey(10, "Different")).length, 0);
+  assert.equal(getCommentsForSource(agentId, null, "live-two")[0], sibling);
+  finishStreamingComments(agentId, "live-two", completed, "named");
+  assert.equal(getCommentsForSource(agentId, "named", "other")[0]?.id, sibling.id);
+  assert.equal(getCommentsForSource(agentId, null, "live-two").length, 0);
+});
+
+test("hydrating a changed bucket preserves unaffected row snapshots and subscriptions", () => {
+  const agentId = "hydrate-isolated-rows";
+  const comment = (id: string) => ({
+    id, agentId, messageId: id, paragraphIndex: 0, paragraphText: id, text: id,
+    createdAt: "2026-01-01", revision: 1, status: "pending" as const,
+  });
+  hydrate(agentId, [comment("a"), comment("b")]);
+  const original = getCommentsForSource(agentId, "a", "source");
+  let notified = 0;
+  const unsubscribe = subscribeCommentsForSource(agentId, "a", "source", () => { notified++; });
+  hydrate(agentId, [comment("a"), { ...comment("b"), text: "edited", revision: 2 }]);
+  unsubscribe();
+  assert.equal(notified, 0);
+  assert.equal(getCommentsForSource(agentId, "a", "source"), original);
+  assert.equal(getCommentsForSource(agentId, "b", "source")[0].text, "edited");
+});
+
+test("sending one agent's review never changes another agent's copy of a legacy ID", () => {
+  const comment = {
+    id: "c123-0", messageId: "body", paragraphIndex: 0, paragraphText: "body", text: "same feedback",
+    status: "pending" as const, revision: 1, createdAt: "2026-10-01",
+  };
+  const first = { ...comment, agentId: "legacy-first" };
+  const second = { ...comment, agentId: "legacy-second" };
+  hydrate(first.agentId, [first]);
+  hydrate(second.agentId, [second]);
+  const otherAgent = getCommentsForAgent(second.agentId);
+  const before = getCommentsForSource(second.agentId, "body", "");
+  markCommentsSent([first]);
+  assert.equal(getCommentsForSource(first.agentId, "body", "")[0].status, "sent");
+  assert.equal(getCommentsForSource(second.agentId, "body", "")[0].status, "pending");
+  assert.equal(getCommentsForSource(second.agentId, "body", ""), before);
+  setCommentStatus(first, "pending");
+  updateComment(first, "changed");
+  relocateComment(first, "moved", 1);
+  assert.equal(getCommentsForAgent(first.agentId)[0].messageId, "moved");
+  removeComment(first);
+  assert.equal(getCommentsForAgent(first.agentId).length, 0);
+  assert.equal(getCommentsForAgent(second.agentId), otherAgent);
+  assert.deepEqual(getCommentsForAgent(second.agentId), [second]);
+});
+
+test("a same-clock anchor correction during delivery leaves the new version pending", () => {
+  const agentId = "equal-clock-send";
+  const first = {
+    id: "sent-copy", messageId: "m", paragraphIndex: 0, paragraphText: "body", text: "same feedback",
+    agentId, status: "pending" as const, revision: 1, createdAt: "2026-10-01",
+  };
+  hydrate(agentId, [first]);
+  hydrate(agentId, [{ ...first, paragraphIndex: 1 }]);
+  markCommentsSent([first]);
+  assert.equal(getCommentsForSource(agentId, "m", "")[0].status, "pending");
+});
+
+test("an edit cannot erase a remote change or restore a deleted comment without a new ID", () => {
+  const agentId = "conflicting-draft";
+  const original = addComment({ agentId, messageId: "m", paragraphText: "body", paragraphIndex: 2, text: "first" });
+  assert.equal(editConflict(original), false);
+  const remote = { ...original, text: "other edit", revision: 3 };
+  hydrate(agentId, [remote]);
+  assert.equal(editConflict(original), true);
+  assert.equal(saveCommentEdit(original, "local edit", false), null);
+  const copy = saveCommentEdit(original, "local edit", true)!;
+  assert.notEqual(copy.id, original.id);
+  assert.equal(copy.paragraphIndex, 2);
+  assert.deepEqual(getCommentsForAgent(agentId), [remote, copy]);
+  hydrate(agentId, [], [remote.id]);
+  assert.equal(editConflict(remote), true);
+  assert.equal(saveCommentEdit(remote, "last edit", false), null);
+  const replacement = saveCommentEdit(remote, "last edit", true)!;
+  assert.notEqual(replacement.id, remote.id);
+  assert.deepEqual(getCommentsForAgent(agentId), [copy, replacement]);
+});
+
+test("relocation while editing preserves the current anchor", () => {
+  const original = addComment({ agentId: "draft-move", messageId: "m", paragraphText: "p", paragraphIndex: 0, text: "old" });
+  relocateComment(original, "m", 2);
+  assert.equal(editConflict(original), false);
+  const moved = saveCommentEdit(original, "new", false)!;
+  assert.equal(moved.id, original.id);
+  assert.equal(moved.paragraphIndex, 2);
+  assert.equal(moved.text, "new");
 });

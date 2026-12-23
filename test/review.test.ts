@@ -8,7 +8,9 @@ import {
   formatReview,
   isMarkdownPath,
   locateCodeLineAnchor,
-  openLocalFileRpc,
+  locateListItem,
+  looksLikeSentReview,
+  downloadChunkRpc,
   parseCodeReviewQuote,
   parseReviewMessage,
   reviewCommentSchema,
@@ -257,18 +259,21 @@ test("code review quotes become numbered context rows with one selected line", (
 });
 
 test("file RPC carries source identity and caps each transfer at 5 MB", () => {
-  assert.throws(() => openLocalFileRpc.input.parse({
+  assert.throws(() => downloadChunkRpc.input.parse({
     path: "/tmp/file",
-    mode: "download",
+    offset: 0,
+    fileVersion: "v1",
     length: FILE_TRANSFER_CHUNK_BYTES + 1,
   }));
-  const parsed = openLocalFileRpc.input.parse({
+  const parsed = downloadChunkRpc.input.parse({
     path: "/tmp/file",
-    mode: "download",
+    offset: 0,
     length: FILE_TRANSFER_CHUNK_BYTES,
     fileVersion: "v1",
   });
   assert.equal(parsed.fileVersion, "v1");
+  assert.ok(downloadChunkRpc.output.safeParse(new Uint8Array([0, 255])).success);
+  assert.equal(downloadChunkRpc.output.safeParse({ bytes: [0, 255] }).success, false);
 });
 
 test("native user cards defer to host-owned attachment rows", () => {
@@ -326,4 +331,37 @@ test("completed messages re-anchor streaming list-item comments", () => {
     status: "pending",
   });
   assert.equal(findReviewCommentParagraphIndex(comment, ["intro", "- first item\n- second item"]), 1);
+});
+
+test("sent review detection never hides an incomplete or unrelated message", () => {
+  for (const text of [
+    'Review:\n[1] On: "Where is the button?"',
+    'Review:\n\nSome instructions\n[1] On: "before"\nComment: "after"',
+    'Review:\n\n[1] On: "before"\nComment: "after"\n\nKeep this question visible',
+    'Review:\n\n[1] On: "before"\nComment: "after"\n[2] On: "incomplete"',
+    'Review:\n[1] On: "before"\nComment: "missing end',
+    'Review:\n[1] On: "before"\nComment: ""',
+    'Review:\n[2] On: "before"\nComment: a partial copy',
+  ]) {
+    assert.equal(looksLikeSentReview(text), false, text);
+  }
+});
+
+test("notes, legacy comments and JSON strings can share one review on Windows", () => {
+  const text = 'Review:\r\nprevious context\r\n\r\nReview:\r\n\r\n[1] On: "one"\r\nComment: legacy\r\ncontinued\r\n\r\n[2] On: "two"\r\nComment: "current\\nline"';
+  assert.equal(looksLikeSentReview(text), true);
+  assert.deepEqual(parseReviewMessage(text), {
+    note: "Review:\nprevious context",
+    entries: [{ quote: "one", comment: "legacy\ncontinued" }, { quote: "two", comment: "current\nline" }],
+  });
+});
+
+test("list anchors match the item text without losing Markdown or matching unrelated prose", () => {
+  const anchor = { itemIndex: 0, paragraphIndex: 0, paragraphText: "A bold word" };
+  assert.equal(findReviewCommentParagraphIndex(anchor, ["A bold word", "- A **bold** word"]), 1);
+  assert.equal(locateListItem("- Other\n1. A **bold** word", 0, "A bold word"), 1);
+  assert.equal(locateListItem("- Other\n1. A bold word\n2. A bold word", 0, "A bold word"), -1);
+  assert.equal(findReviewCommentParagraphIndex(anchor, ["A bold word"]), -1);
+  assert.equal(findReviewCommentParagraphIndex(anchor, ["- A bold wording"]), -1);
+  assert.equal(findReviewCommentParagraphIndex(anchor, ["copy", "- A bold word", "- A bold word"]), -1);
 });

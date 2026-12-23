@@ -1,10 +1,18 @@
 {
   "id": "inline-review",
+  "name": "Inline review",
+  "description": "Comment on parts of an agent response and send the feedback together.",
+  "translations": {
+    "es": {
+      "name": "Revisión en línea",
+      "description": "Comenta partes de una respuesta del agente y envía el conjunto de comentarios."
+    }
+  },
   "build": [
     ["npm", "ci", "--ignore-scripts"],
     ["npm", "run", "build:client"]
   ],
   "requirements": {
-    "paseo": ">=0.11.1"
+    "paseo": ">=0.22.3"
   }
 }

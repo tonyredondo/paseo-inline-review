@@ -1,4 +1,4 @@
-/** Refines host user cards; Paseo 0.11 owns content width and row spacing. */
+/** Refines host user cards; Paseo owns content width and row spacing. */
 import { Platform } from "react-native";
 import { parseInline, type InlineToken } from "../shared/markdown-parse";
 import { createAdaptiveSweep } from "./adaptive-sweep";
@@ -16,6 +16,7 @@ import {
   WIDE_FRAME_CLEANUP_GRACE_MS,
   type WideFrameLease,
 } from "./wide-frame-lease";
+import { readableInk, withAlpha } from "./colors";
 
 export { WIDE_FRAME_CLEANUP_GRACE_MS };
 export type { WideFrameLease };
@@ -74,27 +75,6 @@ const USER_CARD_TEXT_VERTICAL_PADDING = 5;
 const USER_CARD_CONTROLS_BOTTOM_PADDING = 8;
 const EMPTY_DISPLAY = "__inline_review_empty__";
 
-/** Converts #rrggbb to rgba() so fills can fade without losing hue. */
-function withAlpha(hex: string, alpha: number): string {
-  const value = hex.replace("#", "");
-  const r = parseInt(value.slice(0, 2), 16);
-  const g = parseInt(value.slice(2, 4), 16);
-  const b = parseInt(value.slice(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-}
-
-/** Lightens a hex color so inline code remains legible on a raised surface. */
-function lighten(hex: string, factor: number): string {
-  const match = /^#([0-9a-fA-F]{6})$/.exec(hex);
-  if (!match) return hex;
-  const value = parseInt(match[1], 16);
-  const channels = [(value >> 16) & 0xff, (value >> 8) & 0xff, value & 0xff];
-  return `#${channels
-    .map((channel) => Math.round(channel + (255 - channel) * factor))
-    .map((channel) => channel.toString(16).padStart(2, "0"))
-    .join("")}`;
-}
-
 function markdownFingerprint(text: string): string {
   // FNV-1a keeps the idempotency marker small even for long user messages.
   let hash = 0x811c9dc5;
@@ -141,7 +121,7 @@ function appendInlineMarkdown(parent: WNode, tokens: InlineToken[], doc: WDoc): 
         appendInlineMarkdown(node, token.tokens, doc);
         break;
       case "code":
-        node.style.color = lighten(userCardAccent, 0.45);
+        node.style.color = readableInk(userCardAccent, userCardBorder);
         node.style.backgroundColor = userCardBorder;
         node.style.fontFamily =
           "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, Liberation Mono, monospace";
@@ -152,10 +132,10 @@ function appendInlineMarkdown(parent: WNode, tokens: InlineToken[], doc: WDoc): 
         node.textContent = token.text;
         break;
       case "link": {
-        node.style.color = userCardAccent;
-        node.style.textDecoration = "none";
+        node.style.color = readableInk(userCardAccent, userCardRaised);
         const href = safeLink(token.url);
         if (href) {
+          node.style.textDecoration = "underline";
           node.setAttribute("href", href);
           node.setAttribute("target", "_blank");
           node.setAttribute("rel", "noopener noreferrer");
@@ -167,11 +147,11 @@ function appendInlineMarkdown(parent: WNode, tokens: InlineToken[], doc: WDoc): 
       case "image":
         // Do not turn Markdown image syntax into another eager image fetch.
         // The host attachment rail remains the only automatic image surface.
-        node.style.color = userCardAccent;
+        node.style.color = readableInk(userCardAccent, userCardRaised);
         node.textContent = `[${token.alt}]`;
         break;
       case "footnoteRef":
-        node.style.color = userCardAccent;
+        node.style.color = readableInk(userCardAccent, userCardRaised);
         node.style.fontSize = "0.85em";
         node.style.fontWeight = "600";
         node.textContent = `[^${token.label}]`;
@@ -200,20 +180,10 @@ function restoreUserMessageText(source: WNode): void {
 function renderUserMessageMarkdown(
   root: WNode,
   doc: WDoc,
-  fallbackSource: WNode | null,
 ): void {
   const query = root.querySelectorAll?.bind(root);
   if (!query) return;
-  const markedSources = Array.from(query('[data-message-text="true"]'));
-  // Paseo 0.8.0 predates the data-message-text marker. In that release the
-  // raw Text node is the only leaf directly inside the bubble; image and file
-  // attachment rows are nested containers. Keep this structural fallback
-  // until the installed host reaches the newer explicit marker contract.
-  const sources = markedSources.length > 0
-    ? markedSources
-    : fallbackSource
-      ? [fallbackSource]
-      : [];
+  const sources = Array.from(query('[data-message-text="true"]'));
   const clones = (): WNode[] =>
     Array.from(query('[data-inline-review-user-markdown="1"]'));
 
@@ -340,29 +310,12 @@ function styleUserMessages(root: WDoc | WNode, win: WWin, doc: WDoc): void {
     // The attachment row and text already share this painted host container,
     // so a one-column grid can size itself to whichever one is wider.
     const imageButtons = Array.from(
-      rootEl.querySelectorAll('[aria-label="Open image attachment"]'),
+      rootEl.querySelectorAll('[data-inline-review-recovered-image="1"], [role="button"]:has(img), button:has(img)'),
     );
     const imageButton = imageButtons[0];
     let imageRow: WNode | null = imageButton ?? null;
     while (imageRow && imageRow.parentElement !== cardBubble) {
       imageRow = imageRow.parentElement;
-    }
-    let fallbackMessageText: WNode | null = null;
-    if (cardBubble) {
-      const directChildren = Array.from(cardBubble.children);
-      for (let index = directChildren.length - 1; index >= 0; index -= 1) {
-        const child = directChildren[index];
-        if (
-          child === imageRow ||
-          child.dataset.inlineReviewUserMarkdown === "1" ||
-          child.childElementCount > 0 ||
-          (child.textContent ?? "").trim().length === 0
-        ) {
-          continue;
-        }
-        fallbackMessageText = child;
-        break;
-      }
     }
     for (const previous of Array.from(
       rootEl.querySelectorAll('[data-inline-review-user-images="1"]'),
@@ -508,7 +461,7 @@ function styleUserMessages(root: WDoc | WNode, win: WWin, doc: WDoc): void {
       trail.style.position = "relative";
       trail.style.zIndex = "2";
     }
-    renderUserMessageMarkdown(el, doc, fallbackMessageText);
+    renderUserMessageMarkdown(el, doc);
   }
 }
 

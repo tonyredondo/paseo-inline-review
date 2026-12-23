@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseBlocks, parseInline, classifyLocalFileLink, type Block, type InlineToken } from "../shared/markdown-parse.ts";
+import { looksLikeSentReview } from "../shared/review.ts";
 import * as syntax from "../shared/syntax.ts";
 
 function first(blocks: Block[]): Block {
@@ -733,15 +734,11 @@ test("incomplete domains stay plain", () => {
 
 test("looksLikeSentReview detects formatted reviews with and without a note", () => {
   const review = "Review:\n\n[1] On: \"para one\"\nComment: fix this";
-  assert.ok(syntaxLooks(review));
-  assert.ok(syntaxLooks("here is my extra note\n\nReview:\n[1] On: \"x\"\nComment: y"));
-  assert.ok(!syntaxLooks("regular user question about the code"));
-  assert.ok(!syntaxLooks("Review:"));
+  assert.ok(looksLikeSentReview(review));
+  assert.ok(looksLikeSentReview("here is my extra note\n\nReview:\n[1] On: \"x\"\nComment: y"));
+  assert.ok(!looksLikeSentReview("regular user question about the code"));
+  assert.ok(!looksLikeSentReview("Review:"));
 });
-
-function syntaxLooks(text: string): boolean {
-  return /(?:^|\n)Review:\s*\n/.test(text) && /\[\d+\] On: "/.test(text);
-}
 
 // --- link support parity with the default renderer ---
 
@@ -792,6 +789,15 @@ test("local file classifier: web urls and emails are never files", () => {
   assert.equal(classifyLocalFileLink("https://example.com/x.go"), null);
   assert.equal(classifyLocalFileLink("mailto:a@b.com"), null);
   assert.equal(classifyLocalFileLink("#anchor"), null);
+  const options = { workspaceRoot: "/project" };
+  for (const link of ["mailto:me@demo.zip", "https://example.org/a.bin", "ftp://example.org/a.pdf", "user@example.zip"]) {
+    assert.equal(classifyLocalFileLink(link, options), null, link);
+  }
+});
+
+test("local file classifier resolves links in documents at a volume root", () => {
+  assert.equal(classifyLocalFileLink("guide.md", { workspaceRoot: "/" })?.path, "/guide.md");
+  assert.equal(classifyLocalFileLink("guide.md", { workspaceRoot: "C:/" })?.path, "C:/guide.md");
 });
 
 test("local file classifier: file:// urls with and without line fragments", () => {

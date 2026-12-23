@@ -1,5 +1,6 @@
+import { useReviewTranslation } from "./translations";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon } from "@getpaseo/plugin/client/react-native";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Image, PanResponder, Platform, Pressable, Text, View, type GestureResponderEvent, type ViewStyle } from "react-native";
 
@@ -30,6 +31,7 @@ export function ZoomableImage({ uri, label, theme, onError, onNavigate }: {
   onError(): void;
   onNavigate?(direction: -1 | 1): void;
 }) {
+  const t = useReviewTranslation();
   const [frame, setFrame] = useState<Size>({ width: 0, height: 0 });
   const [source, setSource] = useState<Size | null>(null);
   const [position, setPosition] = useState(FIT);
@@ -109,7 +111,7 @@ export function ZoomableImage({ uri, label, theme, onError, onNavigate }: {
     <View style={{ flex: 1, minHeight: 0 }}>
       <View
         {...responder.panHandlers}
-        accessibilityLabel="Zoomable image"
+        accessibilityLabel={t("zoomable")}
         onLayout={(event) => {
           const { width, height } = event.nativeEvent.layout;
           setFrame({ width, height });
@@ -124,9 +126,9 @@ export function ZoomableImage({ uri, label, theme, onError, onNavigate }: {
         </View>
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 10, paddingTop: 8 }}>
-        <Pressable accessibilityRole="button" accessibilityLabel="Zoom out" accessibilityState={{ disabled: position.scale === 1 }} disabled={position.scale === 1} onPress={() => update({ ...current.current, scale: current.current.scale - 1 })} style={[buttonStyle, { opacity: position.scale === 1 ? 0.3 : 1 }]}><Icon name="ZoomOut" size={20} color={theme.colors.foreground} /></Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel="Reset zoom" onPress={() => update(FIT)} style={[buttonStyle, { width: 70 }]}><Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{`${Math.round(position.scale * 100)}%`}</Text></Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel="Zoom in" accessibilityState={{ disabled: position.scale === MAX_ZOOM }} disabled={position.scale === MAX_ZOOM} onPress={() => update({ ...current.current, scale: current.current.scale + 1 })} style={[buttonStyle, { opacity: position.scale === MAX_ZOOM ? 0.3 : 1 }]}><Icon name="ZoomIn" size={20} color={theme.colors.foreground} /></Pressable>
+        <Pressable accessibilityRole="button" accessibilityLabel={t("zoomOut")} accessibilityState={{ disabled: position.scale === 1 }} disabled={position.scale === 1} onPress={() => update({ ...current.current, scale: current.current.scale - 1 })} style={[buttonStyle, { opacity: position.scale === 1 ? 0.3 : 1 }]}><Icon name="ZoomOut" size={20} color={theme.colors.foreground} /></Pressable>
+        <Pressable accessibilityRole="button" accessibilityLabel={t("zoomReset")} onPress={() => update(FIT)} style={[buttonStyle, { width: 70 }]}><Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{`${Math.round(position.scale * 100)}%`}</Text></Pressable>
+        <Pressable accessibilityRole="button" accessibilityLabel={t("zoomIn")} accessibilityState={{ disabled: position.scale === MAX_ZOOM }} disabled={position.scale === MAX_ZOOM} onPress={() => update({ ...current.current, scale: current.current.scale + 1 })} style={[buttonStyle, { opacity: position.scale === MAX_ZOOM ? 0.3 : 1 }]}><Icon name="ZoomIn" size={20} color={theme.colors.foreground} /></Pressable>
       </View>
     </View>
   );

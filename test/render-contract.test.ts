@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import * as path from "node:path";
+import { readableInk, withAlpha } from "../client/colors.ts";
 const rendererSource = String(readFileSync(path.resolve("client/markdown.tsx"), "utf8"));
 const gallerySource = String(readFileSync(path.resolve("client/image-gallery.tsx"), "utf8"));
 const imageStoreSource = String(readFileSync(path.resolve("client/image-preview-store.ts"), "utf8"));
@@ -47,20 +48,21 @@ test("code blocks render on a solid black background with the custom palette", (
   }
 });
 
-test("code copy controls own a full hit target above selectable code", () => {
+test("code copy controls keep a full hit target outside selectable code", () => {
   const copyButtonStyle = rendererSource.slice(
     rendererSource.indexOf("copyButton:"),
-    rendererSource.indexOf("copyText:"),
+    rendererSource.indexOf("codeAction:"),
   );
-  assert.match(copyButtonStyle, /zIndex: 4/);
-  assert.match(copyButtonStyle, /minWidth: 32/);
-  assert.match(copyButtonStyle, /minHeight: 32/);
+  assert.doesNotMatch(copyButtonStyle, /absolute/);
+  assert.match(copyButtonStyle, /minWidth: compact \? 40 : 32/);
+  assert.match(copyButtonStyle, /minHeight: compact \? 40 : 32/);
   assert.match(copyButtonStyle, /alignItems: "center"/);
   assert.match(copyButtonStyle, /justifyContent: "center"/);
   assert.match(rendererSource, /const WEB_COPY_BUTTON_STYLE/);
   assert.match(rendererSource, /cursor: "pointer"/);
-  assert.equal(rendererSource.match(/pointerEvents="box-only"/g)?.length, 2);
-  assert.equal(rendererSource.match(/hitSlop=\{6\}/g)?.length, 2);
+  assert.equal(rendererSource.match(/<CopyCode code=\{code\}/g)?.length, 2);
+  assert.match(rendererSource, /pointerEvents="box-only"/);
+  assert.match(rendererSource, /hitSlop=\{6\}/);
   assert.doesNotMatch(rendererSource, /styles\.copyButton, \{ zIndex: 2/);
 });
 
@@ -68,7 +70,7 @@ test("code selection excludes every line-number gutter and action label", () => 
   assert.match(rendererSource, /const WEB_NONSELECTABLE_STYLE = Platform\.OS === "web"/);
   assert.match(rendererSource, /WebkitUserSelect: "none"/);
   assert.equal(rendererSource.match(/WEB_NONSELECTABLE_STYLE/g)?.length, 7);
-  assert.equal(rendererSource.match(/selectable=\{false\}/g)?.length, 7);
+  assert.equal(rendererSource.match(/selectable=\{false\}/g)?.length, 8);
 });
 
 test("inline code chips keep accent color, padding and monospace", () => {
@@ -79,7 +81,8 @@ test("inline code chips keep accent color, padding and monospace", () => {
   );
   assert.match(codeCase, /monospaceFont\(\)/);
   assert.match(codeCase, /paddingHorizontal: 5/);
-  assert.match(codeCase, /theme\.colors\.accent/);
+  assert.match(codeCase, /color: styles\.accentText/);
+  assert.match(rendererSource, /accentText: readableInk\(theme\.colors\.accent, theme\.colors\.surface2\)/);
 });
 
 test("paragraph pressables never register onLongPress (native selection stays native)", () => {
@@ -97,10 +100,12 @@ test("native paragraphs are selectable and double-tap driven (no Pressable wrapp
   assert.ok(timelineSource.includes("handleChunkTap"));
 });
 
-test("review affordance documents desktop code-line comments without promising them on touch", () => {
-  const pillsSource = String(readFileSync(path.resolve("client/pills.tsx")));
-  assert.match(pillsSource, /Cmd\+Click a paragraph or code line on desktop/);
-  assert.match(pillsSource, /double-tap a paragraph on mobile or tablet/);
+test("review affordance explains the available code-line gesture on desktop and touch", () => {
+  const messages = String(readFileSync(path.resolve("client/translations.ts")));
+  assert.match(messages, /Cmd\/Ctrl\+click a paragraph or code line/);
+  assert.match(messages, /Double-tap a paragraph or code line to comment/);
+  assert.match(messages, /Toca dos veces un párrafo o una línea de código/);
+  assert.match(readFileSync("client/timeline.tsx", "utf8"), /onCodeLinePress=\{openCodeLineEditor\}/);
 });
 
 test("downloads stream chunks instead of accumulating a data URI", () => {
@@ -111,11 +116,12 @@ test("downloads stream chunks instead of accumulating a data URI", () => {
   assert.ok(!timelineSource.includes("parts.push"));
   assert.ok(!panelSource.includes("data:application/octet-stream"));
   assert.ok(!timelineSource.includes("data:application/octet-stream"));
-  assert.match(downloadSource, /length: chunkBytes/);
+  assert.match(downloadSource, /length = Math\.min\(chunkBytes, size - offset\)/);
   assert.match(downloadSource, /chunkBytes = DESKTOP_FILE_TRANSFER_CHUNK_BYTES/);
-  assert.match(panelSource, /COMPACT_FILE_TRANSFER_CHUNK_BYTES/);
+  assert.match(readFileSync("client/use-download.ts", "utf8"), /COMPACT_FILE_TRANSFER_CHUNK_BYTES/);
   assert.match(downloadSource, /fileVersion/);
-  assert.match(downloadSource, /await destination\.writeBase64\(result\.base64\)/);
+  assert.match(downloadSource, /await destination\.write\(bytes\)/);
+  assert.doesNotMatch(downloadSource + webSource, /writeBase64|atob/);
 });
 
 test("file previews virtualize lines and highlight only rendered rows", () => {
@@ -127,7 +133,7 @@ test("file previews virtualize lines and highlight only rendered rows", () => {
   assert.ok(!panelSource.includes("forceShowAll"));
   assert.ok(!timelineSource.includes("forceShowAll"));
   assert.equal(panelSource.match(/virtualized/g)?.length, 1);
-  assert.equal(timelineSource.match(/virtualized/g)?.length, 2);
+  assert.match(timelineSource, /<FileRequest target=\{filePreview\}/);
 });
 
 test("expanded large inline code blocks virtualize rendered rows", () => {
@@ -138,9 +144,8 @@ test("expanded large inline code blocks virtualize rendered rows", () => {
 
 test("external links open on the client and nested styles retain file handlers", () => {
   assert.ok(!rendererSource.includes("openInBrowserRpc"));
-  assert.match(rendererSource, /if \(await openExternalUrlOnWeb\(url\)\) return/);
-  assert.match(webSource, /web\.paseoDesktop\?\.opener\?\.openUrl/);
-  assert.match(webSource, /web\.open\?\.\(url, "_blank", "noopener,noreferrer"\)/);
+  assert.match(rendererSource, /await openExternalUrl\(url\)/);
+  assert.doesNotMatch(rendererSource + webSource, /paseoDesktop|Linking\.openURL|web\.open/);
   assert.equal(rendererSource.match(/accessibilityRole="link"/g)?.length, 2);
   const boldCase = rendererSource.slice(rendererSource.indexOf('case "bold"'), rendererSource.indexOf('case "code"'));
   assert.equal(boldCase.match(/localFileResolver=\{localFileResolver\}/g)?.length, 3);
@@ -159,7 +164,7 @@ test("plain user messages use native cards without replacing web or attachment r
   assert.match(transformer, /if \(looksLikeSentReview\(item\.text\)\)/);
   assert.match(
     transformer,
-    /if \(Platform\.OS === "web" \|\| userMessageHasHostAttachments\(item\)\) return undefined/,
+    /if \(userMessageHasHostAttachments\(item\)\) return undefined[\s\S]*if \(Platform\.OS === "web"\) return undefined/,
   );
   assert.match(transformer, /kind: "user-message-card"/);
   assert.match(timelineSource, /kind: "user-message-card"[\s\S]{0,180}Component: UserMessageCard/);
@@ -214,7 +219,8 @@ test("image user messages contain their controls and shrink within the timeline"
   assert.match(wideFrameSource, /const USER_CARD_IMAGE_OVERLAP = 6/);
   assert.match(wideFrameSource, /const USER_CARD_TEXT_VERTICAL_PADDING = 5/);
   assert.match(wideFrameSource, /const USER_CARD_CONTROLS_BOTTOM_PADDING = 8/);
-  assert.match(wideFrameSource, /\[aria-label="Open image attachment"\]/);
+  assert.doesNotMatch(wideFrameSource, /aria-label="Open image attachment"/);
+  assert.match(wideFrameSource, /data-inline-review-recovered-image/);
   assert.match(wideFrameSource, /el\.style\.boxSizing = "border-box"/);
   assert.match(wideFrameSource, /cardBubble\.style\.display = "grid"/);
   assert.match(wideFrameSource, /cardBubble\.style\.gridTemplateColumns = "minmax\(0, 1fr\)"/);
@@ -278,7 +284,8 @@ test("timeline rows use scoped agent state and shared host-card styling", () => 
   assert.match(timelineSource, /rootRef=\{hostCardAnchor\.attach\}/);
   assert.match(timelineSource, /anchorRef=\{hostCardAnchor\}/);
   assert.match(entrySource, /const hostCardLease = retainHostCardLease\(\)/);
-  assert.match(entrySource, /return async \(\) => \{[\s\S]{0,240}releaseHostCardLease\(hostCardLease\)/);
+  assert.match(entrySource, /function dispose\(\) \{[\s\S]{0,100}releaseHostCardLease\(hostCardLease\)/);
+  assert.match(entrySource, /return dispose;/);
 });
 
 test("turn finality subscriptions and fragment mounts run before paint", () => {
@@ -343,9 +350,9 @@ test("file previews detect images without a payload and share the gallery's deta
   assert.match(panelSource, /state\.kind === "image"/);
   assert.match(panelSource, /imageMetadataOnly: true/);
   assert.match(panelSource, /<FullImage[\s\S]{0,250}openFile=\{openFile\}/);
-  assert.match(timelineSource, /filePreview\.kind === "image"/);
-  assert.match(timelineSource, /imageMetadataOnly: true/);
-  assert.equal(timelineSource.match(/<FullImage/g)?.length, 2, "web overlay and native sheet share the image viewer");
+  assert.match(timelineSource, /<FileRequest target=\{filePreview\}/);
+  assert.match(panelSource, /<Modal\.Content[\s\S]{0,160}<PanelFilePreview/);
+  assert.doesNotMatch(timelineSource, /WebFilePreviewOverlay/);
   assert.doesNotMatch(panelSource + timelineSource, /exceeds the 5 MB preview limit/);
 });
 
@@ -355,13 +362,11 @@ test("Markdown file tabs switch between source and an on-demand rendered preview
   assert.match(panelSource, /key=\{target\.requestId\}/);
   assert.match(panelSource, /useState<"source" \| "preview">\("source"\)/);
   assert.match(panelSource, /state\.kind === "text" && isMarkdownPath\(target\.path\)/);
-  assert.match(panelSource, /accessibilityLabel=\{textView === "preview" \? "Show Markdown source" : "Preview rendered Markdown"\}/);
-  assert.match(panelSource, /\{textView === "preview" \? "Source" : "Preview"\}/);
   assert.match(panelSource, /textView === "preview" && canPreviewMarkdown/);
   assert.match(panelSource, /<ScrollView[\s\S]{0,500}<MarkdownText/);
   assert.match(panelSource, /cacheKey=\{target\.path\}/);
   assert.match(panelSource, /localFileResolver=\{resolveMarkdownLink\}/);
-  assert.match(panelSource, /onLocalFilePress=\{openMarkdownLink\}/);
+  assert.match(panelSource, /onLocalFilePress=\{setLinked\}/);
 });
 
 test("code-line review keeps a text cursor while sharing Pressable events with its paragraph", () => {
@@ -384,13 +389,13 @@ test("code-line review keeps a text cursor while sharing Pressable events with i
   assert.match(timelineSource, /carrier\?\.stopPropagation\?\.\(\)/);
   assert.match(timelineSource, /codeAnchor: anchor/);
   assert.match(timelineSource, /commentsByCodeBlock\.get\(blockIndex\)/);
-  assert.match(timelineSource, /Line \$\{comment\.codeAnchor\.lineIndex \+ 1\}/);
+  assert.match(timelineSource, /t\("line", \{ line: comment\.codeAnchor\.lineIndex \+ 1 \}\)/);
 });
 
 test("sent reviews render code-line quotes as a labelled code context instead of an italic quote", () => {
   const timelineSource = String(readFileSync(path.resolve("client/timeline.tsx")));
   assert.match(timelineSource, /const codeQuote = parseCodeReviewQuote\(entry\.quote\)/);
-  assert.match(timelineSource, /Code block \$\{codeQuote\.blockNumber\}.*Line \$\{codeQuote\.lineNumber\}/s);
+  assert.match(timelineSource, /t\("codeLine", \{ block: codeQuote\.blockNumber, line: codeQuote\.lineNumber \}\)/);
   assert.match(timelineSource, /codeLine\.selected \? styles\.codeSelectedRow/);
   assert.match(timelineSource, /codeLine\.lineNumber/);
   assert.match(timelineSource, /codeLine\.text\.length > 0 \? codeLine\.text : " "/);
@@ -403,8 +408,9 @@ test("streamed final fragments render as slices of one card", () => {
   assert.match(timelineSource, /cardBridge/);
   assert.match(timelineSource, /finalCardPosition === "start"/);
   assert.match(timelineSource, /finalCardPosition === "end"/);
-  assert.match(timelineSource, /accessibilityLabel="Copy agent response"/);
-  assert.match(timelineSource, /copyText\(text\)/);
+  assert.match(timelineSource, /accessibilityLabel=\{t\("copyAgent"\)\}/);
+  assert.match(timelineSource, /useCopy\(text\)/);
+  assert.match(readFileSync("client/use-copy.ts", "utf8"), /await copyText\(text\)/);
   assert.match(timelineSource, /timestampLabel\(timestamp\)/);
   const shellSource = timelineSource.slice(
     timelineSource.indexOf("const FinalCardShell"),
@@ -441,25 +447,41 @@ test("streaming assistant text preserves completed paragraph renderers", () => {
 test("file tabs are owned by one context and use the host's real tab close control", () => {
   const entrySource = String(readFileSync(path.resolve("client/plugin-entry.tsx")));
   const panelSource = String(readFileSync(path.resolve("client/panel.tsx")));
-  assert.match(entrySource, /target\.workspaceId === workspaceId && target\.agentId === agentId/);
-  assert.match(panelSource, /target\.agentId !== agentId \|\| target\.workspaceId !== workspaceId/);
+  assert.match(entrySource, /addAgentPanel\([\s\S]*params: fileParams, identity: fileIdentity/);
+  assert.doesNotMatch(entrySource, /MAX_FILE_TABS|client\.openPanel|client\.addWorkspacePanel/);
+  assert.match(panelSource, /<PanelFilePreview key=\{revision\}/);
   assert.ok(!panelSource.includes("Close the file preview"));
   assert.ok(!panelSource.includes("✕ Close"));
 });
 
 test("download actions are hidden outside the web platform", () => {
   const panelSource = String(readFileSync(path.resolve("client/panel.tsx")));
-  const timelineSource = String(readFileSync(path.resolve("client/timeline.tsx")));
-  const nativePreviewStart = timelineSource.indexOf('<Modal\n          title="File preview"');
-  const nativePreviewEnd = timelineSource.indexOf("</Modal>", nativePreviewStart);
-  const nativePreview = timelineSource.slice(nativePreviewStart, nativePreviewEnd);
-  assert.match(panelSource, /const canDownload = Platform\.OS === "web"/);
-  assert.equal(panelSource.match(/\{canDownload \? \(/g)?.length, 2);
-  assert.ok(nativePreviewStart >= 0 && nativePreviewEnd > nativePreviewStart);
-  assert.ok(!nativePreview.includes(">Download</Text>"));
+  assert.match(webSource, /Platform\.OS === "web" && typeof .*showSaveFilePicker/);
+  assert.match(panelSource, /supported: canDownload/);
+  assert.match(panelSource, /<Modal\.Content[\s\S]{0,160}<PanelFilePreview/);
 });
 
 test("wide-frame mutation handling narrows text nodes to their parent element", () => {
   assert.match(wideFrameMutationSource, /node\.style && node\.dataset \? node : node\.parentElement/);
   assert.ok(!wideFrameMutationSource.includes("schedule(n)"));
+});
+
+test("accent text adapts to both Paseo surfaces without altering readable colors or unsupported tokens", () => {
+  function light(color: string) {
+    const [r, g, b] = color.slice(1).match(/../g)!.map(hex => parseInt(hex, 16) / 255)
+      .map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05;
+  }
+  for (const [ink, surface] of [
+    ["#20744a", "#1e2120"], ["#20744a", "#181b1a"], ["#71717a", "#f4f4f5"],
+    ["#eeeeee", "#ffffff"], ["#777777", "#777777"], ["#000000", "#000000"],
+  ]) {
+    const ratio = light(readableInk(ink, surface)) / light(surface);
+    assert.ok(Math.max(ratio, 1 / ratio) >= 4.5);
+  }
+  assert.equal(readableInk("#20744A", "#ffffff"), "#20744A");
+  assert.equal(readableInk("var(--accent)", "#111111"), "var(--accent)");
+  assert.equal(readableInk("#aaaaaa", "transparent"), "#aaaaaa");
+  assert.equal(withAlpha("#20744a", 0.35), "rgba(32, 116, 74, 0.35)");
+  assert.equal(withAlpha("transparent", 0.5), "transparent");
 });

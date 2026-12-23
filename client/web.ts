@@ -10,18 +10,8 @@ interface SaveFileHandle {
   createWritable(): Promise<WritableFile>;
 }
 
-interface DesktopHost {
-  opener?: {
-    openUrl?(url: string): Promise<void> | void;
-  };
-}
-
 type WebGlobals = typeof globalThis & {
-  atob?(value: string): string;
   showSaveFilePicker?(options: { suggestedName: string }): Promise<SaveFileHandle>;
-  /** Electron preload bridge exposed by Paseo Desktop. */
-  paseoDesktop?: DesktopHost;
-  open?(url: string, target?: string, features?: string): unknown;
 };
 
 /** Keyboard navigation belongs only to an open image viewer. */
@@ -58,35 +48,19 @@ export class DownloadCancelledError extends Error {
 }
 
 export interface ProgressiveDownload {
-  writeBase64(value: string): Promise<number>;
+  write(bytes: Uint8Array): Promise<void>;
   close(): Promise<void>;
   abort(): Promise<void>;
 }
 
-/**
- * Opens an external URL on web clients. Paseo Desktop's preload bridge sends
- * it to the system browser; ordinary browser clients open a new tab. Native
- * callers return false so React Native Linking can handle the URL instead.
- */
-export async function openExternalUrlOnWeb(url: string): Promise<boolean> {
-  if (Platform.OS !== "web") return false;
-  const web = globalThis as WebGlobals;
-  const desktopOpenUrl = web.paseoDesktop?.opener?.openUrl;
-  if (typeof desktopOpenUrl === "function") {
-    await desktopOpenUrl(url);
-    return true;
-  }
-  if (typeof web.open === "function") {
-    web.open?.(url, "_blank", "noopener,noreferrer");
-    return true;
-  }
-  return false;
+export function supportsDownloads(): boolean {
+  return Platform.OS === "web" && typeof (globalThis as WebGlobals).showSaveFilePicker === "function";
 }
 
 /** Opens the destination before any file data crosses the RPC boundary. */
 export async function openProgressiveDownload(fileName: string): Promise<ProgressiveDownload> {
   const web = globalThis as WebGlobals;
-  if (Platform.OS !== "web" || !web.showSaveFilePicker || !web.atob) {
+  if (Platform.OS !== "web" || !web.showSaveFilePicker) {
     throw new Error("Progressive downloads are not supported on this platform");
   }
 
@@ -101,19 +75,11 @@ export async function openProgressiveDownload(fileName: string): Promise<Progres
   }
   const writable = await handle.createWritable();
   return {
-    async writeBase64(value: string): Promise<number> {
-      const binary = web.atob!(value);
-      const bytes = new Uint8Array(binary.length);
-      for (let index = 0; index < binary.length; index += 1) {
-        bytes[index] = binary.charCodeAt(index);
-      }
-      await writable.write(bytes);
-      return bytes.byteLength;
-    },
+    write: bytes => writable.write(bytes),
     close: () => writable.close(),
     async abort(): Promise<void> {
-      if (writable.abort) await writable.abort();
-      else await writable.close();
+      // Closing after an error would commit a truncated replacement.
+      await writable.abort?.();
     },
   };
 }

@@ -1,4 +1,5 @@
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -7,7 +8,6 @@ import { build, context } from "esbuild";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const entryPoint = resolve(root, "client/plugin-entry.tsx");
 const outputPath = resolve(root, "client/generated-entry.js");
-const temporaryOutputPath = `${outputPath}.tmp`;
 const external = [
   "@getpaseo/plugin",
   "@getpaseo/plugin/*",
@@ -39,7 +39,7 @@ const buildOptions = {
 
 function assertClientBoundary(result) {
   const unexpectedInputs = Object.keys(result.metafile.inputs).filter((input) => {
-    const path = input.replaceAll("\\\\", "/");
+    const path = input.replaceAll("\\", "/");
     return !path.startsWith("client/") && !path.startsWith("shared/");
   });
   if (unexpectedInputs.length > 0) {
@@ -81,6 +81,19 @@ async function currentOutput() {
   }
 }
 
+// A test, a watch rebuild and a reload can all finish at the same time.
+// Rename a private sibling so another writer can never publish a partial file.
+async function publish(text) {
+  const tmp = `${outputPath}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tmp, text, "utf8");
+    await rename(tmp, outputPath);
+  } catch (error) {
+    await unlink(tmp).catch(() => {});
+    throw error;
+  }
+}
+
 export async function buildClientBundle({ check = false } = {}) {
   const generated = await renderClientBundle();
   const current = await currentOutput();
@@ -88,8 +101,7 @@ export async function buildClientBundle({ check = false } = {}) {
   if (check) {
     throw new Error(`${relative(root, outputPath)} is missing or stale; run npm run build:client`);
   }
-  await writeFile(temporaryOutputPath, generated, "utf8");
-  await rename(temporaryOutputPath, outputPath);
+  await publish(generated);
   return { changed: true, bytes: Buffer.byteLength(generated) };
 }
 
@@ -104,8 +116,7 @@ async function watchClientBundle() {
         if (!output) return;
         const current = await currentOutput();
         if (current === output.text) return;
-        await writeFile(temporaryOutputPath, output.text, "utf8");
-        await rename(temporaryOutputPath, outputPath);
+        await publish(output.text);
         process.stdout.write(`built ${relative(root, outputPath)} (${output.contents.byteLength} bytes)\n`);
       });
     },

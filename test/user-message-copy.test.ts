@@ -24,13 +24,13 @@ const hostModules: Record<string, string> = {
   "react/jsx-runtime": "export const Fragment='Fragment', jsx=(type,props)=>({type,props}), jsxs=jsx;",
   "react-native": `export const View='View', Text='Text', Pressable='Pressable', Image='Image', ScrollView='ScrollView', Modal='Modal', SafeAreaView='SafeAreaView', ActivityIndicator='ActivityIndicator';
     export const Platform=__bridge.platform, StyleSheet={hairlineWidth:1,create:v=>v}, PanResponder={create:v=>({panHandlers:v})}, Linking={openURL:()=>{}};`,
-  "@getpaseo/plugin": "export const defineRpc=v=>v, defineSettings=v=>v;",
-  "@getpaseo/plugin/client": "export const useRpc=contract=>contract.name==='review.user-images'?__bridge.loadImages:()=>{}, usePaseo=()=>{}, useAgent=(_id,selector)=>selector({provider:__bridge.provider}), useSettings=()=>{};",
-  "@getpaseo/plugin/client/react-native": `export const copyText=text=>__bridge.copy(text), useToast=()=>({error:message=>__bridge.errors.push(message)});
-    export const Icon='Icon', Modal='Modal', TextInput='TextInput', FlatList='FlatList', useRevealedText=text=>text;`,
+  "@getpaseo/plugin": "export const defineRpc=v=>v, defineSettings=v=>v, defineSubscription=v=>v;",
+  "@getpaseo/plugin/client": "export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null, useTabState=()=>[], defineTranslations=v=>v, useTranslation=({resources})=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources.en[key]??resources.en[key+(args.count===1?'_one':'_other')])}); export const useRpc=contract=>contract.name==='review.user-images'?__bridge.loadImages:()=>{}, usePaseo=()=>({agents:{ref:()=>({timeline:{subscribe:()=>Object.assign(()=>{},{ready:new Promise(()=>{})})}})}}), useAgent=(_id,selector)=>selector({provider:__bridge.provider}), useSettings=()=>{};",
+  "@getpaseo/plugin/client/ui": `export const ScrollView='ScrollView', Loading='Loading', SettingsRow='SettingsRow', SettingsSection='SettingsSection', SettingsSwitch='SettingsSwitch', Shortcut='Shortcut', Markdown='Markdown'; export const copyText=text=>__bridge.copy(text), useToast=()=>({error:message=>__bridge.errors.push(message)});
+    export const Icon='Icon', Modal='Modal', TextInput='TextInput', FlatList='FlatList';`,
 };
 const bundle = await build({
-  stdin: { contents: 'export { UserMessageCard } from "./client/timeline";', resolveDir: process.cwd(), loader: "tsx" },
+  stdin: { contents: 'export { UserMessageCard } from "./client/timeline"; export { publishTimelineUsers } from "./client/timeline-users"; export { disposeTurnIndexes } from "./client/turn-final-store";', resolveDir: process.cwd(), loader: "tsx" },
   bundle: true, write: false, format: "cjs", platform: "node", jsx: "automatic",
   plugins: [{ name: "user-copy-host", setup(builder) {
     // Export the private component only in this test bundle.
@@ -41,7 +41,7 @@ const bundle = await build({
     builder.onLoad({ filter: /.*/, namespace: "host" }, args => ({ contents: hostModules[args.path], loader: "js" }));
   } }],
 });
-const module = { exports: {} as { UserMessageCard(props: Record<string, unknown>): unknown } };
+const module = { exports: {} as { UserMessageCard(props: Record<string, unknown>): unknown; publishTimelineUsers(scope: string, rows: unknown[]): void; disposeTurnIndexes(): void } };
 runInNewContext(`(function(module,exports){${bundle.outputFiles[0].text}})(module,module.exports);`, {
   module, __bridge: bridge, URL,
   setTimeout(callback: () => void, delay: number) { const id = ++nextTimer; timers.set(id, { callback, delay }); return id; },
@@ -63,6 +63,7 @@ class Fixture {
     bridge.errors = []; timers.clear();
     bridge.copy = text => new Promise<void>((resolve, reject) => this.requests.push({ text, resolve, reject }));
     this.props = { host: { id: "host" }, agentId: "agent", item: { data: { messageId: "m", text } }, timestamp: new Date(0), layout: { platform: bridge.platform.OS, compact }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } };
+    module.exports.publishTimelineUsers("4:hostagent", [{ user: { messageId: "m", timestamp: 0, text } }]);
     this.render();
   }
   state(initial: unknown): [unknown, (value: unknown) => void] {
@@ -82,7 +83,7 @@ class Fixture {
   copied(): boolean { return descendants(this.button()).some(node => node.type === "Icon" && node.props.name === "Check"); }
   press(): void { (this.button().props.onPress as () => void)(); }
   async settle(): Promise<void> { await new Promise<void>(resolve => setImmediate(resolve)); this.render(); }
-  dispose(): void { this.slots.forEach(slot => slot.cleanup?.()); }
+  dispose(): void { this.slots.forEach(slot => slot.cleanup?.()); module.exports.disposeTurnIndexes(); }
 }
 
 test("phone and tablet user cards copy the original Markdown and confirm only clipboard success", async () => {
@@ -148,4 +149,21 @@ test("native user cards recover daemon image metadata omitted by the public tran
     assert.ok(rail, "the recovered attachment must be visible inside our card");
     assert.equal((rail.props.images as Array<{ path: string }>)[0].path, "/daemon/photo.png");
   } finally { fixture.dispose(); bridge.provider = "claude"; }
+});
+
+test("mobile uses public attachment metadata for every provider before session recovery", () => {
+  for (const provider of ["codex", "claude"]) {
+    bridge.provider = provider;
+    const fixture = new Fixture("Uploaded image");
+    try {
+      module.exports.publishTimelineUsers("4:hostagent", [{ user: {
+        text: "Uploaded image", messageId: "m", timestamp: 0,
+        images: [{ path: "/paseo/attachment.png", alt: "Screenshot" }],
+      } }]);
+      fixture.render();
+      const rail = descendants(fixture.tree).find(node => typeof node.type === "function" && node.type.name === "UserImageAttachments");
+      assert.ok(rail);
+      assert.equal((rail.props.images as Array<{ path: string }>)[0].path, "/paseo/attachment.png");
+    } finally { fixture.dispose(); }
+  }
 });

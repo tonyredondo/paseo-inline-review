@@ -18,7 +18,7 @@ export type CommentSyncResult<Comment> = {
 type Timer = ReturnType<typeof setTimeout>;
 
 /**
- * Owns one batched, single-flight synchronization loop for every agent pill.
+ * Owns one batched, single-flight synchronization loop for visible agents.
  * The controller is React-free so lifecycle, retries, and cleanup are covered
  * by deterministic tests rather than UI timing.
  */
@@ -26,6 +26,7 @@ export function createCommentSyncController<Comment>({
   sync,
   hydrate,
   hasPendingSaves,
+  onRead,
   intervalMs = 15_000,
   random = Math.random,
   schedule = (callback, delay) => setTimeout(callback, delay),
@@ -34,6 +35,7 @@ export function createCommentSyncController<Comment>({
   sync(input: CommentSyncInput): Promise<CommentSyncResult<Comment>>;
   hydrate(agentId: string, comments: Comment[], deleted: string[]): void;
   hasPendingSaves(agentId: string): boolean;
+  onRead?(agentId: string, success: boolean): void;
   intervalMs?: number;
   random?: () => number;
   schedule?: (callback: () => void, delayMs: number) => Timer;
@@ -47,6 +49,7 @@ export function createCommentSyncController<Comment>({
   let queued = false;
   let started = false;
   let active = true;
+  let live = false;
   let stopped = false;
   let failures = 0;
   let unchangedStreak = 0;
@@ -68,6 +71,7 @@ export function createCommentSyncController<Comment>({
   function scheduleNext(): void {
     clearTimer();
     if (!started || stopped || !active || agents.size === 0) return;
+    if (live && failures === 0) return;
     timer = schedule(() => {
       timer = null;
       void refresh();
@@ -80,7 +84,13 @@ export function createCommentSyncController<Comment>({
       revision: revisions.get(agentId),
     }));
     if (requested.length === 0) return false;
-    const result = await sync({ epoch, agents: requested });
+    let result: CommentSyncResult<Comment>;
+    try {
+      result = await sync({ epoch, agents: requested });
+    } catch (error) {
+      for (const { agentId } of requested) if (agents.has(agentId)) onRead?.(agentId, false);
+      throw error;
+    }
     if (result.epoch !== epoch) {
       epoch = result.epoch;
       revisions.clear();
@@ -90,6 +100,8 @@ export function createCommentSyncController<Comment>({
       hydrate(bucket.agentId, bucket.comments, bucket.deleted);
       revisions.set(bucket.agentId, bucket.revision);
     }
+    // Even an unchanged revision proves that the daemon could read the store.
+    for (const { agentId } of requested) if (agents.has(agentId)) onRead?.(agentId, true);
     return result.buckets.length > 0;
   }
 
@@ -112,14 +124,13 @@ export function createCommentSyncController<Comment>({
           unchangedStreak = 0;
         }
       } while (queued && !stopped && active);
-    };
-    let operation: Promise<void>;
-    operation = run().finally(() => {
-      if (inFlight === operation) inFlight = null;
+      // Release the flight in the same microtask as the last queue check.
+      // With a live subscription there may be no poll to recover a lost event.
+      inFlight = null;
       scheduleNext();
-    });
-    inFlight = operation;
-    return operation;
+    };
+    inFlight = run();
+    return inFlight;
   }
 
   return {
@@ -137,6 +148,11 @@ export function createCommentSyncController<Comment>({
       scheduleNext();
     },
     refresh,
+    setLive(next: boolean): void {
+      if (live === next || stopped) return;
+      live = next;
+      scheduleNext();
+    },
     setActive(next: boolean): void {
       if (active === next || stopped) return;
       active = next;

@@ -21,6 +21,11 @@ function hashText(text: string): string {
   return `${text.length}:${(hash >>> 0).toString(16)}`;
 }
 
+/** Stable across virtualization, scoped to one agent by the comment store. */
+export function completedSourceKey(timestamp: number, text: string): string {
+  return `row:${timestamp}:${hashText(text)}`;
+}
+
 function createDocument(text: string, refs?: Map<string, string>): CompiledMarkdown {
   const inline = new Map<string, InlineToken[]>();
   return {

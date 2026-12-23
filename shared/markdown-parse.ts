@@ -599,12 +599,17 @@ export type LocalFileTarget = {
   lineEnd?: number;
 };
 
+/** Keep relative link recognition and the workspace tab choice in sync. */
+export function needsFilePreview(path: string): boolean {
+  return /\.(avif|bmp|gif|heic|jpe?g|png|tiff?|webp|zip|gz|tar|7z|bin|pdf)$/i.test(path);
+}
+
 const LOCAL_FILE_EXTENSIONS = new Set([
-  "astro", "avif", "bash", "bmp", "c", "cc", "cjs", "cpp", "cs", "css", "cts", "cxx", "env", "fish", "gif", "go",
+  "astro", "bash", "c", "cc", "cjs", "cpp", "cs", "css", "cts", "cxx", "env", "fish", "go",
   "gql", "gradle", "graphql", "h", "hpp", "htm", "html", "ini", "java", "js", "json", "jsonc",
-  "jpeg", "jpg", "jsx", "kt", "kts", "less", "lock", "lua", "md", "mdx", "mjs", "mts", "php", "png", "proto", "py",
+  "jsx", "kt", "kts", "less", "lock", "lua", "md", "mdx", "mjs", "mts", "php", "proto", "py",
   "rb", "rs", "sass", "scss", "sh", "sql", "svelte", "swift", "toml", "ts", "tsx", "txt",
-  "svg", "vue", "webp", "xml", "yaml", "yml", "zsh", "log", "conf",
+  "svg", "vue", "xml", "yaml", "yml", "zsh", "log", "conf",
 ]);
 
 const LINE_FRAGMENT_PATTERNS = [
@@ -651,19 +656,19 @@ function isHomeRelative(value: string): boolean {
   return value === "~" || value.startsWith("~/") || value.startsWith("~\\");
 }
 
-function hasKnownSourceExtension(path: string): boolean {
+function hasKnownFileExtension(path: string): boolean {
   const base = path.replace(/\\/g, "/").split("/").pop() ?? "";
   const lower = base.toLowerCase();
   if (lower === "dockerfile" || lower === "makefile") return true;
   const dot = base.lastIndexOf(".");
   if (dot <= 0) return false;
-  return LOCAL_FILE_EXTENSIONS.has(base.slice(dot + 1).toLowerCase());
+  return LOCAL_FILE_EXTENSIONS.has(lower.slice(dot + 1)) || needsFilePreview(base);
 }
 
 /**
  * Classifies a link href as a local file target: `file://` URLs, absolute
  * paths (with VSCode-style line suffixes), home-relative paths, or
- * workspace-relative paths with a known source extension. Web URLs return
+ * workspace-relative paths with a known file extension. Web URLs return
  * null.
  */
 export function classifyLocalFileLink(
@@ -730,12 +735,11 @@ export function classifyLocalFileLink(
     return { path: path.replace(/\\/g, "/"), lineStart, lineEnd };
   }
 
-  // Workspace-relative source files resolve against the workspace root.
-  const root = options.workspaceRoot?.trim();
-  if (!root) return null;
-  const normalizedRoot = root.replace(/\\/g, "/").replace(/\/+$/, "");
-  if (!normalizedRoot.startsWith("/") && !/^[A-Za-z]:\//.test(normalizedRoot)) return null;
-  if (!hasKnownSourceExtension(path)) return null;
+  // A URL scheme is not a workspace path, even if it ends in a known extension.
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(path) || !hasKnownFileExtension(path)) return null;
+  const root = options.workspaceRoot?.trim().replace(/\\/g, "/");
+  if (!root || (!root.startsWith("/") && !/^[A-Za-z]:\//.test(root))) return null;
+  const normalizedRoot = root.replace(/\/+$/, "");
   const normalizedPath = path.replace(/\\/g, "/").replace(/^\.\//, "");
   return { path: `${normalizedRoot}/${normalizedPath}`, lineStart, lineEnd };
 }

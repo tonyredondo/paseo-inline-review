@@ -16,6 +16,7 @@ const testDirectory = dirname(fileURLToPath(import.meta.url));
 
 function controllerUiFixture(source: string): string {
   return source
+    .replace(/import \{ useReviewTranslation \}[^;]+;/, "const t = key => key, useReviewTranslation = () => t;")
     .replace(/import \{ useAgent, useRpc \}[^;]+;/, 'const useAgent = () => "codex"; const useRpc = () => () => {};')
     .replace(/import \{ localImagePreviewRpc,[^;]+;/, 'const localImagePreviewRpc = {}, userImagesRpc = {};')
     .replace(/import \{ createDesktopUserImages \}[^;]+;/, 'const createDesktopUserImages = () => ({ setRoot() {}, dispose() {} });')
@@ -509,9 +510,10 @@ test("host-card styling preserves native width, is bounded, and is completely re
   const message = fakeElement({ attributes: { "data-testid": "user-message" } });
   const bubble = fakeElement({ backgroundColor: "rgb(36, 38, 54)" });
   const images = fakeElement({ height: 90 });
-  const imageOne = fakeElement({ attributes: { "aria-label": "Open image attachment" } });
-  const imageTwo = fakeElement({ attributes: { "aria-label": "Open image attachment" } });
+  const imageOne = fakeElement({ attributes: { "data-inline-review-recovered-image": "1" } });
+  const imageTwo = fakeElement({ attributes: { "data-inline-review-recovered-image": "1" } });
   const messageText = fakeElement({
+    attributes: { "data-message-text": "true" },
     text: "tampoco estiramos `Context compacted` y **ancho**.",
   });
   const trail = fakeElement({ attributes: { "data-testid": "user-message-trailing-row" } });
@@ -608,6 +610,7 @@ test("host-card styling preserves native width, is bounded, and is completely re
 
   const sourcePath = resolve(testDirectory, "../client/host-cards.ts");
   const source = readFileSync(sourcePath, "utf8")
+    .replace('"./colors"', JSON.stringify(pathToFileURL(resolve(testDirectory, "../client/colors.ts")).href))
     .replace('import { Platform } from "react-native";', "const Platform = globalThis.__wideFramePlatform;")
     .replace(/import \{ updateUserCardStyles \}[^;]+;/, "const updateUserCardStyles = () => {};")
 

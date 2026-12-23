@@ -1,4 +1,121 @@
-# Performance hardening implementation plan
+# Inline review implementation notes
+
+## Migration to Paseo 0.22.3
+
+The minimum is **0.22.3 on both runtimes**. The manifest uses one
+`requirements.paseo` range. Adding a separate `requirements.app` would
+split the checks. The build pins `@getpaseo/plugin@0.22.3` and its exact
+`zod@4.6.7` peer. Keep the existing runtime ID to retain stored comments.
+
+### API changes since 0.11.1
+
+This inventory groups the public API changes by release family. It covers
+the 46 published SDK declaration sets from 0.11.1 through 0.22.3, including
+the previous 0.11.2 build target. Patch releases with no relevant declaration
+changes are grouped with their parent. The [release history](https://github.com/getpaseo/paseo/blob/v0.22.3/CHANGELOG.md)
+also covers changes to the host that do not alter the TypeScript API.
+The [plugin reference](https://paseo.sh/docs/reference/plugins.md) tracks
+Paseo’s latest release. For this branch the [pinned SDK](https://www.npmjs.com/package/@getpaseo/plugin/v/0.22.3)
+and the 0.22.3 host determine availability.
+
+| Releases | Changes for plugin authors | Decision for inline review |
+| --- | --- | --- |
+| 0.11.1–0.12 | Provider and ACP contracts evolved. Host fixes improved search, outline navigation, preview dismissal, reloads and the placement of late composer controls. | Keep host actions on ordinary desktop user rows. Remove selectors for obsolete host layouts. |
+| 0.13 | The UI entry moved to `/client/ui`. Paseo added Markdown, streamed text, document frames, loading states, richer icons, translations, agent panels, tab state, file panels and file hooks. | Use the current entry, translations and Markdown on native user cards. Keep custom rendering where precise comment anchors or code line selection are needed. |
+| 0.14–0.15 | Agent tools, MCP and lifecycle hooks expanded. Worktree creation became customizable. The app started caching smaller client bundles and preserving plugin state across disconnections. | Review stays a user action. Keep the smaller prebundle and explicitly reconcile state after reconnects. |
+| 0.16 | Subscriptions, binary RPCs, entity references and queries, workspace badges, new workspace items, sidebar views, composer access and form controls arrived. The host changed how plugins read completed turns. | Subscribe once per installation, batch changed comment buckets, transfer original files as bytes, scope badges by host and workspace, and append reviews to drafts. Use whole turns only for terminal reconciliation. |
+| 0.17 | Worktree managers, launch wrappers, session instructions, provider inspection and usage reporting expanded. The host preserved actions and timing on transformed replies. | Keep the agent’s prompt, provider, tools and workspace lifecycle unchanged. Preserve source identity and distinguish the plugin’s complete-response copy action from a fragment. |
+| 0.18 | Plugins gained notifications, tunnels, richer provider events, workspace metadata and queued sends for active turns. | Queue by default. Interrupt only on explicit selection. Review requires neither a tunnel nor a notification permission. |
+| 0.19 | Host-specific approval, workspace layout commands, provider icons and lifecycle changes arrived. | Open tabs through `workspaceLayout.open`. Let the host handle placement and closure. Handle a rejected open without losing the clicked link. |
+| 0.20 | Typed panel parameters and identity, pane retargeting, scoped actions, shortcuts, declarative composer pills, chat footers, embedded chat and HTML, navigation and bounded popovers arrived. | Use agent panels, tab revisions, scoped shortcuts, a Command Center action, two composer pills and an optional footer. Keep one review surface per agent. |
+| 0.21 | Host font scales, project icons, sidebar navigation, forward-compatible contributions and host-scoped lifetimes improved. The SDK changed its Zod peer. Notifications and plugin rows can interrupt a named stream without splitting the reply. | Use host typography, the exact peer version, and sequence-based streaming. Preserve repeated text and stop at tool or user boundaries. |
+| 0.22–0.22.3 | Workspace archive warnings, sidebar footer icons and host fixes for collapsed turns, mobile bundles, approval and plugin loading arrived. | A pending count fits the workspace row. No global sidebar button or archive veto is needed. Archiving does not remove review data. |
+
+### Ownership and failure handling
+
+- **Timeline.** Register renderers and transformers first. The timeline
+  transformer supplies source text and phase. A shared timeline observation
+  waits for membership before reading history, reconciles rewinds and
+  replacements, and backfills older rows on demand. A completed anonymous
+  row gets a reproducible key. Split renderers defer permanent anchor moves
+  until consolidation. Ambiguous targets remain visible for manual review.
+- **Rendering.** Native user cards use `Markdown`. The assistant renderer
+  needs paragraph, list item, block, image, cell and code line targets that
+  a single read-only view cannot expose. It coalesces streaming updates
+  without the deprecated `useRevealedText`. Links use `openExternalUrl`.
+- **Host cards.** The [0.22.3 timeline projection](https://github.com/getpaseo/paseo/blob/v0.22.3/packages/app/src/plugins/timeline/projection.ts#L34-L42)
+  can omit attachments. First use the host rail or the public history entry.
+  Match a desktop card by its visible text and message ID. Only a missing
+  Codex image can require a session lookup. The web adapter still owns
+  styling and missing thumbnails. It never needs React internals. Preserve
+  the five-second cleanup lease across bundle generations.
+- **Review state.** A subscription sends counts and invalidations. Only
+  visible agents fetch comment data. The revision-aware polling path covers
+  disconnected subscriptions and failed reads. Save retries keep local
+  edits dirty. The daemon serializes merges, atomically replaces the JSON
+  file and only then acknowledges the save and publishes a change. If a
+  remote edit or deletion arrives during editing, the draft can be saved
+  under a new ID. Concurrent offline writes to the same ID resolve by
+  revision, then timestamp and finally a stable content comparison. Deleted
+  IDs must outlive offline copies, so they can grow with the number of
+  deletions. The existing JSON schema, historical review message parser
+  and full read/write RPCs remain available for stored data and rollback.
+- **Sending.** The panel, keyboard shortcut and quick action share an
+  in-flight guard. A successful send marks only the versions it carried.
+  Inserting into the composer is a draft operation. The host keeps the
+  optional note in the tab. Device settings never change daemon behavior.
+- **Files.** Prefer `paseo/file` for workspace text. The preview tab uses
+  `(agentId, path)` as identity and its revision as a new location request.
+  Binary transfers use a metadata call and sequential top-level `Uint8Array`
+  responses. Each read checks the version, offset and byte count. Previews
+  and thumbnails keep their separate image cache and size limits.
+
+### Verification
+
+Run the commands in [the README](README.md#development). Verify the managed
+build from a clean copy without `client/generated-entry.js` or `node_modules`.
+On a test host, check that each runtime rejects 0.22.2 and accepts 0.22.3.
+Exercise streaming, a split reply, editing, remounting an anonymous row,
+queued delivery, reconnection, two clients, a failed write and a changed file.
+Inspect both wide and compact layouts, including the keyboard focus scopes.
+
+#### Local verification on macOS arm64
+
+The clean managed build with Node 24.24.0 and npm 11.21.3 produced the same
+client byte for byte as the development build. Typechecking and 452 tests
+passed. The 0.22.3 compatibility checker rejected 0.22.2 and accepted
+0.22.3 separately for the app and daemon.
+
+An isolated 0.22.3 daemon served the same bundle as the Paseo compiler.
+Two clients verified subscription events, concurrent edits, deletion and a
+3,145,737-byte download in two chunks, compared byte for byte. Chrome ran
+the app’s 0.22.3 web build in English and Spanish with synthetic agents at
+1480 × 960 and at 390 × 844 with touch input. Checks covered comment targets, draft insertion,
+queued delivery, shortcuts, settings, file tabs, galleries, missing Codex
+attachments and recovery after a failed read. These checks cover the web
+client. Native iOS and Android still need device testing.
+
+The following byte counts compare a clean build of `37875a2` with the
+migration on the same machine, using each revision’s lockfile. Both
+catalog bundles used the Paseo 0.22.3 compiler.
+
+| What was measured | Base bytes | Base gzip | Migration bytes | Migration gzip |
+| --- | ---: | ---: | ---: | ---: |
+| Generated entry (`size:client`) | 169,885 | 54,783 | 186,877 | 61,191 |
+| Compiled client (verified with `size:installed` on the test daemon) | 194,387 | 55,717 | 212,319 | 62,080 |
+
+The compiled client grew by 6,363 gzip bytes (11.4%). Both versions exceed
+the existing 50,386-byte warning threshold. The client import check found
+no forbidden dependencies. The startup benchmark warms both graphs and
+alternates build order over seven pairs. Prebundling reduced the second
+pass output by 34% raw and 22% gzipped compared with a direct build of the
+same sources. Median compile time was higher (13.2 ms versus 8.1 ms in this
+run). This benchmark does not measure installed load latency.
+
+## Earlier performance and compatibility work
+
+The following log describes earlier releases. Its version requirements,
+planned migrations and measurements are historical.
 
 ## Paseo 0.11.2 compatibility update (2026-10-13)
 

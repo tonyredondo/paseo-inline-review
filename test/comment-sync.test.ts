@@ -231,3 +231,75 @@ test("unchanged foreground ticks back off and a changed bucket resets the interv
   assert.equal(controller.diagnostics().unchangedStreak, 0);
   controller.stop();
 });
+
+test("live invalidations replace foreground polling while failures still retry", async () => {
+  let failing = false;
+  let calls = 0;
+  const controller = createCommentSyncController({
+    async sync() {
+      calls++;
+      if (failing) throw new Error("offline");
+      return { epoch: "live", buckets: [] };
+    },
+    hasPendingSaves: () => false,
+    hydrate() {},
+    schedule: () => ({}) as ReturnType<typeof setTimeout>,
+    cancel() {},
+  });
+  controller.addAgent("visible");
+  controller.start();
+  controller.setLive(true);
+  await controller.refresh();
+  assert.equal(controller.diagnostics().scheduled, false);
+  failing = true;
+  await controller.refresh();
+  assert.equal(controller.diagnostics().scheduled, true);
+  failing = false;
+  await controller.refresh();
+  assert.equal(controller.diagnostics().scheduled, false);
+  controller.setLive(false);
+  assert.equal(controller.diagnostics().scheduled, true);
+  assert.equal(calls, 3);
+  controller.stop();
+});
+
+test("releasing an agent during a request discards the response", async () => {
+  type Response = { epoch: string; buckets: { agentId: string; revision: number; comments: string[]; deleted: string[] }[] };
+  let resolve!: (value: Response) => void;
+  const result = new Promise<Response>(done => { resolve = done; });
+  const controller = createCommentSyncController({
+    sync: () => result,
+    hasPendingSaves: () => false,
+    hydrate() { assert.fail("disposed agent was hydrated"); },
+  });
+  controller.addAgent("visible");
+  const pending = controller.refresh();
+  controller.removeAgent("visible");
+  resolve({ epoch: "live", buckets: [{ agentId: "visible", revision: 1, comments: [], deleted: [] }] });
+  await pending;
+  controller.stop();
+});
+
+test("an invalidation during the last microtask of a live refresh cannot be stranded", async () => {
+  let calls = 0;
+  let trailing: Promise<void> | undefined;
+  const controller = createCommentSyncController({
+    async sync() {
+      calls++;
+      return { epoch: "live", buckets: [{ agentId: "visible", revision: calls, comments: [], deleted: [] }] };
+    },
+    hasPendingSaves: () => false,
+    hydrate() {
+      if (calls === 1) queueMicrotask(() => queueMicrotask(() => { trailing = controller.refresh(); }));
+    },
+  });
+  controller.addAgent("visible");
+  controller.setLive(true);
+  controller.start();
+  try {
+    await controller.refresh();
+    await trailing;
+    assert.equal(calls, 2);
+    assert.equal(controller.diagnostics().inFlight, false);
+  } finally { controller.stop(); }
+});
