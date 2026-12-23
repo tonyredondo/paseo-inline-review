@@ -37,8 +37,10 @@ and the 0.22.3 host determine availability.
   transformer supplies source text and phase. A shared timeline observation
   waits for membership before reading history, reconciles rewinds and
   replacements, and backfills older rows on demand. A completed anonymous
-  row gets a reproducible key. Split renderers defer permanent anchor moves
-  until consolidation. Ambiguous targets remain visible for manual review.
+  row gets a reproducible key. A fragment can replace its siblings only
+  when it matches the full answer for that message ID. Split renderers
+  defer permanent anchor moves until consolidation. Ambiguous targets
+  remain visible for manual review.
 - **Rendering.** Native user cards use `Markdown`. The assistant renderer
   needs paragraph, list item, block, image, cell and code line targets that
   a single read-only view cannot expose. It coalesces streaming updates
@@ -56,8 +58,9 @@ and the 0.22.3 host determine availability.
 - **Review state.** A subscription sends counts and invalidations. Only
   mounted conversations fetch comment data. When the stream closes, the
   app requests a count snapshot with the next revision check. A sidebar
-  can request counts with an empty agent list. The next live snapshot
-  stops polling and invalidates reads from the previous connection.
+  can request counts with an empty agent list. Failed reconnects keep
+  that request valid. The next live snapshot stops polling and invalidates
+  reads from the previous connection.
   A failed read can still retry while the stream is live. Save retries keep local
   edits dirty. The daemon serializes merges, atomically replaces the JSON
   file and only then acknowledges the save and publishes a change. If a
@@ -68,9 +71,12 @@ and the 0.22.3 host determine availability.
   deletions. The existing JSON schema, historical review message parser
   and full read/write RPCs remain available for stored data and rollback.
 - **Sending.** The panel, keyboard shortcut and quick action share an
-  in-flight guard. A successful send marks only the versions it carried.
+  guard with insertion. A successful send marks only the versions it
+  carried. The receipt preserves their revision and timestamp so a newer
+  edit from another device stays pending. Reopening advances the revision.
   Wait for a current read before sending, deleting or replacing comments.
-  Check the review and prompt again after the composer receives focus.
+  After focus resolves, request a fresh composer for the same agent and
+  check the review and prompt again before inserting.
   Inserting the review leaves its comments pending. The host keeps the
   optional note in the tab. Device settings never change daemon behavior.
 - **Files.** Prefer `paseo/file` for workspace text. The preview tab uses
@@ -91,7 +97,7 @@ Inspect both wide and compact layouts, including the keyboard focus scopes.
 #### Local verification on macOS arm64
 
 The clean managed build with Node 24.24.0 and npm 11.21.3 produced the same
-client byte for byte as the development build. Typechecking and 476 tests
+client and server byte for byte as the development build. Typechecking and 483 tests
 passed. The 0.22.3 compatibility checker rejected 0.22.2 and accepted
 0.22.3 separately for the app and daemon.
 
@@ -103,6 +109,12 @@ the app’s 0.22.3 web build in English and Spanish with synthetic agents at
 targets, draft insertion, queued delivery, shortcuts, settings, file tabs,
 galleries, missing Codex attachments and recovery after a failed read.
 
+The follow-up used Chrome with the compiled plugin, a test host and the
+0.22.3 composer adapter. Changing a draft during focus preserved the draft
+and note. A retry inserted the review once. On desktop and touch layouts,
+a comment on a split answer stayed on the second paragraph after the rows
+merged and remounted, even when the first paragraph repeated a prior reply.
+
 The fleet checks used separate temporary homes and daemons on one Mac.
 
 - **Two daemons in one browser profile.** Switch back and forth with both
@@ -113,6 +125,10 @@ The fleet checks used separate temporary homes and daemons on one Mac.
 - **Two profiles on one daemon.** Edit the same comment, save a conflicting
   draft as new, and reconnect during a status change. A new comment arriving
   during bulk-delete confirmation cancels the operation and preserves the note.
+- **Two clients on one daemon.** Delay a send receipt and edit the same
+  comment from the other client. Test both arrival orders, concurrent
+  writes, deletion, reopening and repeated receipts. Check the stored
+  comments and pending counts on both clients after synchronization.
 - **Three daemons over RPC.** Write 36 comments concurrently with matching
   IDs across hosts. Check each subscription and store, restart one daemon,
   and verify that it returns a fresh epoch and its original comments while
@@ -127,15 +143,15 @@ catalog bundles used the Paseo 0.22.3 compiler.
 
 | What was measured | Base bytes | Base gzip | Migration bytes | Migration gzip |
 | --- | ---: | ---: | ---: | ---: |
-| Generated entry (`size:client`) | 169,885 | 54,783 | 189,484 | 62,083 |
-| Compiled client (verified with `size:installed` on the test daemon) | 194,387 | 55,717 | 215,265 | 63,020 |
+| Generated entry (`size:client`) | 169,885 | 54,783 | 189,897 | 62,312 |
+| Compiled client (verified with `size:installed` on the test daemon) | 194,387 | 55,717 | 215,677 | 63,241 |
 
-The compiled client grew by 7,303 gzip bytes (13.1%). Both versions exceed
+The compiled client grew by 7,524 gzip bytes (13.5%). Both versions exceed
 the existing 50,386-byte warning threshold. The client import check found
 no forbidden dependencies. The startup benchmark warms both graphs and
 alternates build order over seven pairs. Prebundling reduced the second
 pass output by 34% raw and 22% gzipped compared with a direct build of the
-same sources. Median compile time was higher (12.7 ms versus 7.8 ms in this
+same sources. Median compile time was higher (12.4 ms versus 7.8 ms in this
 run). This benchmark does not measure installed load latency.
 
 ## Earlier performance and compatibility work

@@ -115,6 +115,13 @@ test("reused message ids do not mark every streamed segment final", async () => 
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(isTurnFinalMessage(agentId, "same"), false);
   assert.equal(isTurnFinalText(agentId, "complete"), true);
+  const row = { agentId, text: "complete", timestamp: 2, phase: "complete" as const };
+  const match = mountTurnFinalFragment({ ...row, sourceKey: "match", messageId: "same" });
+  const other = mountTurnFinalFragment({ ...row, sourceKey: "other", messageId: "unrelated" });
+  assert.equal(getTurnFinalCardText(agentId, "match"), "complete");
+  assert.equal(getTurnFinalCardText(agentId, "other"), null);
+  match.release();
+  other.release();
   release();
 });
 
@@ -231,6 +238,42 @@ test("live fragments sharing the final id form one continuous card", async () =>
   releaseDivider();
   releaseFirst();
   releaseIndex();
+});
+
+test("a previous turn's final text cannot take comments away from another message's fragments", async () => {
+  const agentId = "repeated-opening";
+  const release = retainTurnIndex(agentId, {
+    subscribe: () => () => {},
+    async refetch() {
+      return {
+        entries: [
+          { item: { type: "assistant_message", messageId: "old", text: "Done." }, turnId: "t1", seqEnd: 1 },
+          { item: { type: "user_message", text: "Next?" }, turnId: "t2", seqEnd: 2 },
+          { item: { type: "assistant_message", messageId: "new", text: "Done.\n\nNext step." },
+            turnId: "t2", seqStart: 3, seqEnd: 4, collapsed: ["assistant_merge"] },
+        ],
+        agent: { status: "running" }, hasOlder: false,
+      };
+    },
+  }, 0);
+  const row = { agentId, messageId: "new", phase: "complete" as const };
+  const first = mountTurnFinalFragment({ ...row, sourceKey: "first", text: "Done.", timestamp: 3 });
+  const last = mountTurnFinalFragment({ ...row, sourceKey: "last", text: "Next step.", timestamp: 4 });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(getTurnFinalCardPosition(agentId, "first"), "none");
+  assert.equal(reviewFragmentRole(agentId, "last"), "part");
+  updateTurnAgentStatus(agentId, "idle");
+  assert.equal(reviewFragmentRole(agentId, "first"), "first");
+  assert.equal(reviewFragmentRole(agentId, "last"), "part");
+  assert.equal(getTurnFinalCardText(agentId, "last"), "Done.\n\nNext step.");
+  first.update({ ...row, text: "---\nDone.\n\nNext step.", timestamp: 3 });
+  assert.equal(reviewFragmentRole(agentId, "first"), "only");
+  assert.equal(reviewFragmentRole(agentId, "last"), "hidden");
+  first.update({ ...row, text: "Done.", timestamp: 3 });
+  assert.equal(reviewFragmentRole(agentId, "last"), "part");
+  first.release();
+  last.release();
+  release();
 });
 
 test("streaming fragment text updates do not fan out to every sibling", async () => {

@@ -4,7 +4,7 @@ import { useToast } from "@getpaseo/plugin/client/ui";
 import { orderReviewComments } from "../shared/review";
 import { readStatus, retainReviewAgent, subscribeReviewSync } from "./review-sync";
 import { getCommentsForAgent, subscribe } from "./review-store";
-import { isSending, sendReview, subscribeSending } from "./review-actions";
+import { isReviewBusy, sendReview, subscribeReviewBusy } from "./review-actions";
 import { useReviewTranslation } from "./translations";
 
 export function openReview(layout: PluginWorkspaceLayout, agentId: string) {
@@ -35,7 +35,7 @@ export function useReviewSender(agentId: string) {
   const paseo = usePaseo();
   const toast = useToast();
   const t = useReviewTranslation();
-  const busy = useSyncExternalStore(subscribeSending, () => isSending(agentId));
+  const busy = useSyncExternalStore(subscribeReviewBusy, () => isReviewBusy(agentId));
   const status = useReviewReadStatus(agentId);
   const running = useAgent(agentId, agent => agent.status === "running");
   async function send(note = "", behavior: "queue" | "interrupt" = "queue") {

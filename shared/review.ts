@@ -46,9 +46,9 @@ export const reviewCommentSchema = z.object({
   paragraphText: z.string(),
   text: z.string(),
   createdAt: z.string(),
-  /** Monotonic per-comment version used to reject stale device writes. */
+  /** Edits and reopens advance the version. Delivery acknowledges that exact version. */
   revision: z.number().int().nonnegative().default(0),
-  /** Last local mutation time; breaks equal-revision conflicts deterministically. */
+  /** Last edit time, independent of when a device received a delivery receipt. */
   updatedAt: z.string().optional(),
   /** Renderer identity while streaming or a stable key for an anonymous completed row. */
   sourceKey: z.string().nullable().optional(),
@@ -159,12 +159,11 @@ function commentVersionTime(comment: ReviewComment): string {
   return comment.updatedAt ?? comment.createdAt;
 }
 
-function sameComment(a: ReviewComment, b: ReviewComment): boolean {
+function sameCommentContent(a: ReviewComment, b: ReviewComment): boolean {
   return (
     a.id === b.id &&
     a.agentId === b.agentId &&
     a.createdAt === b.createdAt &&
-    a.status === b.status &&
     a.text === b.text &&
     a.paragraphIndex === b.paragraphIndex &&
     a.itemIndex === b.itemIndex &&
@@ -178,6 +177,18 @@ function sameComment(a: ReviewComment, b: ReviewComment): boolean {
   );
 }
 
+function commentContentKey(comment: ReviewComment): string {
+  // Schema order is stable across devices. Preserve the same null/absent
+  // equivalence as sameCommentContent when comparing with a third edit.
+  const parsed = reviewCommentSchema.parse(comment);
+  return JSON.stringify({
+    ...parsed,
+    codeAnchor: parsed.codeAnchor ?? undefined,
+    target: parsed.target ?? undefined,
+    status: undefined,
+  });
+}
+
 /** Orders two copies so every client and the daemon resolve conflicts alike. */
 export function compareReviewCommentVersions(a: ReviewComment, b: ReviewComment): number {
   if (a === b) return 0;
@@ -187,11 +198,13 @@ export function compareReviewCommentVersions(a: ReviewComment, b: ReviewComment)
   const leftTime = commentVersionTime(a);
   const rightTime = commentVersionTime(b);
   if (leftTime !== rightTime) return leftTime < rightTime ? -1 : 1;
-  if (sameComment(a, b)) return 0;
-  // Device locales and object insertion order must not decide concurrent edits.
-  const left = JSON.stringify(reviewCommentSchema.parse(a));
-  const right = JSON.stringify(reviewCommentSchema.parse(b));
-  return left === right ? 0 : left < right ? -1 : 1;
+  if (!sameCommentContent(a, b)) {
+    const left = commentContentKey(a);
+    const right = commentContentKey(b);
+    if (left !== right) return left < right ? -1 : 1;
+  }
+  // Only an exact match may advance from pending to sent. A reopen has a newer revision.
+  return Number(a.status === "sent") - Number(b.status === "sent");
 }
 
 /** Prevents id-less streaming comments from leaking into sibling messages. */

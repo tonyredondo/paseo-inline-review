@@ -314,19 +314,21 @@ export function markCommentsSent(sentComments: readonly ReviewComment[]): void {
     const sentVersion = expected.get(key(comment));
     if (!sentVersion || compareReviewCommentVersions(comment, sentVersion) !== 0) return comment;
     changedAgents.add(comment.agentId);
-    return touchComment(comment, { status: "sent" as const });
+    // Keep the content revision and timestamp. An edit made on another
+    // device while send was in flight must win in either arrival order.
+    return { ...comment, status: "sent" as const };
   });
   if (changedAgents.size === 0) return;
   emit();
   for (const agentId of changedAgents) autoSave(agentId);
 }
 
-/** Updates one comment locally, then uses the same autosave path as edits. */
-export function setCommentStatus(key: CommentKey, status: "pending" | "sent"): void {
-  const existing = findComment(key);
-  if (!existing || existing.status === status) return;
+/** Reopening advances the revision so a delayed receipt cannot mark it sent again. */
+export function reopenComment(displayed: ReviewComment): void {
+  const existing = findComment(displayed);
+  if (!existing || existing.status !== "sent" || compareReviewCommentVersions(existing, displayed) !== 0) return;
   comments = comments.map((comment) =>
-    comment === existing ? touchComment(comment, { status }) : comment,
+    comment === existing ? touchComment(comment, { status: "pending" }) : comment,
   );
   emit();
   autoSave(existing.agentId);

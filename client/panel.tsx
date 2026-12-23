@@ -1,5 +1,5 @@
 import { readableInk } from "./colors";
-import type { PluginAgentPanelProps } from "@getpaseo/plugin/client";
+import type { PluginAgentPanelProps, PluginComposer } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { ReactNode } from "react";
 import {
@@ -24,7 +24,7 @@ import {
   markCommentsSent,
   persistAgentNow,
   removeComment,
-  setCommentStatus,
+  reopenComment,
   editConflict,
   saveCommentEdit,
 } from "./review-store";
@@ -306,7 +306,9 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
 
 const noteSchema = z.string();
 
-export function ReviewPanel({ params: { agentId }, tab, theme, layout }: PluginAgentPanelProps) {
+export function ReviewPanel({ params: { agentId }, tab, theme, layout, getComposer }: PluginAgentPanelProps & {
+  getComposer(): PluginComposer | undefined;
+}) {
   const toast = useToast();
   const t = useReviewTranslation();
   const { comments, pending } = useReviewComments(agentId);
@@ -361,7 +363,7 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout }: PluginA
   async function insert() {
     if (!composer || !canSend) return;
     try {
-      if (await insertReview(agentId, composer, note)) toast.show(t("inserted"));
+      if (await insertReview(agentId, getComposer, note)) toast.show(t("inserted"));
       else toast.show(t("insertChanged"));
     } catch {
       toast.error(t("insertFailed"));
@@ -491,7 +493,7 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout }: PluginA
                     {comment.status === "sent" ? (
                       <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale} onPress={() => {
                         if (readStatus(agentId) !== "ready") return;
-                        setCommentStatus(comment, "pending");
+                        reopenComment(comment);
                         saveStatus();
                       }}>
                         <Text style={button}>{t("reopen")}</Text>

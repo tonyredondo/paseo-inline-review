@@ -7,16 +7,22 @@ type Delivery = "queue" | "interrupt";
 type Send = (message: string, options: { activeTurnBehavior: Delivery }) => Promise<void>;
 type SendResult = "empty" | "busy" | "stale" | "failed" | "sent" | "unsaved";
 
-const sending = new Set<string>();
+const busyAgents = new Set<string>();
 const listeners = new Set<() => void>();
 
-export function subscribeSending(listener: () => void) {
+export function subscribeReviewBusy(listener: () => void) {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }
 
-export function isSending(agentId: string) {
-  return sending.has(agentId);
+export function isReviewBusy(agentId: string) {
+  return busyAgents.has(agentId);
+}
+
+function setBusy(agentId: string, busy: boolean) {
+  if (busy) busyAgents.add(agentId);
+  else busyAgents.delete(agentId);
+  for (const listener of listeners) listener();
 }
 
 function composeReview(comments: readonly ReviewComment[], note: string) {
@@ -26,19 +32,29 @@ function composeReview(comments: readonly ReviewComment[], note: string) {
 /** Focusing may open another tab while a remote edit or deletion is arriving. */
 export async function insertReview(
   agentId: string,
-  composer: Pick<PluginComposer, "prompt" | "focus" | "insertText">,
+  getComposer: () => Pick<PluginComposer, "prompt" | "focus" | "insertText"> | undefined,
   note: string,
 ) {
+  if (isReviewBusy(agentId) || readStatus(agentId) !== "ready") return false;
+  const composer = getComposer();
+  if (!composer) return false;
   const comments = getCommentsForAgent(agentId);
-  const prompt = composer.prompt;
-  const end = prompt.length;
-  await composer.focus({ selection: { start: end, end } });
-  if (readStatus(agentId) !== "ready" || getCommentsForAgent(agentId) !== comments ||
-      isSending(agentId) || composer.prompt !== prompt) return false;
   const message = composeReview(comments, note);
   if (!message) return false;
-  composer.insertText((end ? "\n\n" : "") + message);
-  return true;
+  const prompt = composer.prompt;
+  const end = prompt.length;
+  setBusy(agentId, true);
+  try {
+    await composer.focus({ selection: { start: end, end } });
+    // Paseo returns a snapshot. Read the same agent again after tab navigation.
+    const current = getComposer();
+    if (!current || current.prompt !== prompt || readStatus(agentId) !== "ready" ||
+        getCommentsForAgent(agentId) !== comments) return false;
+    current.insertText((end ? "\n\n" : "") + message);
+    return true;
+  } finally {
+    setBusy(agentId, false);
+  }
 }
 
 /** Pills, panel buttons and shortcuts share one send and the exact versions it included. */
@@ -48,13 +64,12 @@ export async function sendReview(
   note = "",
   behavior: Delivery = "queue",
 ): Promise<SendResult> {
-  if (sending.has(agentId)) return "busy";
+  if (isReviewBusy(agentId)) return "busy";
   if (readStatus(agentId) !== "ready") return "stale";
   const pending = getCommentsForAgent(agentId).filter(item => item.status === "pending");
   const message = composeReview(pending, note);
   if (!message) return "empty";
-  sending.add(agentId);
-  for (const listener of listeners) listener();
+  setBusy(agentId, true);
   try {
     try {
       await send(message, { activeTurnBehavior: behavior });
@@ -71,7 +86,6 @@ export async function sendReview(
     }
     return "sent";
   } finally {
-    sending.delete(agentId);
-    for (const listener of listeners) listener();
+    setBusy(agentId, false);
   }
 }

@@ -44,6 +44,9 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
   const refs = new Map<string, number>();
   const reads = new Map<string, "ready" | "failed">();
   let generation = 0;
+  // A reconnect attempt supersedes an old listener, but only fresh data or
+  // leaving the foreground can invalidate an in-flight count snapshot.
+  let countVersion = 0;
   let failures = 0;
   function replaceCounts(counts: { agentId: string; count: number }[]) {
     pending = new Map(counts.map(({ agentId, count }) => [agentId, count]));
@@ -59,9 +62,9 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
   const sync = createCommentSyncController({
     needsCounts: () => failures > 0 && listeners.size > 0,
     async sync(input) {
-      const token = generation;
+      const version = countVersion;
       const result = await client.rpc(syncCommentsRpc, failures ? { ...input, includePending: true } : input);
-      if (result.pending && token === generation && !sync.live) {
+      if (result.pending && version === countVersion && !sync.live) {
         replaceCounts(result.pending);
         for (const listener of listeners) listener();
       }
@@ -127,6 +130,7 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
   }
 
   function receive(event: CommentChange) {
+    countVersion++;
     if (event.type === "snapshot") {
       replaceCounts(event.pending);
       failures = 0;
@@ -198,6 +202,7 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
       sync.setActive(active);
       if (active) connect();
       else {
+        countVersion++;
         disconnect();
         reads.clear();
         for (const listener of listeners) listener();
@@ -206,6 +211,7 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
     async dispose() {
       if (disposed) return;
       disposed = true;
+      countVersion++;
       if (installed?.retain === retain) {
         installed = undefined;
         pending.clear();

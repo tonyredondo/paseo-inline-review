@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   FILE_TRANSFER_CHUNK_BYTES,
   commentBelongsToReviewSource,
+  compareReviewCommentVersions,
   createCodeLineAnchor,
   findReviewCommentParagraphIndex,
   formatReview,
@@ -19,6 +20,21 @@ import {
   splitParagraphs,
   userMessageHasHostAttachments,
 } from "../shared/review.ts";
+
+test("legacy and explicit empty anchors resolve simultaneous edits in the same order", () => {
+  const a = {
+    agentId: "agent", id: "c", messageId: "m", paragraphText: "body", paragraphIndex: 0,
+    text: "a", status: "pending" as const, createdAt: "2026-01-01", revision: 1,
+  };
+  const b = { ...a, text: "b" };
+  for (const empty of [{ codeAnchor: null }, { target: null }]) {
+    const copy = { ...a, ...empty };
+    assert.equal(compareReviewCommentVersions(a, copy), 0);
+    assert.equal(compareReviewCommentVersions(copy, b), compareReviewCommentVersions(a, b));
+    assert.equal(compareReviewCommentVersions({ ...b, ...empty }, a), compareReviewCommentVersions(b, a));
+    assert.ok(compareReviewCommentVersions({ ...copy, status: "sent" }, b) < 0);
+  }
+});
 
 test("Markdown preview recognizes common Markdown file extensions", () => {
   for (const path of ["README.md", "/tmp/report.MD", "guide.markdown", "notes.mdown", "doc.mkd", "doc.mkdn", "page.mdx"]) {

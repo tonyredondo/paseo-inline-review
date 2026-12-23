@@ -18,7 +18,7 @@ import {
   registerPersist,
   saveCommentEdit,
   removeComment,
-  setCommentStatus,
+  reopenComment,
   subscribeCommentsForSource,
   updateComment,
 } from "../client/review-store.ts";
@@ -491,7 +491,8 @@ test("sending one agent's review never changes another agent's copy of a legacy 
   assert.equal(getCommentsForSource(first.agentId, "body", "")[0].status, "sent");
   assert.equal(getCommentsForSource(second.agentId, "body", "")[0].status, "pending");
   assert.equal(getCommentsForSource(second.agentId, "body", ""), before);
-  setCommentStatus(first, "pending");
+  reopenComment(getCommentsForAgent(first.agentId)[0]);
+  assert.equal(getCommentsForAgent(first.agentId)[0].status, "pending");
   updateComment(first, "changed");
   relocateComment(first, "moved", 1);
   assert.equal(getCommentsForAgent(first.agentId)[0].messageId, "moved");
@@ -499,6 +500,28 @@ test("sending one agent's review never changes another agent's copy of a legacy 
   assert.equal(getCommentsForAgent(first.agentId).length, 0);
   assert.equal(getCommentsForAgent(second.agentId), otherAgent);
   assert.deepEqual(getCommentsForAgent(second.agentId), [second]);
+});
+
+test("delivery marks the original version, an older device clock cannot undo a later edit or reopen", () => {
+  const agentId = "delivery-clock";
+  const original = {
+    agentId, id: "c", messageId: "m", paragraphIndex: 0, paragraphText: "body", text: "original",
+    revision: 1, createdAt: "2026-01-01", updatedAt: "2026-01-02", status: "pending" as const,
+  };
+  hydrate(agentId, [original]);
+  markCommentsSent([original]);
+  const sent = getCommentsForAgent(agentId)[0];
+  assert.deepEqual(sent, { ...original, status: "sent" });
+  hydrate(agentId, [original]);
+  assert.equal(getCommentsForAgent(agentId)[0], sent);
+  reopenComment(sent);
+  hydrate(agentId, [sent]);
+  const reopened = getCommentsForAgent(agentId)[0];
+  assert.equal(reopened.status, "pending");
+  markCommentsSent([reopened]);
+  const edited = { ...reopened, text: "edited", revision: reopened.revision + 1, updatedAt: "2025-01-01" };
+  hydrate(agentId, [edited]);
+  assert.equal(getCommentsForAgent(agentId)[0], edited);
 });
 
 test("a stale delete button cannot erase a remote edit or a comment that was just sent", () => {

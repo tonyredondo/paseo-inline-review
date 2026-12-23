@@ -36,7 +36,10 @@ export default function contribute(client: PluginClientContext) {
 
     const catalog = messages();
     cleanups.push(client.addAgentPanel({
-      id: "review", title: catalog.message("title"), icon: "MessageSquareQuote", Component: ReviewPanel,
+      id: "review", title: catalog.message("title"), icon: "MessageSquareQuote",
+      Component: props => (
+        <ReviewPanel {...props} getComposer={() => client.composers({ agentId: props.params.agentId })[0]} />
+      ),
     }));
     cleanups.push(client.addAgentPanel({
       id: "file-preview", title: catalog.message("preview"), icon: "FileText",
