@@ -13,7 +13,13 @@ export function retainUserImages(hostId: string, request: UserImageRequest, load
   if (!entry) { entry = { result: { status: "pending", images: [] }, listeners: new Set(), loading: false, timer: null, attempts: 0 }; entries.set(key, entry); }
   else { entries.delete(key); entries.set(key, entry); }
   const current = entry;
-  current.listeners.add(update); update(current.result);
+  if (!current.listeners.size && !current.loading &&
+      (current.result.status === "error" || current.result.status === "pending")) {
+    current.attempts = 0;
+    current.result = { status: "pending", images: [] };
+  }
+  current.listeners.add(update);
+  update(current.result);
   async function run(): Promise<void> {
     if (current.loading || entries.get(key) !== current || current.listeners.size === 0) return;
     current.loading = true; current.attempts++;

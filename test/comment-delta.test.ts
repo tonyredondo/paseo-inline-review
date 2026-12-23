@@ -35,3 +35,16 @@ test("failed deltas remain unacknowledged and retry unchanged", async () => {
   await adapter.save({ agentId: "a", comments: [comment("one")] });
   assert.equal(calls, 2);
 });
+
+test("equal clocks and text cannot mask a new anchor or revive a deleted comment", async () => {
+  const calls: ReviewComment[][] = [];
+  const adapter = createCommentDeltaAdapter(async input => { calls.push(input.upserts); });
+  const original = comment("same-clock");
+  adapter.seed("a", [original]);
+  const relocated = { ...original, paragraphIndex: 2 };
+  await adapter.save({ agentId: "a", comments: [relocated] });
+  assert.deepEqual(calls, [[relocated]]);
+  adapter.seed("a", [], [original.id]);
+  await adapter.save({ agentId: "a", comments: [original] });
+  assert.equal(calls.length, 1);
+});

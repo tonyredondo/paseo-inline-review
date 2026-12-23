@@ -13,6 +13,7 @@ type PendingCleanup = {
 };
 type LeaseOwner = {
   hostId: string | null;
+  standby?: boolean;
 };
 type LeaseState = {
   owners: Map<WideFrameLease, LeaseOwner>;
@@ -102,22 +103,25 @@ export function updateWideFrameLease(
   if (!applied) return false;
   cancelPendingWideFrameCleanup(host);
 
-  // Preserve only unconfigured leases: they may be a replacement that has
-  // acquired ownership but has not loaded settings yet. Every configured
-  // predecessor is stale once the selected host publishes its policy. Commit
-  // the authority transfer only after the new policy applied successfully.
+  // The app keeps each connected daemon's bundle loaded. Switching back
+  // elects its original lease again. Retire a superseded generation on the
+  // same daemon, and invalidate previous policies on explicit disable.
   for (const [candidateLease, candidate] of state.owners) {
-    if (candidateLease !== lease && candidate.hostId !== null) {
+    if (candidateLease === lease || candidate.hostId === null) continue;
+    if (!enabled || candidate.hostId === hostId) {
       state.owners.delete(candidateLease);
+    } else {
+      candidate.standby = true;
     }
   }
   owner.hostId = hostId;
+  owner.standby = false;
   return true;
 }
 
 function hasConfiguredOwner(state: LeaseState): boolean {
   for (const owner of state.owners.values()) {
-    if (owner.hostId !== null) return true;
+    if (owner.hostId !== null && !owner.standby) return true;
   }
   return false;
 }
@@ -179,7 +183,10 @@ export function releaseWideFrameCleanupLease(
   } = {},
 ): boolean {
   const state = leaseState(host);
-  if (!state.owners.delete(lease)) return false;
+  const owner = state.owners.get(lease);
+  if (!owner) return false;
+  state.owners.delete(lease);
+  if (owner.standby) return true;
 
   // Runtime work belongs to the released lease and must stop immediately.
   // Visual restoration stays bounded even when another daemon's bundle was

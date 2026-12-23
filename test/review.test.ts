@@ -3,20 +3,39 @@ import { test } from "node:test";
 import {
   FILE_TRANSFER_CHUNK_BYTES,
   commentBelongsToReviewSource,
+  compareReviewCommentVersions,
   createCodeLineAnchor,
   findReviewCommentParagraphIndex,
   formatReview,
   isMarkdownPath,
   locateCodeLineAnchor,
-  openLocalFileRpc,
+  locateListItem,
+  looksLikeSentReview,
+  downloadChunkRpc,
   parseCodeReviewQuote,
   parseReviewMessage,
   reviewCommentSchema,
+  reviewCommentQuote,
   sameCodeLineAnchor,
   shortenQuote,
   splitParagraphs,
   userMessageHasHostAttachments,
 } from "../shared/review.ts";
+
+test("legacy and explicit empty anchors resolve simultaneous edits in the same order", () => {
+  const a = {
+    agentId: "agent", id: "c", messageId: "m", paragraphText: "body", paragraphIndex: 0,
+    text: "a", status: "pending" as const, createdAt: "2026-01-01", revision: 1,
+  };
+  const b = { ...a, text: "b" };
+  for (const empty of [{ codeAnchor: null }, { target: null }]) {
+    const copy = { ...a, ...empty };
+    assert.equal(compareReviewCommentVersions(a, copy), 0);
+    assert.equal(compareReviewCommentVersions(copy, b), compareReviewCommentVersions(a, b));
+    assert.equal(compareReviewCommentVersions({ ...b, ...empty }, a), compareReviewCommentVersions(b, a));
+    assert.ok(compareReviewCommentVersions({ ...copy, status: "sent" }, b) < 0);
+  }
+});
 
 test("Markdown preview recognizes common Markdown file extensions", () => {
   for (const path of ["README.md", "/tmp/report.MD", "guide.markdown", "notes.mdown", "doc.mkd", "doc.mkdn", "page.mdx"]) {
@@ -55,6 +74,34 @@ test("shortenQuote flattens whitespace and truncates", () => {
   assert.equal(shortenQuote("x".repeat(400)).length, 280);
   assert.ok(shortenQuote("x".repeat(400)).endsWith("\u2026"));
   assert.equal(shortenQuote("short"), "short");
+});
+
+test("embedded pictures leave room for their labels and surrounding words in review quotes", () => {
+  const uri = "data:image/jpeg;base64," + "ABCD".repeat(90);
+  const text = `![Chart](${uri}) ![](<${uri}> "Photo")\n\nCheck the totals.`;
+  const paragraphText = shortenQuote(text);
+  assert.equal(paragraphText, "[Chart] [Image] Check the totals.");
+  assert.equal(reviewCommentQuote({ paragraphText, target: { kind: "response" } }),
+    "Entire response: [Chart] [Image] Check the totals.");
+  assert.equal(reviewCommentQuote({ paragraphText: text }), paragraphText);
+  assert.equal(shortenQuote("![File](file:///report.png)"), "![File](file:///report.png)");
+  assert.doesNotMatch(shortenQuote(`![Chart][id]\n[id]: <${uri}>\nCheck the totals.`), /base64|ABCD/);
+  assert.equal(shortenQuote(`![Chart](${uri}`), "[Chart]…", "a streaming URL need not be complete");
+});
+
+test("a truncated review never splits a non-BMP character at either quote boundary", () => {
+  const nearEnd = "a".repeat(278);
+  assert.equal(shortenQuote(nearEnd + "📷."), nearEnd + "…");
+  assert.equal(shortenQuote(nearEnd + "📷"), nearEnd + "📷");
+  assert.equal(shortenQuote("a".repeat(277) + "📷.."), "a".repeat(277) + "📷…");
+  const prefix = "Entire response: ";
+  const before = "a".repeat(278 - prefix.length);
+  const comment = reviewCommentSchema.parse({
+    agentId: "a", messageId: "m", paragraphText: shortenQuote(before + "📷 after"),
+    paragraphIndex: -1, target: { kind: "response" }, status: "pending",
+    id: "c", text: "Which camera?", createdAt: "2026-03-08",
+  });
+  assert.equal(parseReviewMessage(formatReview([comment])).entries[0].quote, prefix + before + "…");
 });
 
 test("formatReview emits numbered quotes and comments", () => {
@@ -131,6 +178,20 @@ test("code-line anchors persist surrounding context without breaking legacy comm
   });
   assert.deepEqual(parsed.codeAnchor, codeAnchor);
   assert.equal(sameCodeLineAnchor(undefined, null), true);
+});
+
+test("old Windows code anchors resolve through line ending changes and still check context", () => {
+  const legacy = { blockIndex: 0, lineIndex: 1, lineText: "repeat()\r", contextBefore: ["one()\r"], contextAfter: ["two()\r"] };
+  const code = "one()\nrepeat()\ntwo()";
+  const expected = createCodeLineAnchor(code, 0, 1);
+  for (const newline of ["\n", "\r\n"]) {
+    const paragraph = ("```\n" + code + "\n```").replaceAll("\n", newline);
+    assert.deepEqual(locateCodeLineAnchor(paragraph, legacy), expected);
+    assert.deepEqual(locateCodeLineAnchor(paragraph, expected), expected);
+    assert.equal(locateCodeLineAnchor(paragraph.replace("one", "other").replace("two", "last"), legacy), null);
+  }
+  const review = parseCodeReviewQuote("Code block 1, line 2:\r\none()\r\n>>> repeat()\r\ntwo()\r");
+  assert.deepEqual(review?.lines.map(line => line.text), code.split("\n"));
 });
 
 test("code-line anchors use both previous and next context to disambiguate repeated lines", () => {
@@ -256,19 +317,35 @@ test("code review quotes become numbered context rows with one selected line", (
   assert.equal(parseCodeReviewQuote("A normal paragraph quote"), null);
 });
 
+test("console prompts in code review context do not select a different source line", () => {
+  const code = ">>> total = 2\n>>> print(total)\n2\n>>> total + 1\n3";
+  const source = code.split("\n");
+  for (const [index, text] of source.entries()) {
+    const codeAnchor = createCodeLineAnchor(code, 1, index);
+    const quote = reviewCommentQuote({ codeAnchor, paragraphText: code });
+    const parsed = parseCodeReviewQuote(quote);
+    assert.ok(parsed);
+    assert.deepEqual(parsed.lines.filter(line => line.selected), [{ lineNumber: index + 1, text, selected: true }]);
+    for (const line of parsed.lines) assert.equal(line.text, source[line.lineNumber - 1]);
+  }
+});
+
 test("file RPC carries source identity and caps each transfer at 5 MB", () => {
-  assert.throws(() => openLocalFileRpc.input.parse({
+  assert.throws(() => downloadChunkRpc.input.parse({
     path: "/tmp/file",
-    mode: "download",
+    offset: 0,
+    fileVersion: "v1",
     length: FILE_TRANSFER_CHUNK_BYTES + 1,
   }));
-  const parsed = openLocalFileRpc.input.parse({
+  const parsed = downloadChunkRpc.input.parse({
     path: "/tmp/file",
-    mode: "download",
+    offset: 0,
     length: FILE_TRANSFER_CHUNK_BYTES,
     fileVersion: "v1",
   });
   assert.equal(parsed.fileVersion, "v1");
+  assert.ok(downloadChunkRpc.output.safeParse(new Uint8Array([0, 255])).success);
+  assert.equal(downloadChunkRpc.output.safeParse({ bytes: [0, 255] }).success, false);
 });
 
 test("native user cards defer to host-owned attachment rows", () => {
@@ -326,4 +403,37 @@ test("completed messages re-anchor streaming list-item comments", () => {
     status: "pending",
   });
   assert.equal(findReviewCommentParagraphIndex(comment, ["intro", "- first item\n- second item"]), 1);
+});
+
+test("sent review detection never hides an incomplete or unrelated message", () => {
+  for (const text of [
+    'Review:\n[1] On: "Where is the button?"',
+    'Review:\n\nSome instructions\n[1] On: "before"\nComment: "after"',
+    'Review:\n\n[1] On: "before"\nComment: "after"\n\nKeep this question visible',
+    'Review:\n\n[1] On: "before"\nComment: "after"\n[2] On: "incomplete"',
+    'Review:\n[1] On: "before"\nComment: "missing end',
+    'Review:\n[1] On: "before"\nComment: ""',
+    'Review:\n[2] On: "before"\nComment: a partial copy',
+  ]) {
+    assert.equal(looksLikeSentReview(text), false, text);
+  }
+});
+
+test("notes, legacy comments and JSON strings can share one review on Windows", () => {
+  const text = 'Review:\r\nprevious context\r\n\r\nReview:\r\n\r\n[1] On: "one"\r\nComment: legacy\r\ncontinued\r\n\r\n[2] On: "two"\r\nComment: "current\\nline"';
+  assert.equal(looksLikeSentReview(text), true);
+  assert.deepEqual(parseReviewMessage(text), {
+    note: "Review:\nprevious context",
+    entries: [{ quote: "one", comment: "legacy\ncontinued" }, { quote: "two", comment: "current\nline" }],
+  });
+});
+
+test("list anchors match the item text without losing Markdown or matching unrelated prose", () => {
+  const anchor = { itemIndex: 0, paragraphIndex: 0, paragraphText: "A bold word" };
+  assert.equal(findReviewCommentParagraphIndex(anchor, ["A bold word", "- A **bold** word"]), 1);
+  assert.equal(locateListItem("- Other\n1. A **bold** word", 0, "A bold word"), 1);
+  assert.equal(locateListItem("- Other\n1. A bold word\n2. A bold word", 0, "A bold word"), -1);
+  assert.equal(findReviewCommentParagraphIndex(anchor, ["A bold word"]), -1);
+  assert.equal(findReviewCommentParagraphIndex(anchor, ["- A bold wording"]), -1);
+  assert.equal(findReviewCommentParagraphIndex(anchor, ["copy", "- A bold word", "- A bold word"]), -1);
 });

@@ -1,4 +1,72 @@
-import { Platform } from "react-native";
+import type { PluginHostProps } from "@getpaseo/plugin/client";
+import { useLayoutEffect, useRef } from "react";
+import { Platform, type View } from "react-native";
+
+/** Use the device for hints and as a fallback for clicks without pointer metadata. */
+export function hasTouchInput(layout: PluginHostProps["layout"]) {
+  if (layout.platform !== "web") return true;
+  const points = (globalThis.navigator as { maxTouchPoints?: number } | undefined)?.maxTouchPoints;
+  return points === undefined ? layout.compact : points > 0;
+}
+
+type ChatPane = EventTarget & { scrollTop: number; scrollHeight: number; clientHeight: number };
+type Header = {
+  isConnected: boolean;
+  ownerDocument: EventTarget;
+  closest(selector: string): ChatPane | null;
+  getAttribute(name: string): string | null;
+  scrollIntoView(options: { block: string; behavior: string }): void;
+};
+
+function chatPane(header: Header) {
+  return header.closest('[data-testid="agent-chat-scroll"]');
+}
+
+function atEnd(pane: ChatPane | null): boolean {
+  return !!pane && pane.scrollHeight - pane.clientHeight - pane.scrollTop <= 1;
+}
+
+/** Expansion changes the scroll height before the host follows the new content. */
+export function useDisclosureHeader(open: boolean, setOpen: (open: boolean) => void) {
+  const header = useRef<View>(null);
+  const pinned = useRef<boolean | null>(null);
+  useLayoutEffect(() => {
+    // Reconnecting to a sender can remount an already expanded row.
+    if (open && pinned.current !== null) return revealExpandedHeader(header.current, pinned.current);
+  }, [open]);
+  function toggle() {
+    if (Platform.OS === "web" && header.current) {
+      pinned.current = open ? null : atEnd(chatPane(header.current as unknown as Header));
+    }
+    setOpen(!open);
+  }
+  return { header, toggle };
+}
+
+/** Keep a newly opened report visible through Paseo's delayed bottom alignment. */
+export function revealExpandedHeader(view: unknown, wasPinned = false) {
+  if (Platform.OS !== "web" || !view) return;
+  const header = view as Header;
+  const pane = chatPane(header);
+  const input = new AbortController();
+  const { signal } = input;
+  const reveal = () => {
+    if (!signal.aborted && header.isConnected && header.getAttribute("aria-expanded") === "true") {
+      header.scrollIntoView({ block: wasPinned ? "start" : "nearest", behavior: "instant" });
+    }
+  };
+  const stop = () => input.abort();
+  for (const event of ["pointerdown", "wheel", "keydown", "focusin", "visibilitychange"]) {
+    header.ownerDocument.addEventListener(event, stop, { capture: true, passive: true, signal });
+  }
+  requestAnimationFrame(() => {
+    const pinned = wasPinned || atEnd(pane);
+    reveal();
+    if (!pinned || atEnd(pane)) return stop();
+    pane?.addEventListener("scroll", () => { if (atEnd(pane)) reveal(); }, { signal, passive: true });
+  });
+  return stop;
+}
 
 interface WritableFile {
   write(data: Uint8Array): Promise<void>;
@@ -10,19 +78,34 @@ interface SaveFileHandle {
   createWritable(): Promise<WritableFile>;
 }
 
-interface DesktopHost {
-  opener?: {
-    openUrl?(url: string): Promise<void> | void;
-  };
-}
-
 type WebGlobals = typeof globalThis & {
-  atob?(value: string): string;
   showSaveFilePicker?(options: { suggestedName: string }): Promise<SaveFileHandle>;
-  /** Electron preload bridge exposed by Paseo Desktop. */
-  paseoDesktop?: DesktopHost;
-  open?(url: string, target?: string, features?: string): unknown;
 };
+
+type FocusDocument = { activeElement: unknown; body: unknown };
+
+/** Browsers drop focus when a step disables its button or replaces the
+ * image's zoom controls. Continue in the same direction when possible. */
+export function useStepFocus(value: number, min: number, max: number) {
+  const group = useRef<View>(null);
+  const previous = useRef<View>(null);
+  const next = useRef<View>(null);
+  const pending = useRef<{ page: FocusDocument; from: number } | null>(null);
+  function remember() {
+    if (Platform.OS !== "web" || !group.current) return;
+    const root = group.current as unknown as { ownerDocument: FocusDocument; contains(node: unknown): boolean };
+    const page = root.ownerDocument;
+    pending.current = root.contains(page.activeElement) ? { page, from: value } : null;
+  }
+  useLayoutEffect(() => {
+    const saved = pending.current;
+    pending.current = null;
+    if (!saved || saved.page.activeElement !== saved.page.body || min === max) return;
+    const forward = value === min || (value < max && value > saved.from);
+    (forward ? next : previous).current?.focus();
+  }, [value, min, max]);
+  return { group, previous, next, remember };
+}
 
 /** Keyboard navigation belongs only to an open image viewer. */
 export function listenImageViewerKeys(onKey: (key: "ArrowLeft" | "ArrowRight" | "Escape") => void): () => void {
@@ -58,35 +141,19 @@ export class DownloadCancelledError extends Error {
 }
 
 export interface ProgressiveDownload {
-  writeBase64(value: string): Promise<number>;
+  write(bytes: Uint8Array): Promise<void>;
   close(): Promise<void>;
   abort(): Promise<void>;
 }
 
-/**
- * Opens an external URL on web clients. Paseo Desktop's preload bridge sends
- * it to the system browser; ordinary browser clients open a new tab. Native
- * callers return false so React Native Linking can handle the URL instead.
- */
-export async function openExternalUrlOnWeb(url: string): Promise<boolean> {
-  if (Platform.OS !== "web") return false;
-  const web = globalThis as WebGlobals;
-  const desktopOpenUrl = web.paseoDesktop?.opener?.openUrl;
-  if (typeof desktopOpenUrl === "function") {
-    await desktopOpenUrl(url);
-    return true;
-  }
-  if (typeof web.open === "function") {
-    web.open?.(url, "_blank", "noopener,noreferrer");
-    return true;
-  }
-  return false;
+export function supportsDownloads(): boolean {
+  return Platform.OS === "web" && typeof (globalThis as WebGlobals).showSaveFilePicker === "function";
 }
 
 /** Opens the destination before any file data crosses the RPC boundary. */
 export async function openProgressiveDownload(fileName: string): Promise<ProgressiveDownload> {
   const web = globalThis as WebGlobals;
-  if (Platform.OS !== "web" || !web.showSaveFilePicker || !web.atob) {
+  if (Platform.OS !== "web" || !web.showSaveFilePicker) {
     throw new Error("Progressive downloads are not supported on this platform");
   }
 
@@ -101,19 +168,11 @@ export async function openProgressiveDownload(fileName: string): Promise<Progres
   }
   const writable = await handle.createWritable();
   return {
-    async writeBase64(value: string): Promise<number> {
-      const binary = web.atob!(value);
-      const bytes = new Uint8Array(binary.length);
-      for (let index = 0; index < binary.length; index += 1) {
-        bytes[index] = binary.charCodeAt(index);
-      }
-      await writable.write(bytes);
-      return bytes.byteLength;
-    },
+    write: bytes => writable.write(bytes),
     close: () => writable.close(),
     async abort(): Promise<void> {
-      if (writable.abort) await writable.abort();
-      else await writable.close();
+      // Closing after an error would commit a truncated replacement.
+      await writable.abort?.();
     },
   };
 }

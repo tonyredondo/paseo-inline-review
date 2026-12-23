@@ -137,3 +137,43 @@ test("archiving a rollout preserves index lookup and regenerates an evicted back
     assert.equal((await f.service.resolve(sessionId, { ...f.request, messageId: "one" })).status, "ready");
   } finally { await f.service.dispose(); }
 });
+
+for (const variant of ["no message ID", "unsupported image first", "both"] as const) {
+  test(`a unique Codex row still restores its PNG with ${variant}`, async () => {
+    const f = await fixture();
+    const event = JSON.parse(row());
+    if (variant !== "unsupported image first") delete event.payload.id;
+    if (variant !== "no message ID") {
+      event.payload.content.splice(1, 0, { type: "input_image", image_url: "data:image/tiff;base64,AA==" });
+    }
+    await writeFile(f.file, JSON.stringify(event) + "\n");
+    try {
+      const result = await f.service.resolve(sessionId, f.request);
+      assert.equal(result.status, "ready", result.error ?? "Image recovery failed");
+      assert.equal(result.images.length, 1);
+      assert.deepEqual(await readFile(result.images[0].path), png);
+    } finally {
+      await f.service.dispose();
+    }
+  });
+}
+
+test("a later tagged attachment is never used for an earlier embedded image", async () => {
+  const f = await fixture();
+  const directory = await mkdtemp(join(tmpdir(), "paseo-attachments-"));
+  roots.push(directory);
+  const path = join(directory, `${createHash("sha256").update(png).digest("hex")}.png`);
+  await writeFile(path, png);
+  const event = JSON.parse(row(undefined, undefined, undefined, path));
+  const gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+  event.payload.content.splice(1, 0, { type: "input_image", image_url: "data:image/gif;base64," + gif });
+  await writeFile(f.file, JSON.stringify(event) + "\n");
+  try {
+    const result = await f.service.resolve(sessionId, f.request);
+    assert.equal(result.status, "ready", result.error ?? "Image recovery failed");
+    assert.equal(result.images.length, 2);
+    assert.deepEqual(await readFile(result.images[0].path), Buffer.from(gif, "base64"));
+    assert.deepEqual(await readFile(result.images[1].path), png);
+    assert.equal(f.service.diagnostics().cachedBytes, Buffer.byteLength(gif, "base64"));
+  } finally { await f.service.dispose(); }
+});

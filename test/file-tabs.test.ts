@@ -1,0 +1,68 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { PluginOpenTabOptions, PluginPanelTarget } from "@getpaseo/plugin/client";
+import { fileIdentity, fileParams, openFileTab } from "../client/file-tabs.ts";
+import { classifyLocalFileLink } from "../shared/markdown-parse.ts";
+
+function fixture(failures = 0) {
+  const calls: PluginPanelTarget[] = [];
+  return {
+    calls,
+    open(target: PluginPanelTarget, options?: PluginOpenTabOptions) {
+      assert.deepEqual(options, { placement: { type: "beside" } });
+      calls.push(target);
+      if (failures-- > 0) throw new Error("unavailable");
+      return { tabId: "tab", paneId: null };
+    },
+  };
+}
+
+test("workspace tabs pass line ranges directly to Paseo and discard reversed end hints", () => {
+  const layout = fixture();
+  const target = { path: "/project/file.ts", lineStart: 10, lineEnd: 13 };
+  assert.ok(openFileTab(layout, "a", target, "/project/", true));
+  assert.deepEqual(layout.calls[0], { panelId: "paseo/file", params: target });
+  openFileTab(layout, "a", { ...target, lineEnd: 5 }, "/project", true);
+  assert.equal(layout.calls[1].params?.lineEnd, undefined);
+  openFileTab(layout, "a", { path: "C:\\work\\src.ts", lineEnd: 7 }, "C:\\work", true);
+  assert.equal(layout.calls[2].panelId, "paseo/file");
+  assert.equal(layout.calls[2].params?.lineEnd, undefined);
+});
+
+test("relative links to archives, binary files and images reach the specialized viewer", () => {
+  const layout = fixture();
+  for (const name of ["example.bin", "data.tar.gz", "docs/manual.PDF", "export.zip", "docs/a.7z", "photo.tiff", "a.heic"]) {
+    const target = classifyLocalFileLink(name, { workspaceRoot: "/project" });
+    assert.ok(target, name);
+    assert.equal(target.path, "/project/" + name);
+    assert.ok(openFileTab(layout, "a", target, "/project", true));
+    assert.equal(layout.calls.at(-1)?.panelId, "file-preview");
+  }
+});
+
+test("specialized and external files keep a stable agent-scoped preview without tab eviction", () => {
+  const layout = fixture();
+  for (const path of ["/project/a.PNG", "/project-old/src.ts", "/project/../external.ts", "~/README.md"]) {
+    assert.ok(openFileTab(layout, "a", { path }, "/project", true));
+  }
+  for (let i = 0; i < 10; i++) {
+    openFileTab(layout, "a", { path: "/project/" + i + ".md" }, "/project", false);
+  }
+  assert.equal(layout.calls.length, 14);
+  for (const call of layout.calls) {
+    assert.equal(call.panelId, "file-preview");
+    assert.equal(call.params?.agentId, "a");
+    assert.ok(fileParams.safeParse(call.params).success);
+  }
+  const input = { agentId: "a", path: "file.md", lineStart: 1 };
+  const moved = { ...input, lineStart: 2 };
+  assert.equal(fileIdentity(input), fileIdentity(moved));
+  assert.notEqual(fileIdentity(input), fileIdentity({ ...input, agentId: "b" }));
+});
+
+test("if a tab cannot open, the caller can still present a sheet", () => {
+  const layout = fixture(1);
+  assert.ok(openFileTab(layout, "a", { path: "/p/f" }, "/p", true));
+  assert.deepEqual(layout.calls.map(call => call.panelId), ["paseo/file", "file-preview"]);
+  assert.equal(openFileTab(fixture(2), "a", { path: "/p/f" }, "/p", true), false);
+});

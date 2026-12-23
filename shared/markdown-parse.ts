@@ -54,19 +54,35 @@ const detailsOpenPattern = /^\s*<details\b/i;
 const detailsClosePattern = /^\s*<\/details>/i;
 const summaryPattern = /^\s*<summary>(.*)<\/summary>\s*$/i;
 const footnoteDefPattern = /^\s*\[\^([^\]]+)\]:\s*(.*)$/;
-const tableRowPattern = /^\s*\|.*\|\s*$|^\s*\|.*[^|]\s*$/;
-const tableSeparatorPattern =
-  /^\s*\|?(?:\s*:?-{1,}:?\s*\|)+\s*:?-{1,}:?\s*\|?\s*$/;
 
-function isTableRow(line: string): boolean {
-  return tableRowPattern.test(line) && line.includes("|");
+function cellText(value: string): string {
+  return value.trim().replace(/\\\|/g, "|");
 }
 
-function splitTableRow(line: string): string[] {
-  let trimmed = line.trim();
-  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
-  return trimmed.split("|").map((cell) => cell.trim());
+function splitTableRow(line: string): string[] | null {
+  if (!line.includes("|") || headingPattern.test(line) || quotePattern.test(line) ||
+      bulletPattern.test(line) || orderedPattern.test(line) || fencePattern.test(line)) return null;
+  const row = line.trim();
+  const cells: string[] = [];
+  let start = 0;
+  // Only actual delimiters set the column for a review. An unfinished
+  // code span in a streaming row must not hide the rest of the columns.
+  for (const match of row.matchAll(/\\.|`[^`]+`|\|/g)) {
+    if (match[0] !== "|") continue;
+    if (match.index > 0) cells.push(cellText(row.slice(start, match.index)));
+    start = match.index + 1;
+  }
+  if (start === 0) return null;
+  if (start < row.length) cells.push(cellText(row.slice(start)));
+  return cells.length ? cells : null;
+}
+
+function tableHeader(line: string, separator: string | undefined) {
+  if (!separator?.includes("|") || !/^[\s:|-]+$/.test(separator)) return null;
+  const columns = separator.trim().replace(/^\||\|$/g, "").split("|").map(cell => cell.trim());
+  if (!columns.every(cell => /^:?-+:?$/.test(cell))) return null;
+  const names = splitTableRow(line);
+  return names?.length === columns.length ? { names, columns } : null;
 }
 
 function parseAlignment(separatorCell: string): "left" | "center" | "right" {
@@ -96,7 +112,7 @@ function isTaskItem(text: string): { task: boolean; checked: boolean; rest: stri
 
 export function parseBlocks(text: string): Block[] {
   const blocks: Block[] = [];
-  const lines = text.split("\n");
+  const lines = text.split(/\r?\n/);
   let index = 0;
 
   while (index < lines.length) {
@@ -148,23 +164,24 @@ export function parseBlocks(text: string): Block[] {
       blocks.push({ kind: "code", text: code.join("\n"), language: language && language.length > 0 ? language : null });
       continue;
     }
-    if (isTableRow(line) && index + 1 < lines.length && tableSeparatorPattern.test(lines[index + 1])) {
-      const alignments = splitTableRow(lines[index + 1]).map(parseAlignment);
-      const headerTexts = splitTableRow(line);
-      const header = makeCells(headerTexts, alignments);
+    const table = tableHeader(line, lines[index + 1]);
+    if (table) {
+      const alignments = table.columns.map(parseAlignment);
+      const header = makeCells(table.names, alignments);
       index += 2;
       const rows: TableCell[][] = [];
-      while (index < lines.length && isTableRow(lines[index])) {
+      while (index < lines.length) {
         const cells = splitTableRow(lines[index]);
+        if (!cells) break;
         // GFM pads short rows with empty cells.
-        while (cells.length < headerTexts.length) cells.push("");
+        while (cells.length < header.length) cells.push("");
         rows.push(makeCells(cells, alignments));
         index += 1;
       }
       blocks.push({ kind: "table", header, rows });
       continue;
     }
-    if (hrPattern.test(line) && !isTableRow(lines[index - 1] ?? "")) {
+    if (hrPattern.test(line)) {
       blocks.push({ kind: "hr" });
       index += 1;
       continue;
@@ -277,7 +294,7 @@ export function parseBlocks(text: string): Block[] {
       blocks.push({ kind: "code", text: code.join("\n"), language: null });
       continue;
     }
-    if (refDefPattern.test(line) && !isTableRow(line)) {
+    if (refDefPattern.test(line)) {
       index += 1;
       continue;
     }
@@ -287,11 +304,13 @@ export function parseBlocks(text: string): Block[] {
       lines[index].trim().length > 0 &&
       !fencePattern.test(lines[index]) &&
       !headingPattern.test(lines[index]) &&
+      !footnoteDefPattern.test(lines[index]) &&
+      !refDefPattern.test(lines[index]) &&
       !quotePattern.test(lines[index]) &&
       !(bulletPattern.test(lines[index]) && !fencePattern.test(lines[index])) &&
       !(orderedPattern.test(lines[index]) && !fencePattern.test(lines[index])) &&
       !hrPattern.test(lines[index]) &&
-      !(isTableRow(lines[index]) && index + 1 < lines.length && tableSeparatorPattern.test(lines[index + 1]))
+      !tableHeader(lines[index], lines[index + 1])
     ) {
       paragraph.push(lines[index]);
       index += 1;
@@ -299,9 +318,7 @@ export function parseBlocks(text: string): Block[] {
       if (
         paragraph.length > 0 &&
         index < lines.length &&
-        /^(=+|-+)\s*$/.test(lines[index]) &&
-        !isTableRow(lines[index]) &&
-        !tableSeparatorPattern.test(lines[index])
+        /^(=+|-+)\s*$/.test(lines[index])
       ) {
         blocks.push({
           kind: "heading",
@@ -318,8 +335,34 @@ export function parseBlocks(text: string): Block[] {
   return blocks;
 }
 
-const inlinePattern =
-  /(\*\*(?:[^*]|\*(?!\*))+\*\*|__[^_]+__|~~[^~]+~~|`[^`]+`|\*[^*\n]+\*|_[^_\n]+_|<br\s*\/?>|\[!\[[^\]]*\]\([^)\s]+\)\]\([^)\s]+\)|!\[[^\]]*\]\([^)\s]+(\s+"[^"]*")?\)|\[[^\]]+\]\(<[^>]*>\)|\[[^\]]+\]\([^)\s]+(\s+"[^"]*")?\)|\[[^\]]+\]\[[^\]]*\]|\[\^[^\]\s]+\]|\[[^\]]+\]|<https?:\/\/[^>\s]+>|https?:\/\/[^\s]+|www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:\/[^\s)]*)?|[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g;
+// Links, images and linked thumbnails use the same destination grammar.
+// Angle brackets allow spaces. The bare form also accepts balanced filename
+// suffixes such as "(1)" and "(copy(2))" without consuming the next image.
+const destination = /\([ \t]*(<[^>\n]*>|(?:[^\s()<>]|\((?:[^\s()<>]|\([^\s()<>]*\))*\))+)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\)/.source;
+const linkLabel = /\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]/.source;
+const reference = /\[([^\]\n]*)\]/.source;
+const imageDestination = "(?:" + destination + "|" + reference + ")";
+const partialImage = /\([ \t]*<?data:image\/[^\s)<>]*$/.source;
+const quotedImage = new RegExp("!" + linkLabel + "(?:" + destination + "|" + partialImage + ")", "gi");
+
+/** Leave original anchors intact. Only the short quote needs a readable
+ * substitute for an embedded image, including a URL still streaming in. */
+export function compactQuotedImages(text: string): string {
+  if (!/data:image\//i.test(text)) return text;
+  return text.replace(quotedImage, (markup, alt: string, url?: string) => {
+    if (url && !/^<?data:image\//i.test(url)) return markup;
+    // Older quotes can end mid-URL at the character limit.
+    return `[${alt.trim() || "Image"}]${url ? "" : "…"}`;
+  }).replace(/<?data:image\/[^\s,<>]+,[^\s)<>]*>?/gi, "…");
+}
+
+const inlinePattern = new RegExp([
+  /\*\*(?:[^*]|\*(?!\*))+\*\*|__[^_]+__|~~[^~]+~~|`[^`]+`|\*[^*\n]+\*|_[^_\n]+_|<br\s*\/?>/.source,
+  /\[!/.source + linkLabel + imageDestination + "?" + /\]/.source + imageDestination,
+  /(!?)/.source + linkLabel + destination,
+  "!" + linkLabel + "(?:" + reference + ")?",
+  /\[[^\]]+\]\[[^\]]*\]|\[\^[^\]\s]+\]|\[[^\]]+\]|<https?:\/\/[^>\s]+>|https?:\/\/[^\s]+|www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:\/[^\s)]*)?|[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/.source,
+].join("|"), "g");
 
 /**
  * Consumes wrapped and indented continuation lines of a list item:
@@ -372,7 +415,21 @@ function consumeListContinuation(
 }
 
 /** Reference link definition lines are removed from rendering and resolved. */
-const refDefPattern = /^\s{0,3}\[([^\]]+)\]:\s*(\S+)/;
+const refDefPattern = /^\s{0,3}\[(?!\^)([^\]]+)\]:[ \t]*(?:<([^>\n]+)>(?=\s|$)|([^\s<]\S*))/;
+
+export function collectReference(line: string, refs: Map<string, string>): void {
+  const match = refDefPattern.exec(line);
+  if (match) refs.set(match[1].toLowerCase(), match[2] ?? match[3]);
+}
+
+/** A definition is invisible between photos. Preserve the exact source
+ * of other passages, including prose, code, footnotes and details. */
+export function reviewParagraphSource(source: string): string {
+  const raw = source.trim();
+  if (!raw.includes("]:") || !(raw.startsWith("[") || raw.startsWith("!["))) return raw;
+  const visible = source.trimEnd().split("\n").filter(line => !refDefPattern.test(line));
+  return visible.every(line => /^\s*\[?!\[/.test(line)) ? visible.join("\n").trim() : raw;
+}
 
 export function extractRefDefs(text: string): Map<string, string> {
   const refs = new Map<string, string>();
@@ -391,10 +448,7 @@ export function extractRefDefs(text: string): Map<string, string> {
       continue;
     }
     if (inFence) continue;
-    const match = refDefPattern.exec(line);
-    if (match) {
-      refs.set(match[1].toLowerCase(), match[2].trim());
-    }
+    collectReference(line, refs);
   }
   return refs;
 }
@@ -446,90 +500,77 @@ function isIntrawordUnderscore(text: string, start: number, length: number): boo
   return /[A-Za-z0-9]/.test(before) || /[A-Za-z0-9]/.test(after);
 }
 
-export function parseInline(raw: string, refs?: Map<string, string>): InlineToken[] {
+export function parseInline(raw: string, refs?: Map<string, string>, imageRefs?: Set<string>): InlineToken[] {
   const { masked, restore } = maskEscapes(raw);
+  return parseMasked(masked, restore, refs, imageRefs);
+}
+
+function parseMasked(masked: string, restore: (value: string) => string, refs?: Map<string, string>, imageRefs?: Set<string>): InlineToken[] {
+  const nested = (text: string) => parseMasked(text, restore, refs);
+  const href = (value: string) => restore(value.startsWith("<") ? value.slice(1, -1) : value);
+  const imageReference = (value: string) => {
+    const key = restore(value).toLowerCase();
+    imageRefs?.add(key);
+    return refs?.get(key);
+  };
   const tokens: InlineToken[] = [];
   let lastIndex = 0;
   for (const match of masked.matchAll(inlinePattern)) {
-    const token = match[0];
+    const [token, linkedAlt, thumbnail, thumbnailRef, target, targetRef, bang, label, url, imageAlt, imageRef] = match;
     const start = match.index ?? 0;
     if (start > lastIndex) {
       tokens.push({ type: "text", text: masked.slice(lastIndex, start) });
     }
-    if (token.startsWith("**") && token.endsWith("**")) {
-      tokens.push({ type: "bold", text: token.slice(2, -2), tokens: parseInline(token.slice(2, -2), refs) });
+    if (linkedAlt !== undefined) {
+      const source = thumbnail === undefined ? imageReference(thumbnailRef || linkedAlt) : href(thumbnail);
+      const linkUrl = target === undefined ? imageReference(targetRef) : href(target);
+      tokens.push(source && linkUrl ? { type: "image", alt: linkedAlt, url: source, linkUrl } : { type: "text", text: token });
+    } else if (url !== undefined) {
+      tokens.push(bang
+        ? { type: "image", alt: label, url: href(url) }
+        : { type: "link", text: label, url: href(url), tokens: nested(label) });
+    } else if (imageAlt !== undefined) {
+      // Keep the leading bang with its label while the destination is
+      // incomplete, so an unrelated shortcut link cannot take it over.
+      const next = masked[start + token.length];
+      const partial = imageRef === undefined && (next === "[" || next === "(");
+      const resolved = !partial && imageReference(imageRef || imageAlt);
+      tokens.push(resolved ? { type: "image", alt: imageAlt, url: resolved } : { type: "text", text: token });
+    } else if (token.startsWith("**") && token.endsWith("**")) {
+      tokens.push({ type: "bold", text: token.slice(2, -2), tokens: nested(token.slice(2, -2)) });
     } else if (token.startsWith("__") && token.endsWith("__")) {
       if (isIntrawordUnderscore(masked, start, token.length)) {
         // CommonMark: __ inside a word (snake__case) does not emphasize.
         tokens.push({ type: "text", text: token });
       } else {
-        tokens.push({ type: "bold", text: token.slice(2, -2), tokens: parseInline(token.slice(2, -2), refs) });
+        tokens.push({ type: "bold", text: token.slice(2, -2), tokens: nested(token.slice(2, -2)) });
       }
     } else if (token.startsWith("~~") && token.endsWith("~~")) {
-      tokens.push({ type: "strike", text: token.slice(2, -2), tokens: parseInline(token.slice(2, -2), refs) });
+      tokens.push({ type: "strike", text: token.slice(2, -2), tokens: nested(token.slice(2, -2)) });
     } else if (token.startsWith("`") && token.endsWith("`")) {
       tokens.push({ type: "code", text: token.slice(1, -1) });
     } else if (token.startsWith("*") && token.endsWith("*")) {
-      tokens.push({ type: "italic", text: token.slice(1, -1), tokens: parseInline(token.slice(1, -1), refs) });
+      tokens.push({ type: "italic", text: token.slice(1, -1), tokens: nested(token.slice(1, -1)) });
     } else if (token.startsWith("_") && token.endsWith("_")) {
       if (isIntrawordUnderscore(masked, start, token.length)) {
         tokens.push({ type: "text", text: token });
       } else {
-        tokens.push({ type: "italic", text: token.slice(1, -1), tokens: parseInline(token.slice(1, -1), refs) });
-      }
-    } else if (/^\[!\[[^\]]*\]\([^)]*\)\]\([^)\s]+\)$/.test(token)) {
-      // [![alt](image)](link): a clickable image.
-      const imageLink = /^\[!\[([^\]]*)\]\(([^)\s]+)\)\]\(([^)\s]+)\)$/.exec(token)!;
-      tokens.push({ type: "image", alt: imageLink[1], url: imageLink[2], linkUrl: imageLink[3] });
-    } else if (token.startsWith("![")) {
-      const image = /^!\[([^\]]*)\]\(([^)\s]+)\)$/.exec(token);
-      if (image) {
-        tokens.push({ type: "image", alt: image[1], url: image[2] });
-      } else {
-        tokens.push({ type: "text", text: token });
+        tokens.push({ type: "italic", text: token.slice(1, -1), tokens: nested(token.slice(1, -1)) });
       }
     } else if (token.startsWith("<br") && /^<br\s*\/?>$/i.test(token)) {
       tokens.push({ type: "break" });
     } else if (/^\[\^[^\]\s]+\]$/.test(token)) {
       tokens.push({ type: "footnoteRef", label: token.slice(2, -1) });
-    } else if (token.startsWith("<") || token.startsWith("[")) {
-      let handled = false;
+    } else if (token.startsWith("<")) {
+      const text = token.slice(1, -1);
+      tokens.push({ type: "link", text, url: restore(text), tokens: nested(text) });
+    } else if (token.startsWith("[")) {
       // [text][label] and [label] resolve only when the reference exists.
-      if (refs) {
-        const ref = /^\[([^\]]+)\]\[([^\]]*)\]$/.exec(token);
-        if (ref) {
-          const label = (ref[2] || ref[1]).toLowerCase();
-          const url = refs.get(label);
-          if (url) {
-            tokens.push({ type: "link", text: ref[1], url, tokens: parseInline(ref[1], refs) });
-          }
-          else tokens.push({ type: "text", text: token });
-          handled = true;
-        } else if (/^\[[^\]]+\]$/.test(token)) {
-          const url = refs.get(token.slice(1, -1).toLowerCase());
-          if (url) {
-            const refText = token.slice(1, -1);
-            tokens.push({ type: "link", text: refText, url, tokens: parseInline(refText, refs) });
-            handled = true;
-          }
-        }
-      }
-      if (!handled) {
-      const link = token.includes("](<")
-        ? /^\[([^\]]+)\]\(<([^>]*)>\)$/.exec(token)
-        : /^(?:\[([^\]]+)\]\(|<)([^)\s>]+)(?:\s+"[^"]*")?(\)|>)$/.exec(token);
-      if (link) {
-        const linkText = link[1] ?? link[2];
-        tokens.push({
-          type: "link",
-          text: linkText,
-          url: link[2],
-          tokens: parseInline(linkText, refs),
-        });
-      } else {
-        tokens.push({ type: "text", text: token });
-      }
-      }
+      const ref = /^\[([^\]]+)\](?:\[([^\]]*)\])?$/.exec(token);
+      const resolved = ref && refs?.get((ref[2] || ref[1]).toLowerCase());
+      tokens.push(ref && resolved
+        ? { type: "link", text: ref[1], url: resolved, tokens: nested(ref[1]) }
+        : { type: "text", text: token });
     } else if (/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/.test(token)) {
       tokens.push({ type: "link", text: token, url: `mailto:${token}` });
     } else {
@@ -557,7 +598,7 @@ export function parseInline(raw: string, refs?: Map<string, string>): InlineToke
       }
       const url = full.slice(0, end);
       const display = url.slice(prefix.length);
-      tokens.push({ type: "link", text: display, url });
+      tokens.push({ type: "link", text: display, url: restore(url) });
       const remainder = token.slice(display.length);
       if (remainder.length > 0) tokens.push({ type: "text", text: remainder });
     }
@@ -599,12 +640,17 @@ export type LocalFileTarget = {
   lineEnd?: number;
 };
 
+/** Keep relative link recognition and the workspace tab choice in sync. */
+export function needsFilePreview(path: string): boolean {
+  return /\.(avif|bmp|gif|heic|jpe?g|png|tiff?|webp|zip|gz|tar|7z|bin|pdf)$/i.test(path);
+}
+
 const LOCAL_FILE_EXTENSIONS = new Set([
-  "astro", "avif", "bash", "bmp", "c", "cc", "cjs", "cpp", "cs", "css", "cts", "cxx", "env", "fish", "gif", "go",
+  "astro", "bash", "c", "cc", "cjs", "cpp", "cs", "css", "cts", "cxx", "env", "fish", "go",
   "gql", "gradle", "graphql", "h", "hpp", "htm", "html", "ini", "java", "js", "json", "jsonc",
-  "jpeg", "jpg", "jsx", "kt", "kts", "less", "lock", "lua", "md", "mdx", "mjs", "mts", "php", "png", "proto", "py",
+  "jsx", "kt", "kts", "less", "lock", "lua", "md", "mdx", "mjs", "mts", "php", "proto", "py",
   "rb", "rs", "sass", "scss", "sh", "sql", "svelte", "swift", "toml", "ts", "tsx", "txt",
-  "svg", "vue", "webp", "xml", "yaml", "yml", "zsh", "log", "conf",
+  "svg", "vue", "xml", "yaml", "yml", "zsh", "log", "conf",
 ]);
 
 const LINE_FRAGMENT_PATTERNS = [
@@ -635,6 +681,12 @@ function splitHash(value: string): { path: string; fragment: string } {
   return { path: value.slice(0, hashIndex), fragment: value.slice(hashIndex + 1) };
 }
 
+/** A Markdown path may use URI escapes or contain a literal percent sign. */
+export function decodeMarkdownPath(value: string): string {
+  if (!value.includes("%")) return value;
+  try { return decodeURIComponent(value); } catch { return value; }
+}
+
 function parseFragmentLines(fragment: string): { lineStart?: number; lineEnd?: number } | null {
   const raw = fragment.replace(/^L/i, "");
   if (!raw) return null;
@@ -651,19 +703,19 @@ function isHomeRelative(value: string): boolean {
   return value === "~" || value.startsWith("~/") || value.startsWith("~\\");
 }
 
-function hasKnownSourceExtension(path: string): boolean {
+function hasKnownFileExtension(path: string): boolean {
   const base = path.replace(/\\/g, "/").split("/").pop() ?? "";
   const lower = base.toLowerCase();
   if (lower === "dockerfile" || lower === "makefile") return true;
   const dot = base.lastIndexOf(".");
   if (dot <= 0) return false;
-  return LOCAL_FILE_EXTENSIONS.has(base.slice(dot + 1).toLowerCase());
+  return LOCAL_FILE_EXTENSIONS.has(lower.slice(dot + 1)) || needsFilePreview(base);
 }
 
 /**
  * Classifies a link href as a local file target: `file://` URLs, absolute
  * paths (with VSCode-style line suffixes), home-relative paths, or
- * workspace-relative paths with a known source extension. Web URLs return
+ * workspace-relative paths with a known file extension. Web URLs return
  * null.
  */
 export function classifyLocalFileLink(
@@ -719,6 +771,8 @@ export function classifyLocalFileLink(
       lineStart = fragmentLines?.lineStart;
       lineEnd = fragmentLines?.lineEnd;
     }
+    // Split off line fragments before decoding a literal %23 in the filename.
+    path = decodeMarkdownPath(path);
   }
   if (!path) return null;
 
@@ -730,12 +784,11 @@ export function classifyLocalFileLink(
     return { path: path.replace(/\\/g, "/"), lineStart, lineEnd };
   }
 
-  // Workspace-relative source files resolve against the workspace root.
-  const root = options.workspaceRoot?.trim();
-  if (!root) return null;
-  const normalizedRoot = root.replace(/\\/g, "/").replace(/\/+$/, "");
-  if (!normalizedRoot.startsWith("/") && !/^[A-Za-z]:\//.test(normalizedRoot)) return null;
-  if (!hasKnownSourceExtension(path)) return null;
+  // A URL scheme is not a workspace path, even if it ends in a known extension.
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(path) || !hasKnownFileExtension(path)) return null;
+  const root = options.workspaceRoot?.trim().replace(/\\/g, "/");
+  if (!root || (!root.startsWith("/") && !/^[A-Za-z]:\//.test(root) && !isHomeRelative(root))) return null;
+  const normalizedRoot = root.replace(/\/+$/, "");
   const normalizedPath = path.replace(/\\/g, "/").replace(/^\.\//, "");
   return { path: `${normalizedRoot}/${normalizedPath}`, lineStart, lineEnd };
 }

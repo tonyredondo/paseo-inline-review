@@ -1,37 +1,13 @@
 import { gzipSync } from "node:zlib";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-const files = [
-  "client/plugin-entry.tsx",
-  "client/wide-frame-lease.ts",
-  "client/adaptive-sweep.ts",
-  "client/comment-delta.ts",
-  "client/comment-sync.ts",
-  "client/file-download.ts",
-  "client/image-preview-store.ts",
-  "client/image-gallery.tsx",
-  "client/image-zoom.tsx",
-  "client/markdown-compile.ts",
-  "client/markdown-stream.ts",
-  "client/paragraph-stream.ts",
-  "client/markdown-span.tsx",
-  "client/markdown.tsx",
-  "client/panel.tsx",
-  "client/pills.tsx",
-  "client/preview-store.ts",
-  "client/review-store.ts",
-  "client/stream-text.ts",
-  "client/timeline.tsx",
-  "client/user-image-store.ts",
-  "client/user-image-attachments.tsx",
-  "client/desktop-user-images.ts",
-  "client/turn-final-store.ts",
-  "client/web.ts",
-  "client/host-card-controller.tsx",
-  "client/wide-frame-mutations.ts",
-  "client/host-cards.ts",
-];
+const files = ["client", "shared"].flatMap(directory =>
+  readdirSync(resolve(directory))
+    .filter(file => /(?<!\.d)\.tsx?$/.test(file))
+    .sort()
+    .map(file => directory + "/" + file),
+);
 
 const parts = files.map((file) => ({ file, source: readFileSync(resolve(file), "utf8") }));
 const baselineRawBytes = 216_783;

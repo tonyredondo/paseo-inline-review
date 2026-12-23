@@ -1,93 +1,117 @@
-import type { PluginAgentPanelProps } from "@getpaseo/plugin/client";
+import { readableInk } from "./colors";
+import type { PluginAgentPanelProps, PluginComposer } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { ReactNode } from "react";
-import { usePaseo, useRpc } from "@getpaseo/plugin/client";
-import { TextInput, useToast } from "@getpaseo/plugin/client/react-native";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Platform, Pressable, ScrollView, Text, View } from "react-native";
 import {
-  COMPACT_FILE_TRANSFER_CHUNK_BYTES,
-  DESKTOP_FILE_TRANSFER_CHUNK_BYTES,
-  formatReview,
+  useActionHandler, useActionScope, useComposers, useRpc, useSettings, useTabState,
+  useWorkspace, useWorkspaceLayout,
+} from "@getpaseo/plugin/client";
+import { Loading, Modal, ScrollView, Shortcut, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
+import {
   isMarkdownPath,
   openLocalFileRpc,
-  orderReviewComments,
   previewLanguage,
-  reviewCommentQuote,
+  shortenQuote,
   type ReviewComment,
 } from "../shared/review";
 import { classifyLocalFileLink, type LocalFileTarget } from "../shared/markdown-parse";
 import {
   clearAgent,
-  getComments,
-  markAgentCommentsSent,
+  hasSaveError,
+  subscribePersistence,
   markCommentsSent,
   persistAgentNow,
   removeComment,
-  setCommentStatus,
-  subscribe,
-  updateComment,
+  reopenComment,
+  editConflict,
+  saveCommentEdit,
 } from "./review-store";
-import {
-  getPreviewTarget,
-  type PreviewTarget,
-  openFileTab,
-  subscribe as subscribePreview,
-} from "./preview-store";
+import { z } from "zod";
+import { CommentInput } from "./comment-input";
+import { openFileTab } from "./file-tabs";
+import { preferences } from "./preferences";
+import { useReviewComments, useReviewSender } from "./use-review";
+import { readStatus, retryRead } from "./review-sync";
+import { insertReview } from "./review-actions";
+import { targetLabel, useReviewTranslation } from "./translations";
 import { FileCodeBlock, MarkdownText } from "./markdown";
 import { FullImage } from "./image-gallery";
-import { downloadLocalFileProgressively, formatFileSize } from "./file-download";
-import { DownloadCancelledError } from "./web";
+import { formatFileSize } from "./file-download";
+import { useDownload } from "./use-download";
+import { hasTouchInput } from "./web";
 
-/** Converts #rrggbb to rgba() so borders can fade without losing hue. */
-function withAlpha(hex: string, alpha: number): string {
-  const value = hex.replace("#", "");
-  const r = parseInt(value.slice(0, 2), 16);
-  const g = parseInt(value.slice(2, 4), 16);
-  const b = parseInt(value.slice(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+type FileProps = Pick<PluginAgentPanelProps, "theme" | "layout" | "workspaceId"> & { agentId: string };
+
+export function FilePreviewPanel({ params, tab, workspaceId, revision, theme, layout }: PluginAgentPanelProps<LocalFileTarget>) {
+  const { setTitle } = tab;
+  const { agentId, path } = params;
+  useEffect(() => {
+    setTitle(path.split(/[\\/]/).pop() || path);
+  }, [setTitle, path]);
+  return <PanelFilePreview key={revision} target={{ ...params, requestId: revision }}
+    {...{ workspaceId, agentId, theme, layout }} />;
 }
 
-/**
- * Full-height file preview shown inside a dedicated panel tab. Created per
- * file tab id so several files can be open at once; reads the target from
- * the preview store.
- */
-export function FilePreviewPanel({ panelId, agentId, workspaceId, theme, layout }: PluginAgentPanelProps & {
-  panelId: string;
-}): ReactNode {
-  const target = useSyncExternalStore(subscribePreview, () => getPreviewTarget(panelId));
-  if (!target || target.agentId !== agentId || target.workspaceId !== workspaceId) {
-    return <View style={{ flex: 1 }} />;
+/** Only a clicked link subscribes to workspace layout and file preferences. */
+export function FileRequest({ target, workspaceId, agentId, theme, layout, close }: {
+  target: LocalFileTarget;
+  workspaceId: string | null;
+  agentId: string;
+  theme: PluginTheme;
+  layout: PluginAgentPanelProps["layout"];
+  close(): void;
+}) {
+  const [fallback, setFallback] = useState(!workspaceId);
+  const t = useReviewTranslation();
+  if (workspaceId && !fallback) {
+    return <OpenFile {...{ target, workspaceId, agentId }} onResult={opened => {
+      if (opened) close();
+      else setFallback(true);
+    }} />;
   }
   return (
-    <PanelFilePreview
-      key={target.requestId}
-      target={target}
-      theme={theme}
-      layout={layout}
-    />
+    <Modal title={t("preview")} open onOpenChange={open => { if (!open) close(); }}>
+      <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1 }}>
+        <PanelFilePreview workspaceId={workspaceId ?? ""} agentId={agentId}
+          target={{ ...target, requestId: 0 }} theme={theme} layout={layout} />
+      </Modal.Content>
+    </Modal>
   );
 }
 
-/** Full-height file preview shown inside the panel tab (desktop). */
-function PanelFilePreview({
-  target,
-  theme,
-  layout,
-}: {
-  target: PreviewTarget;
-  theme: PluginTheme;
-  layout: PluginAgentPanelProps["layout"];
+function OpenFile({ target, workspaceId, agentId, onResult }: {
+  target: LocalFileTarget;
+  workspaceId: string;
+  agentId: string;
+  onResult(opened: boolean): void;
+}) {
+  const layout = useWorkspaceLayout(workspaceId);
+  const directory = useWorkspace(workspaceId, workspace => workspace.directory);
+  const settings = useSettings(preferences);
+  const handled = useRef<LocalFileTarget | null>(null);
+  useEffect(() => {
+    if (handled.current === target || settings.status === "loading") return;
+    handled.current = target;
+    onResult(openFileTab(layout, agentId, target, directory, settings.status === "ready" && settings.values.nativeFiles));
+  }, [agentId, directory, layout, target, settings, onResult]);
+  return null;
+}
+
+function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileProps & {
+  target: LocalFileTarget & { requestId: number };
 }): ReactNode {
+  const t = useReviewTranslation();
+  const [attempt, setAttempt] = useState(0);
+  const [linked, setLinked] = useState<LocalFileTarget | null>(null);
   const openFile = useRpc(openLocalFileRpc);
   const toast = useToast();
-  const canDownload = Platform.OS === "web";
-  const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
+  const { progress: downloadProgress, download, supported: canDownload } = useDownload(layout.compact);
   const [textView, setTextView] = useState<"source" | "preview">("source");
   const [state, setState] = useState<
     | { kind: "loading" }
-    | { kind: "error"; message: string }
+    | { kind: "error"; message?: string }
     | { kind: "binary"; size?: number }
     | { kind: "text"; content: string; truncated: boolean }
     | { kind: "image" }
@@ -95,30 +119,15 @@ function PanelFilePreview({
   const canPreviewMarkdown = state.kind === "text" && isMarkdownPath(target.path);
   const markdownRoot = useMemo(() => {
     const normalized = target.path.replace(/\\/g, "/");
-    const slash = normalized.lastIndexOf("/");
-    if (slash < 0) return null;
-    if (slash === 0) return "/";
-    const parent = normalized.slice(0, slash);
-    return parent.startsWith("/") || /^[A-Za-z]:\//.test(parent) ? parent : null;
+    // Keep the slash in volume roots such as C:/ and let the classifier
+    // validate the directory, including homes resolved by the daemon.
+    return normalized.slice(0, normalized.lastIndexOf("/") + 1);
   }, [target.path]);
   const resolveMarkdownLink = useCallback(
     (href: string): LocalFileTarget | null =>
       classifyLocalFileLink(href, { workspaceRoot: markdownRoot }),
     [markdownRoot],
   );
-  const openMarkdownLink = useCallback(
-    (next: LocalFileTarget): void => {
-      openFileTab(
-        next.path,
-        next.lineStart,
-        next.lineEnd,
-        target.workspaceId,
-        target.agentId,
-      );
-    },
-    [target.agentId, target.workspaceId],
-  );
-
   useEffect(() => {
     let cancelled = false;
     setState({ kind: "loading" });
@@ -138,30 +147,40 @@ function PanelFilePreview({
         } else if (result.ok) {
           setState({ kind: "text", content: result.content ?? "", truncated: result.truncated ?? false });
         } else {
-          setState({ kind: "error", message: result.error ?? "Could not read the file." });
+          setState({ kind: "error", message: result.error });
         }
       })
       .catch(() => {
-        if (!cancelled) setState({ kind: "error", message: "Could not read the file." });
+        if (!cancelled) setState({ kind: "error" });
       });
     return () => {
       cancelled = true;
     };
-  }, [target.requestId, target.path, target.lineStart, target.lineEnd, openFile]);
+  }, [target.requestId, target.path, target.lineStart, target.lineEnd, openFile, attempt]);
 
   const styles = useMemo(
     () => ({
       root: { flex: 1, padding: layout.compact ? 12 : 20, gap: 8, backgroundColor: theme.colors.surface0 } as const,
-      header: { flexDirection: "row", alignItems: "center", gap: 8 } as const,
-      path: { color: theme.colors.foregroundMuted, fontSize: 11, flex: 1 } as const,
-      link: { color: theme.colors.accent, fontSize: 12 } as const,
-      muted: { color: theme.colors.foregroundMuted, fontSize: 12 } as const,
-      error: { color: theme.colors.statusDanger, fontSize: 12 } as const,
+      header: layout.compact ? { gap: 2 } : { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 } as const,
+      path: {
+        color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12,
+        ...(!layout.compact && { flexGrow: 1, flexShrink: 1, flexBasis: 180 }),
+      },
+      actions: {
+        flexDirection: "row", alignItems: "center", gap: 12, flexShrink: 1,
+        justifyContent: layout.compact ? "space-between" : "flex-start",
+      } as const,
+      action: { minHeight: layout.compact ? 44 : 28, justifyContent: "center" } as const,
+      link: { color: readableInk(theme.colors.accent, theme.colors.surface0), fontSize: theme.fontSize?.base ?? 14 } as const,
+      muted: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.base ?? 14 } as const,
+      error: { color: theme.colors.statusDanger, fontSize: theme.fontSize?.base ?? 14 } as const,
       body: { flex: 1 } as const,
       binaryBox: { gap: 8, paddingVertical: 24, alignItems: "center" } as const,
       markdownBody: { paddingHorizontal: 8, paddingTop: 4, paddingBottom: 28 } as const,
       downloadButton: {
         backgroundColor: theme.colors.accent,
+        minHeight: layout.compact ? 44 : 32,
+        justifyContent: "center",
         borderRadius: 8,
         paddingHorizontal: 14,
         paddingVertical: 8,
@@ -170,80 +189,63 @@ function PanelFilePreview({
     [theme, layout.compact],
   );
 
-  function formatSize(bytes?: number): string {
-    return bytes === undefined ? "" : formatFileSize(bytes);
-  }
-
-  function download(): void {
-    void downloadLocalFileProgressively({
-      path: target.path,
-      openFile,
-      onProgress: setDownloadProgress,
-      chunkBytes: layout.compact ? COMPACT_FILE_TRANSFER_CHUNK_BYTES : DESKTOP_FILE_TRANSFER_CHUNK_BYTES,
-    }).then((size) => {
-      toast.show(`Downloaded ${formatFileSize(size)}.`);
-    }).catch((error) => {
-      if (!(error instanceof DownloadCancelledError)) {
-        toast.error(error instanceof Error ? error.message : "Could not download the file.");
-      }
-    });
-  }
-
   function openLocally(): void {
     void openFile({ path: target.path, mode: "open" }).then((result) => {
-      if (!result.ok) toast.error(result.error ?? "Could not open the file.");
-    }).catch(() => toast.error("Could not open the file."));
+      if (!result.ok) toast.error(result.error ?? t("openError"));
+    }).catch(() => toast.error(t("openError")));
   }
 
   return (
     <View style={styles.root}>
+      {linked && <FileRequest target={linked} {...{ workspaceId, agentId, theme, layout }} close={() => setLinked(null)} />}
       <View style={styles.header}>
         <Text style={styles.path} numberOfLines={2}>
-          {`${target.path}${state.kind === "text" && state.truncated ? " (truncated)" : ""}`}
+          {`${target.path}${state.kind === "text" && state.truncated ? ` (${t("truncated")})` : ""}`}
         </Text>
-        {canPreviewMarkdown ? (
-          <>
+        <View style={styles.actions}>
+          {canPreviewMarkdown ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={textView === "preview" ? "Show Markdown source" : "Preview rendered Markdown"}
-              hitSlop={6}
+              accessibilityLabel={textView === "preview" ? t("markdownSource") : t("markdownPreview")}
+              style={styles.action} hitSlop={6}
               onPress={() => setTextView((current) => current === "source" ? "preview" : "source")}
             >
-              <Text style={styles.link}>{textView === "preview" ? "Source" : "Preview"}</Text>
+              <Text style={styles.link}>{t(textView === "preview" ? "source" : "rendered")}</Text>
             </Pressable>
-            <Text style={styles.muted}>|</Text>
-          </>
-        ) : null}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Open the file on the agent machine"
-          hitSlop={6}
-          onPress={openLocally}
-        >
-          <Text style={styles.link}>Open locally</Text>
-        </Pressable>
-        {canDownload ? (
-          <>
-            <Text style={styles.muted}>|</Text>
-            {downloadProgress === null ? (
+          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("openFile")}
+            style={{ ...styles.action, flexShrink: 1 }} hitSlop={6}
+            onPress={openLocally}
+          >
+            <Text style={{ ...styles.link, textAlign: "center" }}>{t("openOnHost")}</Text>
+          </Pressable>
+          {canDownload && state.kind !== "binary" ? (
+            downloadProgress === null ? (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Download the file"
-                hitSlop={6}
-                onPress={download}
+                accessibilityLabel={t("downloadFile")}
+                style={styles.action} hitSlop={6}
+                onPress={() => download(target.path)}
               >
-                <Text style={styles.link}>Download</Text>
+                <Text style={styles.link}>{t("download")}</Text>
               </Pressable>
             ) : (
               <Text style={styles.muted}>{`${Math.round(downloadProgress * 100)}%`}</Text>
-            )}
-          </>
-        ) : null}
+            )
+          ) : null}
+        </View>
       </View>
       {state.kind === "loading" ? (
-        <Text style={styles.muted}>Loading…</Text>
+        <Text style={styles.muted}>{t("loading")}</Text>
       ) : state.kind === "error" ? (
-        <Text style={styles.error}>{state.message}</Text>
+        <View style={{ gap: 12 }}>
+          <Text accessibilityRole="alert" style={styles.error}>{state.message ?? t("readError")}</Text>
+          <Pressable accessibilityRole="button" style={styles.action} hitSlop={6} onPress={() => setAttempt(n => n + 1)}>
+            <Text style={styles.link}>{t("retry")}</Text>
+          </Pressable>
+        </View>
       ) : state.kind === "image" ? (
         <View key={target.requestId} style={[styles.body, { padding: 4 }]}>
           <FullImage
@@ -257,20 +259,20 @@ function PanelFilePreview({
       ) : state.kind === "binary" ? (
         <View style={styles.binaryBox}>
           <Text style={styles.muted}>
-            {`Binary file${state.size ? ` · ${formatSize(state.size)}` : ""} — nothing to show as text.`}
+            {t("binary") + (state.size !== undefined ? ` · ${formatFileSize(state.size)}` : "")}
           </Text>
           {canDownload ? (
             downloadProgress === null ? (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Download the file"
-                onPress={download}
+                accessibilityLabel={t("downloadFile")}
+                onPress={() => download(target.path)}
                 style={styles.downloadButton}
               >
-                <Text style={{ color: theme.colors.accentForeground, fontSize: 12 }}>Download</Text>
+                <Text style={{ color: readableInk(theme.colors.accentForeground, theme.colors.accent), fontSize: theme.fontSize?.base ?? 14 }}>{t("download")}</Text>
               </Pressable>
             ) : (
-              <Text style={styles.muted}>{`Downloading… ${Math.round(downloadProgress * 100)}%`}</Text>
+              <Text style={styles.muted}>{`${t("downloading")} ${Math.round(downloadProgress * 100)}%`}</Text>
             )
           ) : null}
         </View>
@@ -288,7 +290,7 @@ function PanelFilePreview({
             selectable={layout.platform === "web" ? undefined : layout.platform !== "ios"}
             cacheKey={target.path}
             localFileResolver={resolveMarkdownLink}
-            onLocalFilePress={openMarkdownLink}
+            onLocalFilePress={setLinked}
           />
         </ScrollView>
       ) : (
@@ -308,255 +310,289 @@ function PanelFilePreview({
   );
 }
 
-export function ReviewPanel({ agentId, theme, layout }: PluginAgentPanelProps) {
-  const paseo = usePaseo();
+const noteSchema = z.string();
+
+type PanelAction = "header" | "clear" | "cancel" | `edit:${string}`;
+
+function editAction(comment?: ReviewComment): PanelAction {
+  return comment ? `edit:${comment.id}` : "header";
+}
+
+export function ReviewPanel({ params: { agentId }, tab, theme, layout, getComposer }: PluginAgentPanelProps & {
+  getComposer(): PluginComposer | undefined;
+}) {
   const toast = useToast();
-  const all = orderReviewComments(useSyncExternalStore(subscribe, getComments).filter(
-    (comment) => comment.agentId === agentId,
-  ));
-  const comments = all.filter((comment) => comment.status === "pending");
-  const [draft, setDraft] = useState("");
-  const [busy, setBusy] = useState(false);
-  const sendingRef = useRef(false);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editDraft, setEditDraft] = useState("");
-
-  const styles = useMemo(
-    () => ({
-      root: { flex: 1, padding: layout.compact ? 16 : 24, gap: 12, backgroundColor: theme.colors.surface0 } as const,
-      titleRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" } as const,
-      titleActions: { flexDirection: "row", alignItems: "center", gap: 14 } as const,
-      title: { color: theme.colors.foreground, fontSize: layout.compact ? 18 : 22, fontWeight: "600" } as const,
-      clearText: { color: theme.colors.statusDanger, fontSize: 13 } as const,
-      markSentText: { color: theme.colors.statusSuccess, fontSize: 13 } as const,
-      composer: { flexDirection: "row", gap: 8, alignItems: "center" } as const,
-      sendButton: { backgroundColor: theme.colors.accent, borderRadius: 10, paddingVertical: 12, paddingHorizontal: 16 } as const,
-      sendText: { color: theme.colors.accentForeground, fontSize: 14, fontWeight: "600" } as const,
-      label: { color: theme.colors.foregroundMuted, fontSize: 11 } as const,
-      reopen: { color: theme.colors.accent, fontSize: 12 } as const,
-      empty: { color: theme.colors.foregroundMuted, fontSize: 14 } as const,
-      list: { flex: 1 } as const,
-      card: {
-        borderRadius: 10,
-        backgroundColor: theme.colors.surface1,
-        borderColor: theme.colors.border,
-        borderWidth: 1,
-        padding: 12,
-        gap: 6,
-      } as const,
-      quote: { color: theme.colors.foregroundMuted, fontSize: 12, fontStyle: "italic" } as const,
-      text: { color: theme.colors.foreground, fontSize: 14 } as const,
-      remove: { color: theme.colors.statusDanger, fontSize: 12 } as const,
-
-      input: {
-        color: theme.colors.foreground,
-        backgroundColor: theme.colors.surface2,
-        borderColor: theme.colors.border,
-        borderWidth: 1,
-        borderRadius: 8,
-        padding: 10,
-        minHeight: 72,
-        textAlignVertical: "top",
-      } as const,
-    }),
-    [theme, layout.compact],
-  );
-
-  function composeMessage(): string {
-    const note = draft.trim();
-    const formatted = formatReview(comments);
-    return note.length > 0 && formatted.length > 0
-      ? `${note}\n\n${formatted}`
-      : note.length > 0
-        ? note
-        : formatted;
-  }
-
-  function setStatus(comment: ReviewComment, status: "pending" | "sent"): void {
-    setCommentStatus(comment.id, status);
-    void persistAgentNow(agentId).catch(() => {
-      toast.error("Could not save the comment status.");
-    });
-  }
-
-  async function send() {
-    if (sendingRef.current) return;
-    if (comments.length === 0 && draft.trim().length === 0) {
-      toast.error("Nothing to send yet.");
-      return;
+  const t = useReviewTranslation();
+  const { comments, pending } = useReviewComments(agentId);
+  const { busy, running, status, send } = useReviewSender(agentId);
+  const saveFailed = useSyncExternalStore(subscribePersistence, () => hasSaveError(agentId));
+  const [composer] = useComposers({ agentId });
+  const [note, setNote] = useTabState(tab, noteSchema, "");
+  const [editing, setEdit] = useState<{ original: ReviewComment; text: string; index: number } | null>(null);
+  const returnFocus = useRef<PanelAction | null>(null);
+  const [confirmClear, setConfirmClear] = useState<ReviewComment[] | null>(null);
+  useEffect(() => {
+    if (confirmClear && confirmClear !== comments) {
+      setConfirmClear(null);
+      toast.show(t("clearChanged"));
     }
-    const message = composeMessage();
-    sendingRef.current = true;
-    setBusy(true);
+  }, [comments, confirmClear, toast, t]);
+  const conflict = editing ? editConflict(editing.original) : false;
+  // Keep the draft in its slot when another device deletes the source.
+  // Moving a focused editor to the end of a long review puts it offscreen.
+  const cards = editing && !comments.some(comment => comment.id === editing.original.id)
+    ? [...comments.slice(0, editing.index), editing.original, ...comments.slice(editing.index)] : comments;
+  const hasContent = pending.length > 0 || note.trim().length > 0;
+  const canSend = hasContent && !busy && !editing && !confirmClear && status === "ready";
+  const title = pending.length ? `${t("review")} (${pending.length})` : t("title");
+  const { setTitle, setModified } = tab;
+  const dirty = Boolean((editing && editing.text !== editing.original.text) || note.trim());
+  useEffect(() => { setTitle(title); }, [title, setTitle]);
+  useEffect(() => { setModified(dirty); }, [dirty, setModified]);
+
+  const { colors, fontSize } = theme;
+  const muted = { color: colors.foregroundMuted, fontSize: fontSize?.sm ?? 12 };
+  const button = { color: readableInk(colors.accent, colors.surface1), fontSize: fontSize?.base ?? 14 };
+  const danger = { ...button, color: readableInk(colors.statusDanger, colors.surface1) };
+  const action = { minHeight: layout.compact ? 40 : 28, justifyContent: "center" } as const;
+  const stale = status !== "ready";
+  const changeAction = { ...action, opacity: stale ? 0.5 : 1 };
+  const row = { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 } as const;
+  const input = {
+    color: colors.foreground, fontSize: fontSize?.content ?? 14,
+    backgroundColor: colors.surface2, borderWidth: 1, borderColor: colors.border,
+    padding: 10, borderRadius: 8, minHeight: 60, maxHeight: 160, textAlignVertical: "top",
+  } as const;
+
+  // Actions can replace the focused button or move a saved draft to another
+  // card. Only the requested control should reclaim focus after the update.
+  function actionRef(key: PanelAction) {
+    return (view: View | null) => {
+      if (!view || returnFocus.current !== key) return;
+      returnFocus.current = null;
+      if (layout.platform === "web") view.focus();
+    };
+  }
+
+  function finishEdit(comment?: ReviewComment) {
+    returnFocus.current = editAction(comment);
+    setEdit(null);
+  }
+
+  function cancelEdit() {
+    if (!editing) return;
+    finishEdit(comments.find(comment => comment.id === editing.original.id)
+      ?? comments[Math.min(editing.index, comments.length - 1)]);
+  }
+
+  function saveEdit() {
+    if (!editing?.text.trim() || readStatus(agentId) !== "ready") return;
+    const saved = saveCommentEdit(editing.original, editing.text, conflict);
+    if (saved) finishEdit(saved);
+  }
+
+  async function submit() {
+    if (!canSend) return;
+    if (await send(note)) setNote("");
+  }
+
+  async function insert() {
+    if (!composer || !canSend) return;
     try {
-      await paseo.agents.ref(agentId).send(message);
+      if (await insertReview(agentId, getComposer, note)) toast.show(t("inserted"));
+      else toast.show(t("insertChanged"));
     } catch {
-      toast.error("Could not send the review.");
-      sendingRef.current = false;
-      setBusy(false);
-      return;
-    }
-    markCommentsSent(comments);
-    setDraft("");
-    try {
-      await persistAgentNow(agentId);
-      toast.show("Review sent to the agent.", { variant: "success" });
-    } catch {
-      toast.error("Review was sent, but its status could not be saved.");
-    } finally {
-      sendingRef.current = false;
-      setBusy(false);
+      toast.error(t("insertFailed"));
     }
   }
 
-  function clear(): void {
-    clearAgent(agentId);
-    setDraft("");
-    setEditingId(null);
-  }
-
-  /** Marks every pending comment sent without messaging the agent. */
-  function markAllSent(): void {
-    markAgentCommentsSent(agentId);
-    setEditingId(null);
+  function saveStatus(marked = false) {
     void persistAgentNow(agentId).then(() => {
-      toast.show("Marked as sent.", { variant: "success" });
-    }).catch(() => {
-      toast.error("Could not save the comment status.");
-    });
+      if (marked) toast.show(t("marked"), { variant: "success" });
+    }).catch(() => toast.error(t("statusError")));
   }
 
+  const [noteFocused, setNoteFocused] = useState(false);
+  const panel = useRef<NativeScrollView>(null);
+  const showNote = () => panel.current?.scrollToEnd({ animated: false });
+  const panelScope = useActionScope("review-panel", { active: noteFocused && canSend });
+  useActionHandler("send", submit, { scope: panelScope });
+
+  // Keep the note mounted when the keyboard or a split pane reduces the
+  // available height. Let the whole panel scroll before the cards disappear.
   return (
-    <View style={styles.root}>
-      <View style={styles.titleRow}>
-        <Text style={styles.title}>Review ({comments.length})</Text>
-        <View style={styles.titleActions}>
-          {comments.length > 0 ? (
-            <Pressable accessibilityRole="button" accessibilityLabel="Mark all comments as sent" hitSlop={6} onPress={markAllSent}>
-              <Text style={styles.markSentText}>Mark all as sent</Text>
-            </Pressable>
-          ) : null}
-          <Pressable accessibilityRole="button" accessibilityLabel="Clear comments" hitSlop={6} onPress={clear}>
-            <Text style={styles.clearText}>Clear</Text>
+    <ScrollView ref={panel} onLayout={() => { if (noteFocused) showNote(); }}
+      style={{ flex: 1, backgroundColor: colors.surface0 }}
+      contentContainerStyle={{ flexGrow: 1, padding: layout.compact ? 14 : 20, gap: 12 }}
+      keyboardShouldPersistTaps="handled">
+      <View ref={actionRef("header")} tabIndex={layout.platform === "web" ? -1 : undefined}
+        style={{ ...row, justifyContent: "space-between" }}>
+        <Text style={{ color: colors.foreground, fontSize: fontSize?.xl ?? 19, fontWeight: "600" }}>{title}</Text>
+        {!confirmClear && !editing && !busy && (
+          <View style={row}>
+            {pending.length > 0 && (
+              <Pressable accessibilityRole="button" disabled={stale} style={changeAction} hitSlop={6} onPress={() => {
+                if (readStatus(agentId) !== "ready") return;
+                returnFocus.current = editAction(pending[0]);
+                markCommentsSent(pending);
+                saveStatus(true);
+              }}>
+                <Text style={button}>{t("markAll")}</Text>
+              </Pressable>
+            )}
+            {(comments.length > 0 || Boolean(note)) && (
+              <Pressable ref={actionRef("clear")} accessibilityRole="button" disabled={stale} style={changeAction} hitSlop={6} onPress={() => {
+                returnFocus.current = "cancel";
+                setConfirmClear(comments);
+              }}>
+                <Text style={danger}>{t("clear")}</Text>
+              </Pressable>
+            )}
+          </View>
+        )}
+      </View>
+      {status === "failed" && (
+        <View style={row}>
+          <Text accessibilityRole="alert" style={{ ...danger, flexShrink: 1 }}>{t("readFailed")}</Text>
+          <Pressable accessibilityRole="button" style={action} hitSlop={6} onPress={() => void retryRead()}>
+            <Text style={button}>{t("retry")}</Text>
           </Pressable>
         </View>
-      </View>
-      {all.length === 0 ? (
-        <Text style={styles.empty}>
-          No comments yet. Tap a paragraph on an agent response to comment on it.
-        </Text>
-      ) : (
-        <ScrollView style={styles.list}>
-          <View style={{ gap: 8 }}>
-            {all.map((comment) => (
-              <View
-                key={comment.id}
-                style={[
-                  styles.card,
-                  comment.status === "pending"
-                    ? { borderLeftWidth: 3, borderLeftColor: theme.colors.accent }
-                    : { borderLeftWidth: 3, borderLeftColor: withAlpha(theme.colors.accent, 0.35) },
-                ]}
-              >
-                <Text style={styles.label}>
-                  {comment.status === "pending"
-                    ? "Pending \u00b7 will be attached to your next message"
-                    : "Sent \u2713 \u00b7 already part of the conversation"}
-                </Text>
-                <Text style={styles.quote}>"{reviewCommentQuote(comment).slice(0, 240)}"</Text>
-                {editingId === comment.id ? (
-                  <View style={{ gap: 6 }}>
-                    <TextInput
-                      value={editDraft}
-                      onChangeText={setEditDraft}
-                      placeholder="Edit your comment..."
-                      multiline
-                      autoFocus
-                      onKeyPress={(event) => {
-                        const native = event.nativeEvent as unknown as {
-                          key?: string;
-                          metaKey?: boolean;
-                          ctrlKey?: boolean;
-                        };
-                        if (native.key === "Enter" && (native.metaKey || native.ctrlKey)) {
-                          event.preventDefault?.();
-                          if (editingId) updateComment(editingId, editDraft);
-                          setEditingId(null);
-                          setEditDraft("");
-                        }
-                      }}
-                      style={styles.input}
-                    />
-                    <View style={{ flexDirection: "row", gap: 12 }}>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="Save edited comment"
-                        hitSlop={8}
-                        onPress={() => {
-                          if (editingId) updateComment(editingId, editDraft);
-                          setEditingId(null);
-                          setEditDraft("");
-                        }}
-                      >
-                        <Text style={styles.reopen}>Save</Text>
-                      </Pressable>
-                      <Pressable accessibilityRole="button" accessibilityLabel="Cancel comment edit" hitSlop={8} onPress={() => setEditingId(null)}>
-                        <Text style={styles.remove}>Cancel</Text>
-                      </Pressable>
-                    </View>
-                  </View>
-                ) : (
-                  <Text style={styles.text}>{comment.text}</Text>
-                )}
-                {editingId !== comment.id ? (
-                  <View style={{ flexDirection: "row", gap: 12 }}>
-                    <Pressable accessibilityRole="button" accessibilityLabel="Edit comment" hitSlop={8} onPress={() => { setEditingId(comment.id); setEditDraft(comment.text); }}>
-                      <Text style={styles.reopen}>Edit</Text>
-                    </Pressable>
-                    {/* Sent comments are part of the conversation: no delete.
-                        Re-open first if you really want to remove one. */}
-                    {comment.status !== "sent" ? (
-                      <Pressable accessibilityRole="button" accessibilityLabel="Delete comment" hitSlop={8} onPress={() => removeComment(comment.id)}>
-                        <Text style={styles.remove}>Delete</Text>
-                      </Pressable>
-                    ) : null}
-                    {comment.status === "sent" ? (
-                      <Pressable accessibilityRole="button" accessibilityLabel="Re-open comment" hitSlop={8} onPress={() => setStatus(comment, "pending")}>
-                        <Text style={styles.reopen}>Re-open</Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                ) : null}
-              </View>
-            ))}
-          </View>
-        </ScrollView>
       )}
-      <View style={styles.composer}>
-        <TextInput
-          value={draft}
-          onChangeText={setDraft}
-          placeholder="Optional note... (Cmd+Shift+Return to send)"
-          multiline
-          onKeyPress={(event) => {
-            // Cmd/Ctrl+Shift+Return sends the review straight from the note.
-            const native = event.nativeEvent as unknown as {
-              key?: string;
-              metaKey?: boolean;
-              ctrlKey?: boolean;
-              shiftKey?: boolean;
-            };
-            if (native.key === "Enter" && (native.metaKey || native.ctrlKey) && native.shiftKey) {
-              event.preventDefault?.();
-              if (!busy) void send();
+      {saveFailed && <Text accessibilityRole="alert" style={danger}>{t("saveFailed")}</Text>}
+      {confirmClear && (
+        <View style={row}>
+          <Text style={{ ...muted, flexShrink: 1 }}>{t("confirmClear")}</Text>
+          <Pressable ref={actionRef("cancel")} accessibilityRole="button" style={action} hitSlop={6} onPress={() => {
+            returnFocus.current = "clear";
+            setConfirmClear(null);
+          }}>
+            <Text style={button}>{t("cancel")}</Text>
+          </Pressable>
+          <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale} onPress={() => {
+            if (readStatus(agentId) !== "ready") return;
+            if (!clearAgent(agentId, confirmClear)) {
+              setConfirmClear(null);
+              toast.show(t("clearChanged"));
+              return;
             }
-          }}
-          style={[styles.input, { flex: 1, minHeight: 48 }]}
-        />
-        <Pressable accessibilityRole="button" accessibilityLabel="Send review to the agent" style={styles.sendButton} disabled={busy} onPress={send}>
-          <Text style={styles.sendText}>{busy ? "..." : "Send"}</Text>
-        </Pressable>
-      </View>
-    </View>
+            returnFocus.current = "header";
+            setNote("");
+            setConfirmClear(null);
+            saveStatus();
+          }}>
+            <Text style={danger}>{t("deleteAll")}</Text>
+          </Pressable>
+        </View>
+      )}
+      <ScrollView style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, minHeight: 160 }}
+        contentContainerStyle={{ gap: 10 }} nestedScrollEnabled keyboardShouldPersistTaps="handled">
+        {cards.length === 0 && status === "loading" && <Loading />}
+        {cards.length === 0 && status === "ready" && (
+          <Text style={muted}>
+            {t("empty")} {t(hasTouchInput(layout) ? "touchHint" : "desktopHint")}
+          </Text>
+        )}
+        {cards.map((comment, index) => (
+          <View key={comment.id} style={{
+            borderRadius: 10, backgroundColor: colors.surface1, borderColor: colors.border, borderWidth: 1,
+            borderLeftWidth: 3, borderLeftColor: comment.status === "pending" ? colors.accent : colors.border,
+            padding: 12, gap: 8,
+          }}>
+            {conflict && editing?.original.id === comment.id
+              ? <Text accessibilityRole="alert" style={muted}>{t("editConflict")}</Text>
+              : <Text style={muted}>{t(comment.status)}</Text>}
+            {comment.codeAnchor ? (
+              <>
+                <Text style={muted}>{t("codeLine", { block: comment.codeAnchor.blockIndex + 1, line: comment.codeAnchor.lineIndex + 1 })}</Text>
+                <Text style={{ ...muted, fontFamily: "monospace" }} numberOfLines={3}>{comment.codeAnchor.lineText}</Text>
+              </>
+            ) : comment.target?.kind === "response" || comment.target?.kind === "image" ? (
+              <Text style={muted}>{targetLabel(comment.target, t)}</Text>
+            ) : (
+              <Text style={{ ...muted, fontStyle: "italic" }} numberOfLines={4}>
+                {comment.target ? targetLabel(comment.target, t) + " · " : ""}
+                {shortenQuote(comment.target && "text" in comment.target ? comment.target.text : comment.paragraphText)}
+              </Text>
+            )}
+            {editing?.original.id === comment.id ? (
+              <>
+                <CommentInput
+                  value={editing.text}
+                  onChangeText={text => setEdit({ ...editing, text })}
+                  save={saveEdit}
+                  cancel={cancelEdit}
+                  style={input}
+                />
+                <View style={row}>
+                  <Pressable accessibilityRole="button" accessibilityLabel={t(conflict ? "saveAsNew" : "saveComment")} style={changeAction} hitSlop={6}
+                    disabled={stale || !editing.text.trim()} onPress={saveEdit}>
+                    <Text style={button}>{t(conflict ? "saveAsNew" : "save")}</Text>
+                  </Pressable>
+                  <Shortcut action="save-comment" />
+                  <Pressable accessibilityRole="button" style={action} hitSlop={6} onPress={cancelEdit}>
+                    <Text style={muted}>{t("cancel")}</Text>
+                  </Pressable>
+                </View>
+              </>
+            ) : (
+              <>
+                <Text selectable style={{ color: colors.foreground, fontSize: fontSize?.content ?? 14 }}>{comment.text}</Text>
+                {!editing && !confirmClear && (
+                  <View style={row}>
+                    <Pressable ref={actionRef(editAction(comment))} accessibilityRole="button" style={action} hitSlop={6}
+                      onPress={() => setEdit({ original: comment, text: comment.text, index })}>
+                      <Text style={button}>{t("edit")}</Text>
+                    </Pressable>
+                    {comment.status === "sent" ? (
+                      <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale} onPress={() => {
+                        if (readStatus(agentId) !== "ready") return;
+                        returnFocus.current = editAction(comment);
+                        reopenComment(comment);
+                        saveStatus();
+                      }}>
+                        <Text style={button}>{t("reopen")}</Text>
+                      </Pressable>
+                    ) : (
+                      <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale}
+                        onPress={() => {
+                          if (readStatus(agentId) !== "ready") return;
+                          returnFocus.current = editAction(comments[index + 1] ?? comments[index - 1]);
+                          removeComment(comment);
+                        }}>
+                        <Text style={danger}>{t("delete")}</Text>
+                      </Pressable>
+                    )}
+                  </View>
+                )}
+              </>
+            )}
+          </View>
+        ))}
+      </ScrollView>
+      {!editing && !confirmClear && (
+        <>
+          <TextInput value={note} onChangeText={setNote} placeholder={t("note")} accessibilityLabel={t("note")}
+            onFocus={() => { setNoteFocused(true); showNote(); }} onBlur={() => setNoteFocused(false)}
+            editable={!busy} multiline style={input} />
+          <View style={{ ...row, justifyContent: "flex-end" }}>
+            {composer && hasContent && (
+              <Pressable accessibilityRole="button" style={{ ...action, opacity: canSend ? 1 : 0.5 }}
+                hitSlop={6} disabled={!canSend} onPress={insert}>
+                <Text style={button}>{t("insert")}</Text>
+              </Pressable>
+            )}
+            <Shortcut action="send" />
+            <Pressable accessibilityRole="button" disabled={!canSend} onPress={submit}
+              style={{ backgroundColor: colors.accent, opacity: canSend ? 1 : 0.5,
+                borderRadius: 8, paddingVertical: 11, paddingHorizontal: 16 }}>
+              <Text style={{ color: colors.accentForeground, fontSize: fontSize?.base ?? 14, fontWeight: "600" }}>
+                {busy ? "…" : t(running ? "queue" : "send")}
+              </Text>
+            </Pressable>
+          </View>
+        </>
+      )}
+    </ScrollView>
   );
 }

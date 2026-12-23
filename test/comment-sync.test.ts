@@ -231,3 +231,136 @@ test("unchanged foreground ticks back off and a changed bucket resets the interv
   assert.equal(controller.diagnostics().unchangedStreak, 0);
   controller.stop();
 });
+
+test("live invalidations replace foreground polling while failures still retry", async () => {
+  let failing = false;
+  let calls = 0;
+  const controller = createCommentSyncController({
+    async sync() {
+      calls++;
+      if (failing) throw new Error("offline");
+      return { epoch: "live", buckets: [] };
+    },
+    hasPendingSaves: () => false,
+    hydrate() {},
+    schedule: () => ({}) as ReturnType<typeof setTimeout>,
+    cancel() {},
+  });
+  controller.addAgent("visible");
+  controller.start();
+  controller.setLive(true);
+  await controller.refresh();
+  assert.equal(controller.diagnostics().scheduled, false);
+  failing = true;
+  await controller.refresh();
+  assert.equal(controller.diagnostics().scheduled, true);
+  failing = false;
+  await controller.refresh();
+  assert.equal(controller.diagnostics().scheduled, false);
+  controller.setLive(false);
+  assert.equal(controller.diagnostics().scheduled, true);
+  assert.equal(calls, 3);
+  controller.stop();
+});
+
+test("releasing an agent during a request discards the response", async () => {
+  type Response = { epoch: string; buckets: { agentId: string; revision: number; comments: string[]; deleted: string[] }[] };
+  let resolve!: (value: Response) => void;
+  const result = new Promise<Response>(done => { resolve = done; });
+  const controller = createCommentSyncController({
+    sync: () => result,
+    hasPendingSaves: () => false,
+    hydrate() { assert.fail("disposed agent was hydrated"); },
+  });
+  controller.addAgent("visible");
+  const pending = controller.refresh();
+  controller.removeAgent("visible");
+  resolve({ epoch: "live", buckets: [{ agentId: "visible", revision: 1, comments: [], deleted: [] }] });
+  await pending;
+  controller.stop();
+});
+
+test("an invalidation during the last microtask of a live refresh cannot be stranded", async () => {
+  let calls = 0;
+  let trailing: Promise<void> | undefined;
+  const controller = createCommentSyncController({
+    async sync() {
+      calls++;
+      return { epoch: "live", buckets: [{ agentId: "visible", revision: calls, comments: [], deleted: [] }] };
+    },
+    hasPendingSaves: () => false,
+    hydrate() {
+      if (calls === 1) queueMicrotask(() => queueMicrotask(() => { trailing = controller.refresh(); }));
+    },
+  });
+  controller.addAgent("visible");
+  controller.setLive(true);
+  controller.start();
+  try {
+    await controller.refresh();
+    await trailing;
+    assert.equal(calls, 2);
+    assert.equal(controller.diagnostics().inFlight, false);
+  } finally { controller.stop(); }
+});
+
+for (const transition of ["remount", "resume", "save"] as const) {
+  test(`a read started before ${transition} cannot publish stale comments or read status`, async () => {
+    let finish!: () => void;
+    const delayed = new Promise<void>(resolve => { finish = resolve; });
+    const hydrated: string[] = [];
+    const read: boolean[] = [];
+    let calls = 0;
+    const sync = createCommentSyncController<string>({
+      async sync() {
+        if (++calls === 1) await delayed;
+        return { epoch: "live", buckets: [
+          { agentId: "a", revision: calls, comments: [calls === 1 ? "stale" : "fresh"], deleted: [] },
+        ] };
+      },
+      hasPendingSaves: () => false,
+      hydrate(_agentId, comments) { hydrated.push(...comments); },
+      onRead(_agentId, success) { read.push(success); },
+    });
+    sync.addAgent("a");
+    const result = sync.refresh();
+    if (transition === "remount") {
+      sync.removeAgent("a");
+      sync.addAgent("a");
+      void sync.refresh();
+    } else if (transition === "resume") {
+      sync.setActive(false);
+      sync.setActive(true);
+    } else {
+      sync.notifySaveSettled("a");
+    }
+    finish();
+    await result;
+    sync.stop();
+    assert.equal(calls, 2);
+    assert.deepEqual(hydrated, ["fresh"]);
+    assert.deepEqual(read, [true]);
+  });
+}
+
+test("a late failure from a closed conversation leaves the new one loading", async () => {
+  let fail!: (e: Error) => void;
+  const delayed = new Promise<never>((_, reject) => { fail = reject; });
+  const read: boolean[] = [];
+  let calls = 0;
+  const sync = createCommentSyncController({
+    async sync() { return ++calls === 1 ? delayed : { epoch: "live", buckets: [] }; },
+    hasPendingSaves: () => false,
+    hydrate() {},
+    onRead(_agentId, success) { read.push(success); },
+  });
+  sync.addAgent("a");
+  const result = sync.refresh();
+  sync.removeAgent("a");
+  sync.addAgent("a");
+  void sync.refresh();
+  fail(new Error("previous connection closed"));
+  await result;
+  sync.stop();
+  assert.deepEqual(read, [true]);
+});

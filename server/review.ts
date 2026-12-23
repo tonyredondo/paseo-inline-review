@@ -4,10 +4,13 @@ import { open, readFile, mkdir, rename, unlink, writeFile } from "node:fs/promis
 import type { Stats } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { RpcInput } from "@getpaseo/plugin";
+import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
   FILE_TRANSFER_CHUNK_BYTES,
   compareReviewCommentVersions,
+  downloadInfoRpc,
+  downloadChunkRpc,
   loadCommentsRpc,
   localImagePreviewRpc,
   MAX_DOWNLOAD_BYTES,
@@ -16,6 +19,7 @@ import {
   saveCommentsRpc,
   saveCommentDeltaRpc,
   syncCommentsRpc,
+  type CommentChange,
   type ReviewComment,
 } from "../shared/review.ts";
 import { imagePreviewService } from "./image-preview.ts";
@@ -31,48 +35,57 @@ const dataPath = path.join(
   "comments.json",
 );
 
-let cache: { agents: StoredAgents; deleted: Tombstones } | null = null;
-let loadPromise: Promise<{ agents: StoredAgents; deleted: Tombstones }> | null = null;
+type Store = { agents: StoredAgents; deleted: Tombstones };
+let cache: Store | null = null;
+let loadPromise: Promise<Store> | null = null;
 let writeChain: Promise<void> = Promise.resolve();
 const syncEpoch = randomUUID();
 const agentRevisions = new Map<string, number>();
 
-async function load(): Promise<{ agents: StoredAgents; deleted: Tombstones }> {
+function validateComments(agentId: string, comments: unknown[]): ReviewComment[] {
+  return comments.map(value => {
+    const comment = reviewCommentSchema.parse(value);
+    if (comment.agentId !== agentId) throw new Error("Review comments must belong to the requested agent.");
+    return comment;
+  });
+}
+
+async function load(): Promise<Store> {
   if (cache) return cache;
   if (loadPromise) return loadPromise;
   loadPromise = (async () => {
     try {
       const parsed = JSON.parse(await readFile(dataPath, "utf8")) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("comment store root must be an object");
-    }
-    const record = parsed as { agents?: unknown; deleted?: unknown };
-    const agents: StoredAgents = {};
-    const deleted: Tombstones = {};
-    if (record.agents !== undefined) {
-      if (!record.agents || typeof record.agents !== "object" || Array.isArray(record.agents)) {
-        throw new Error("comment store agents must be an object");
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("comment store root must be an object");
       }
-      for (const [agentId, value] of Object.entries(record.agents)) {
-        if (!Array.isArray(value)) throw new Error(`comments for ${agentId} must be an array`);
-        agents[agentId] = value.map((comment) => reviewCommentSchema.parse(comment));
-      }
-    }
-    if (record.deleted !== undefined) {
-      if (!record.deleted || typeof record.deleted !== "object" || Array.isArray(record.deleted)) {
-        throw new Error("comment store tombstones must be an object");
-      }
-      for (const [agentId, value] of Object.entries(record.deleted)) {
-        if (!Array.isArray(value) || value.some((id) => typeof id !== "string")) {
-          throw new Error(`tombstones for ${agentId} must be a string array`);
+      const record = parsed as { agents?: unknown; deleted?: unknown };
+      const agents: StoredAgents = Object.create(null);
+      const deleted: Tombstones = Object.create(null);
+      if (record.agents !== undefined) {
+        if (!record.agents || typeof record.agents !== "object" || Array.isArray(record.agents)) {
+          throw new Error("comment store agents must be an object");
         }
-        deleted[agentId] = value;
+        for (const [agentId, value] of Object.entries(record.agents)) {
+          if (!Array.isArray(value)) throw new Error(`comments for ${agentId} must be an array`);
+          agents[agentId] = validateComments(agentId, value);
+        }
       }
-    }
+      if (record.deleted !== undefined) {
+        if (!record.deleted || typeof record.deleted !== "object" || Array.isArray(record.deleted)) {
+          throw new Error("comment store tombstones must be an object");
+        }
+        for (const [agentId, value] of Object.entries(record.deleted)) {
+          if (!Array.isArray(value) || value.some((id) => typeof id !== "string")) {
+            throw new Error(`tombstones for ${agentId} must be a string array`);
+          }
+          deleted[agentId] = value;
+        }
+      }
       cache = { agents, deleted };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        cache = { agents: {}, deleted: {} };
+        cache = { agents: Object.create(null), deleted: Object.create(null) };
       } else {
         throw new Error(`Could not load inline-review comments from ${dataPath}`, { cause: error });
       }
@@ -86,41 +99,83 @@ async function load(): Promise<{ agents: StoredAgents; deleted: Tombstones }> {
   }
 }
 
-function persist(): Promise<void> {
-  const operation = writeChain.catch(() => {}).then(async () => {
-    await mkdir(path.dirname(dataPath), { recursive: true });
-    // Atomic replace: a crash mid-write must not truncate the store.
-    const tmp = `${dataPath}.tmp`;
-    try {
-      await writeFile(tmp, JSON.stringify(await load(), null, 2));
-      await rename(tmp, dataPath);
-    } catch (error) {
-      await unlink(tmp).catch(() => {});
-      throw error;
-    }
-  });
-  writeChain = operation;
-  return operation;
+async function persist(store: Store): Promise<void> {
+  await mkdir(path.dirname(dataPath), { recursive: true });
+  const tmp = `${dataPath}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tmp, JSON.stringify(store, null, 2));
+    await rename(tmp, dataPath);
+  } catch (error) {
+    await unlink(tmp).catch(() => {});
+    throw error;
+  }
+}
+
+type Subscriber = Pick<PluginSubscriptionContext<CommentChange>, "push" | "signal">;
+const subscribers = new Set<Subscriber>();
+
+function pendingCount(comments: ReviewComment[]): number {
+  return comments.reduce((total, comment) => total + Number(comment.status === "pending"), 0);
+}
+
+function pendingSnapshot(store: Store) {
+  return Object.entries(store.agents)
+    .map(([agentId, comments]) => ({ agentId, count: pendingCount(comments) }))
+    .filter(({ count }) => count > 0);
+}
+
+export async function subscribeComments(_input: unknown, context: Subscriber) {
+  await load();
+  // Read the latest committed store and subscribe in one synchronous step.
+  const pending = pendingSnapshot(cache!);
+  const release = () => { subscribers.delete(context); };
+  if (context.signal.aborted) return release;
+  subscribers.add(context);
+  try {
+    await context.push({ type: "snapshot", pending });
+    return release;
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+function publishChange(agentId: string, comments: ReviewComment[]): void {
+  const count = pendingCount(comments);
+  for (const subscriber of subscribers) {
+    if (subscriber.signal.aborted) continue;
+    void notify(subscriber, { type: "changed", agentId, count });
+  }
+}
+
+async function notify(subscriber: Subscriber, change: CommentChange): Promise<void> {
+  try {
+    await subscriber.push(change);
+  } catch {
+    // Transport failures after the commit cannot invalidate the writer's receipt.
+    subscribers.delete(subscriber);
+  }
 }
 
 export async function getAgentComments(agentId: string): Promise<ReviewComment[]> {
   return (await load()).agents[agentId] ?? [];
 }
 
-/** Keeps tombstones bounded: deletions are repair metadata, not history. */
-const MAX_TOMBSTONES_PER_AGENT = 200;
-
-function pruneTombstones(ids: string[]): string[] {
-  return ids.length <= MAX_TOMBSTONES_PER_AGENT ? ids : ids.slice(-MAX_TOMBSTONES_PER_AGENT);
+// Serialize the entire read/merge/write transaction. A failed replacement leaves
+// both the previous cache and the revision visible to readers and retries.
+function setAgentComments(agentId: string, comments: ReviewComment[], deleted: string[] = []) {
+  const operation = writeChain.then(() => commitAgentComments(agentId, comments, deleted));
+  writeChain = operation.catch(() => {});
+  return operation;
 }
 
-async function setAgentComments(
-  agentId: string,
-  comments: ReviewComment[],
-  deleted: string[] = [],
-): Promise<boolean> {
-  const validated = comments.map((comment) => reviewCommentSchema.parse(comment));
-  const store = await load();
+async function commitAgentComments(agentId: string, comments: ReviewComment[], deleted: string[]) {
+  const validated = validateComments(agentId, comments);
+  const current = await load();
+  const store: Store = {
+    agents: Object.assign(Object.create(null), current.agents),
+    deleted: Object.assign(Object.create(null), current.deleted),
+  };
   const before = JSON.stringify({
     comments: store.agents[agentId] ?? [],
     deleted: store.deleted[agentId] ?? [],
@@ -129,7 +184,8 @@ async function setAgentComments(
   // tombstone wins over any comment body.
   const tombstones = new Set(store.deleted[agentId] ?? []);
   for (const id of deleted) tombstones.add(id);
-  store.deleted[agentId] = pruneTombstones([...tombstones]);
+  // An offline client can replay any deleted ID, including those in a large clear.
+  store.deleted[agentId] = [...tombstones];
   // Merge instead of replace: a stale device that failed to hydrate would
   // otherwise push an empty list and wipe comments another device still has.
   // Deletions are always explicit through tombstones, never implicit by
@@ -151,10 +207,11 @@ async function setAgentComments(
     comments: store.agents[agentId] ?? [],
     deleted: store.deleted[agentId] ?? [],
   });
-  if (before === after) return false;
-  agentRevisions.set(agentId, (agentRevisions.get(agentId) ?? 0) + 1);
-  await persist();
-  return true;
+  if (before === after) return;
+  await persist(store);
+  cache = store;
+  agentRevisions.set(agentId, agentRevision(agentId, current) + 1);
+  publishChange(agentId, alive);
 }
 
 export async function loadComments(
@@ -178,7 +235,7 @@ export async function saveCommentDelta(
   return { ok: true };
 }
 
-function agentRevision(agentId: string, store: { agents: StoredAgents; deleted: Tombstones }): number {
+function agentRevision(agentId: string, store: Store): number {
   const existing = agentRevisions.get(agentId);
   if (existing !== undefined) return existing;
   const initial = (store.agents[agentId]?.length ?? 0) > 0 || (store.deleted[agentId]?.length ?? 0) > 0 ? 1 : 0;
@@ -189,11 +246,10 @@ function agentRevision(agentId: string, store: { agents: StoredAgents; deleted: 
 /** Returns only buckets whose opaque server revision differs from the client. */
 export async function syncComments(
   input: RpcInput<typeof syncCommentsRpc>,
-): Promise<{
-  epoch: string;
-  buckets: Array<{ agentId: string; revision: number; comments: ReviewComment[]; deleted: string[] }>;
-}> {
-  const store = await load();
+): Promise<RpcOutput<typeof syncCommentsRpc>> {
+  await load();
+  // Keep the comment data and its revision from the same commit.
+  const store = cache!;
   const epochChanged = input.epoch !== syncEpoch;
   const buckets = input.agents.flatMap(({ agentId, revision: knownRevision }) => {
     const revision = agentRevision(agentId, store);
@@ -205,7 +261,7 @@ export async function syncComments(
       deleted: store.deleted[agentId] ?? [],
     }];
   });
-  return { epoch: syncEpoch, buckets };
+  return { epoch: syncEpoch, buckets, ...(input.includePending ? { pending: pendingSnapshot(store) } : {}) };
 }
 
 export async function localImagePreview(
@@ -233,7 +289,6 @@ export async function openLocalFile(
   binary?: boolean;
   base64?: string;
   mimeType?: string;
-  done?: boolean;
   fileVersion?: string;
   unchanged?: boolean;
 }> {
@@ -247,14 +302,7 @@ export async function openLocalFile(
   if (input.mode === "image") {
     return readLocalImage(absolutePath, input.optimizeImage, input.imageMaxBytes, input.fileVersion);
   }
-  if (input.mode === "download") {
-    return downloadLocalFile(
-      absolutePath,
-      input.offset ?? 0,
-      input.length ?? FILE_TRANSFER_CHUNK_BYTES,
-      input.fileVersion,
-    );
-  }
+  if (input.mode !== "open") return { ok: false, error: "Unknown file action" };
   const command =
     process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
   const args =
@@ -274,11 +322,14 @@ function expandHome(filePath: string): string | null {
   if (trimmed.startsWith("~/") || trimmed === "~") {
     return path.join(os.homedir(), trimmed.slice(1));
   }
-  if (trimmed.startsWith("~\\")) {
+  if (process.platform === "win32" && trimmed.startsWith("~\\")) {
     return path.join(os.homedir(), trimmed.slice(2));
   }
-  if (path.isAbsolute(trimmed) || /^[A-Za-z]:[\\/]/.test(trimmed)) return trimmed;
-  return null;
+  // A drive path is relative on POSIX. A single leading slash on Windows
+  // would silently select the daemon process's current drive.
+  if (!path.isAbsolute(trimmed)) return null;
+  if (process.platform === "win32" && !/^(?:[A-Za-z]:|[\\/]{2})/.test(trimmed)) return null;
+  return trimmed;
 }
 
 function imageMimeType(buffer: Buffer): string | null {
@@ -436,69 +487,51 @@ async function readLocalFile(absolutePath: string, imageMetadataOnly = false): P
   }
 }
 
-/**
- * Download hard cap (client chunks its own reads; this is a safety rail
- * against absurd sizes, not the transfer mechanism).
- */
-/** Reads and returns one independently decoded file chunk. */
-async function downloadLocalFile(
-  absolutePath: string,
-  offset: number,
-  length: number,
-  expectedVersion?: string,
-): Promise<{
-  ok: boolean;
-  error?: string;
-  base64?: string;
-  done?: boolean;
-  truncated?: boolean;
-  size?: number;
-  fileVersion?: string;
-}> {
-  let handle: Awaited<ReturnType<typeof open>> | null = null;
+async function openDownload(filePath: string) {
+  const resolved = expandHome(filePath);
+  if (!resolved) throw new Error("The file path must be absolute.");
+  return open(resolved, "r");
+}
+
+function downloadMetadata(stats: Stats) {
+  if (!stats.isFile()) throw new Error("Path is not a regular file");
+  if (stats.size > MAX_DOWNLOAD_BYTES) throw new Error("File exceeds the download cap");
+  return { size: stats.size, fileVersion: fileVersion(stats) };
+}
+
+export async function downloadInfo(input: RpcInput<typeof downloadInfoRpc>) {
+  const handle = await openDownload(input.path);
   try {
-    if (length > FILE_TRANSFER_CHUNK_BYTES) {
-      return { ok: false, error: "Requested file chunk exceeds the 5 MB limit" };
-    }
-    handle = await open(absolutePath, "r");
-    const stats = await handle.stat();
-    if (!stats.isFile()) return { ok: false, error: "Path is not a regular file" };
-    const size = stats.size;
-    const currentVersion = fileVersion(stats);
-    if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
-      return { ok: false, error: "The file changed during download" };
-    }
-    if (size > MAX_DOWNLOAD_BYTES) {
-      return { ok: false, error: `File is larger than the ${Math.round(MAX_DOWNLOAD_BYTES / (1024 * 1024))} MB download cap` };
-    }
-    const start = Math.min(offset, size);
-    const end = Math.min(start + length, size);
-    if (start >= end) {
-      return { ok: true, base64: "", done: true, size, fileVersion: currentVersion };
-    }
-    const byteCount = end - start;
-    const buffer = Buffer.alloc(byteCount);
-    let bytesRead = 0;
-    while (bytesRead < byteCount) {
-      const result = await handle.read(buffer, bytesRead, byteCount - bytesRead, start + bytesRead);
-      if (result.bytesRead === 0) break;
-      bytesRead += result.bytesRead;
-    }
-    const finalVersion = fileVersion(await handle.stat());
-    if (finalVersion !== currentVersion) {
-      return { ok: false, error: "The file changed during download" };
-    }
-    return {
-      ok: true,
-      base64: buffer.subarray(0, bytesRead).toString("base64"),
-      done: start + bytesRead >= size || bytesRead < byteCount,
-      size,
-      fileVersion: currentVersion,
-    };
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    return downloadMetadata(await handle.stat());
   } finally {
-    await handle?.close().catch(() => {});
+    await handle.close();
+  }
+}
+
+export async function downloadChunk(input: RpcInput<typeof downloadChunkRpc>): Promise<Uint8Array> {
+  const { offset, length } = input;
+  if (!Number.isSafeInteger(offset) || offset < 0 ||
+      !Number.isSafeInteger(length) || length < 1 || length > FILE_TRANSFER_CHUNK_BYTES) {
+    throw new Error("Invalid download range");
+  }
+  const handle = await openDownload(input.path);
+  try {
+    const source = downloadMetadata(await handle.stat());
+    if (source.fileVersion !== input.fileVersion) throw new Error("The file changed during download");
+    if (offset + length > source.size) throw new Error("Invalid download range");
+    const bytes = new Uint8Array(length);
+    let read = 0;
+    while (read < length) {
+      const result = await handle.read(bytes, read, length - read, offset + read);
+      if (!result.bytesRead) throw new Error("Incomplete download chunk");
+      read += result.bytesRead;
+    }
+    if (fileVersion(await handle.stat()) !== source.fileVersion) {
+      throw new Error("The file changed during download");
+    }
+    return bytes;
+  } finally {
+    await handle.close();
   }
 }
 

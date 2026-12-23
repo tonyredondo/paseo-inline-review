@@ -59,6 +59,19 @@ test("structured blocks preserve precise kind and streamed prefixes without matc
   assert.equal(locateReviewTarget("## Title\n\n## Title", { ...target, path: [99] }), null);
 });
 
+test("review quotes identify embedded images by position and label, and keep normal file locations", () => {
+  const quote = (url: string) => {
+    const target = imageReviewTarget({ type: "image", alt: "Chart", url }, [0], 1);
+    const comment = reviewCommentSchema.parse({
+      agentId: "a", messageId: "m", paragraphIndex: 0, paragraphText: `![Chart](${url})`,
+      id: "image", text: "Check the axis", target, createdAt: "2026-10-01", status: "pending",
+    });
+    return parseReviewMessage(formatReview([comment])).entries[0].quote;
+  };
+  assert.equal(quote("data:image/png;base64,ABCD0123456789"), "Image 2 · Chart");
+  assert.equal(quote("file:///demo/report.png"), "Image 2 · Chart: file:///demo/report.png");
+});
+
 test("general response comments are first and round-trip with targeted and legacy comments", () => {
   const base = { agentId: "a", messageId: "m", paragraphIndex: 0, paragraphText: table, text: "Check this", createdAt: "2026-10-01", status: "pending" };
   const specific = reviewCommentSchema.parse({ ...base, id: "cell", target: cell });
@@ -83,8 +96,8 @@ test("target identity survives store persistence, streaming relocation and devic
     const second = addComment({ agentId, messageId: null, sourceKey: "source", paragraphIndex: 0, paragraphText: table, target: tableCellReviewTarget(parsedTable, [0], 0, 1), text: "Same text" });
     assert.notEqual(first.id, second.id);
     const response = addComment({ agentId, messageId: null, sourceKey: "source", paragraphIndex: -1, paragraphText: "Response", target: { kind: "response" }, text: "General" });
-    relocateComment(first.id, "message", 1, undefined, { ...cell, path: [1] });
-    relocateComment(response.id, "message", -1, undefined, response.target);
+    relocateComment(first, "message", 1, undefined, { ...cell, path: [1] });
+    relocateComment(response, "message", -1, undefined, response.target);
     await persistAgentNow(agentId);
     assert.equal(saved.length, 3);
     hydrate(agentId, saved.map(comment => reviewCommentSchema.parse(JSON.parse(JSON.stringify(comment)))));

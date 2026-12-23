@@ -1,8 +1,10 @@
+import { useReviewTranslation } from "./translations";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { useAgent, useRpc } from "@getpaseo/plugin/client";
 import { useLayoutEffect, useRef, useState } from "react";
 import { localImagePreviewRpc, userImagesRpc, type UserImageResult } from "../shared/review";
 import { createDesktopUserImages } from "./desktop-user-images";
+import { outgoingColors } from "./colors";
 import { ImageGallery } from "./image-gallery";
 import {
   configureHostCardLease,
@@ -42,6 +44,7 @@ export function HostCardController({
   anchorRef?: HostCardAnchorRef;
   agentId: string;
 }) {
+  const t = useReviewTranslation();
   const load = useRpc(userImagesRpc);
   const loadPreview = useRpc(localImagePreviewRpc);
   const provider = useAgent(agentId, agent => agent?.provider ?? null);
@@ -52,25 +55,30 @@ export function HostCardController({
 
   useLayoutEffect(() => {
     const root = timelineRootFor(anchorRef?.current);
-    const media = layout.platform === "web" && provider === "codex" ? createDesktopUserImages({
-      hostId: host.id, agentId, load, loadPreview, open: (images, index) => setOpened({ images, index }), border: theme.colors.border, surface: theme.colors.surface0,
+    const media = layout.platform === "web" ? createDesktopUserImages({
+      hostId: host.id, agentId, load: provider === "codex" ? load : null, loadPreview,
+      labels: {
+        open: t("openAttachment"), openAt: index => t("openAttachmentAt", { index }),
+        alt: t("attachment"), gallery: t("viewGallery"),
+      },
+      open: (images, index) => setOpened({ images, index }), border: theme.colors.border, surface: theme.colors.surface0,
     }) : null;
     const owner = registerWideFrameOwner(root, host.id, (active) => {
       media?.setRoot(active ? timelineRootFor(anchorRef?.current) : null);
       if (!active) return;
       const value = current.current;
       if (value.layout.platform !== "web") return;
+      const { ink, background, muted } = outgoingColors(value.theme.colors);
       configureHostCardLease(
         hostCardLease,
         value.host.id,
         {
-          accent: value.theme.colors.accent ?? value.theme.colors.foreground,
-          raised: value.theme.colors.surface2,
-          border: value.theme.colors.border,
+          accent: ink, raised: background, border: value.theme.colors.border, muted,
+          label: t("you"), small: value.theme.fontSize?.sm,
         },
         anchorRef,
       );
-    });
+    }, undefined, { lease: hostCardLease, agentId });
     const unsubscribeAnchor = anchorRef?.subscribe?.((anchor) => {
       owner.setRoot(timelineRootFor(anchor));
     });
@@ -81,7 +89,7 @@ export function HostCardController({
       owner.release();
       media?.dispose();
     };
-  }, [anchorRef, hostCardLease, provider, agentId, host.id, load, loadPreview, layout.platform]);
+  }, [anchorRef, hostCardLease, provider, agentId, host.id, load, loadPreview, layout.platform, t]);
 
   // Theme updates do not change the registered candidate. Ask
   // the registry to reapply the elected owner's latest snapshot instead.
@@ -90,9 +98,9 @@ export function HostCardController({
   }, [
     host.id,
     layout.platform,
-    theme.colors.accent,
-    theme.colors.foreground,
-    theme.colors.surface2,
+    theme.colors.surface1,
+    theme.colors.foregroundMuted,
+    theme.fontSize?.sm,
     theme.colors.border,
   ]);
 

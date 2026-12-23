@@ -16,6 +16,7 @@ const hostModules: Record<string, string> = {
     export const useRef = current => __hooks.current ? __hooks.current.memo(() => ({ current }), []) : ({ current });
     export const useState = initial => __hooks.current ? __hooks.current.state(initial) : [typeof initial === "function" ? initial() : initial, () => {}];
     export const useEffect = (effect, deps) => __hooks.current?.effect(effect, deps);
+    export const useLayoutEffect = useEffect;
     export const useCallback = fn => fn, useSyncExternalStore = (_subscribe, snapshot) => snapshot();
   `,
   "react/jsx-runtime": `
@@ -31,14 +32,14 @@ const hostModules: Record<string, string> = {
     export const StyleSheet = { hairlineWidth: 1, create: value => value };
     export const Linking = { openURL: () => {} };
   `,
-  "@getpaseo/plugin": "export const defineRpc = contract => contract;",
-  "@getpaseo/plugin/client": "export const useRpc = contract => __hooks.rpc(contract.name), usePaseo = () => null;",
-  "@getpaseo/plugin/client/react-native": "export const copyText = () => {}; export const Icon = 'Icon', TextInput = 'TextInput', useToast = () => __hooks.toast; export const FlatList = props => props.data.slice(0, props.initialNumToRender).map((item, index) => props.renderItem({ item, index }));",
+  "@getpaseo/plugin": "export const defineRpc = v=>v, defineSettings=v=>v, defineSubscription=v=>v;",
+  "@getpaseo/plugin/client": "export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null, useTabState=()=>[], defineTranslations=v=>v, useTranslation=({resources})=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources[__hooks.locale][key]??resources[__hooks.locale][key+(args.count===1?'_one':'_other')])}); export const useRpc = contract => __hooks.rpc(contract.name), usePaseo = () => __hooks.paseo, useAgent=()=>null, useSettings=()=>({status:\"ready\",values:{}});",
+  "@getpaseo/plugin/client/ui": "export const ScrollView='ScrollView', Loading='Loading', SettingsRow='SettingsRow', SettingsSection='SettingsSection', SettingsSwitch='SettingsSwitch', Shortcut='Shortcut', Markdown='Markdown'; export const copyText = () => {}; export const Modal='Modal', Icon = 'Icon', TextInput = 'TextInput', useToast = () => __hooks.toast; export const FlatList = props => props.data.slice(0, props.initialNumToRender).map((item, index) => props.renderItem({ item, index }));",
 };
 
 const bundle = await build({
   stdin: {
-    contents: 'export { MarkdownText } from "./client/markdown"; export { ImageGallery } from "./client/image-gallery"; export { PanelFilePreview } from "./client/panel"; export { ZoomableImage } from "./client/image-zoom"; export { disposeImagePreviews } from "./client/image-preview-store";',
+    contents: 'export { FileCodeBlock, MarkdownText } from "./client/markdown"; export { ImageGallery } from "./client/image-gallery"; export { PanelFilePreview } from "./client/panel"; export { ZoomableImage } from "./client/image-zoom"; export { disposeImagePreviews } from "./client/image-preview-store";',
     resolveDir: process.cwd(),
     loader: "tsx",
   },
@@ -64,10 +65,12 @@ const bundle = await build({
   }],
 });
 type Component = (props: Record<string, unknown>) => unknown;
-const module = { exports: {} as { MarkdownText: Component; ImageGallery: Component; PanelFilePreview: Component; ZoomableImage: Component; disposeImagePreviews(): void } };
+const module = { exports: {} as { MarkdownText: Component; FileCodeBlock: Component; ImageGallery: Component; PanelFilePreview: Component; ZoomableImage: Component; disposeImagePreviews(): void } };
 const openedUrls: string[] = [];
 const keys = new Set<(event: Record<string, unknown>) => void>();
 const hooks = {
+  paseo: {},
+  locale: "en",
   toast: { show: (message: string) => notices.push(message), error: (message: string) => errors.push(message) },
   filePicker: async (_options: { suggestedName: string }): Promise<unknown> => { throw new Error("Unexpected download picker"); },
   platform: { OS: "web" },
@@ -79,7 +82,9 @@ const hooks = {
 };
 const notices: string[] = [], errors: string[] = [];
 runInNewContext(`(function(module, exports) {\n${bundle.outputFiles[0].text}\n})(module, exports);`, {
-  module, exports: module.exports, setTimeout, clearTimeout, URL, Error, atob,
+  module, exports: module.exports, URL, Error, atob,
+  setTimeout: (callback: () => void, delay: number) => setTimeout(callback, delay),
+  clearTimeout: (timer: ReturnType<typeof setTimeout>) => clearTimeout(timer),
   showSaveFilePicker: (options: { suggestedName: string }) => hooks.filePicker(options),
   __hooks: hooks,
   addEventListener: (_name: string, listener: (event: Record<string, unknown>) => void) => keys.add(listener),
@@ -164,6 +169,13 @@ test("compact grouped remote images keep explicit loading controls", () => {
   assert.equal(output.elements.filter((element) => element.type === "Pressable" && /^Show image /.test(String(element.props.accessibilityLabel))).length, 3);
 });
 
+test("compact preview and image link actions have full touch targets", () => {
+  const { elements } = render(`[${markdown[0]}](https://example.com/gallery)`, { compact: true });
+  const targets = elements.filter(element => element.type === "Pressable" &&
+    ["Load image previews", "Open image link"].includes(String(element.props.accessibilityLabel)));
+  assert.deepEqual(targets.map(element => (element.props.style as { minHeight?: number }).minHeight), [44, 44]);
+});
+
 test("single images and reference links surrounding images still render", () => {
   assert.deepEqual(render(markdown[0]).images, [urls[0]]);
   const output = render(`${markdown[0]}[reference][two]${markdown[1]}`, {
@@ -171,6 +183,12 @@ test("single images and reference links surrounding images still render", () => 
   });
   assert.deepEqual(output.images, urls.slice(0, 2));
   assert.match(output.text, /reference/);
+});
+
+test("standalone Markdown previews resolve image and link references from the file", () => {
+  const output = render("![One][photo]\n\nRead [guide].\n\n[photo]: </demo/One photo.jpg>\n[guide]: /demo/guide.md");
+  assert.deepEqual(output.images, ["/demo/One photo.jpg"]);
+  assert.match(output.text, /Read guide/);
 });
 
 test("table cells and structured text expose precise comment targets on native and web", () => {
@@ -220,6 +238,17 @@ test("image comment buttons identify the selected image and distinct gallery run
   assert.equal(output.elements.filter(element => element.props.accessibilityLabel === "Comment on image").length, 2);
 });
 
+test("embedded image captions and button labels never contain the encoded image", () => {
+  const uri = "data:image/png;base64,ABCD0123456789";
+  for (const alt of ["", "Image", "Receipt"]) {
+    const output = render(`![${alt}](${uri})`);
+    const labels = output.elements.map(element => element.props.accessibilityLabel);
+    assert.ok(output.images.includes(uri));
+    assert.ok(labels.includes(alt || "Image"));
+    assert.doesNotMatch(labels.join(" "), /base64|ABCD0123456789/);
+  }
+});
+
 test("generated hash and UUID filenames use a concise label without hiding descriptive alt text", () => {
   for (const name of ["63f90dd19679348dc002f2b73b0e3f385b906b02e1947323b56e954c38b2406e.png", "AEAC0436-098C-4469-B1FF-9DF5D44530C9.jpg"]) {
     for (const alt of ["Image", name]) {
@@ -230,6 +259,29 @@ test("generated hash and UUID filenames use a concise label without hiding descr
     }
     assert.match(render(`![Home screen](/tmp/${name})`).text, /Home screen/);
   }
+});
+
+test("gallery labels for generated image names follow the host language", () => {
+  hooks.locale = "es";
+  try {
+    const output = render("![Image](/demo/AEAC0436-098C-4469-B1FF-9DF5D44530C9.jpg)");
+    assert.ok(output.elements.some(el => el.props.accessibilityLabel === "Imagen"));
+    assert.match(output.text, /Imagen/);
+  } finally { hooks.locale = "en"; }
+});
+
+test("gallery captions decode fallback filenames once without touching paths or custom alt text", () => {
+  for (const [url, label] of [
+    ["file:///demo/Gu%C3%ADa%20(2).jpg", "Guía (2).jpg"],
+    ["/demo/Planet%20%232.jpg", "Planet #2.jpg"],
+    ["/demo/100%.png", "100%.png"],
+    ["/demo/100%2520.png", "100%20.png"],
+  ]) {
+    const output = render(`![Image](${url})`);
+    assert.ok(output.elements.some(el => el.props.accessibilityLabel === label), output.text);
+    assert.ok(output.images.includes(url));
+  }
+  assert.match(render("![Use %23](/demo/Planet%20%232.jpg)").text, /Use %23/);
 });
 
 test("long filenames keep their extension and full accessible name in desktop and compact captions", () => {
@@ -403,13 +455,14 @@ test("expanded galleries download the selected original in bounded chunks while 
   for (const compact of [true, false]) {
     hooks.platform.OS = "web";
     const fixture = new GalleryFixture(compact);
-    const writes: number[] = [];
+    const writes: Uint8Array[] = [];
+    const chunkSize = compact ? COMPACT_FILE_TRANSFER_CHUNK_BYTES : DESKTOP_FILE_TRANSFER_CHUNK_BYTES;
     let picks = 0, finish: () => void = () => {};
     hooks.filePicker = async ({ suggestedName }) => {
       picks += 1;
       assert.equal(suggestedName, "two.png");
       return { createWritable: async () => ({
-        write: async (bytes: Uint8Array) => { writes.push(...bytes); },
+        write: async (bytes: Uint8Array) => { writes.push(bytes); },
         close: () => new Promise<void>(resolve => { finish = resolve; }),
         abort: async () => { assert.fail("Successful downloads must close the destination"); },
       }) };
@@ -425,28 +478,35 @@ test("expanded galleries download the selected original in bounded chunks while 
       (button.props.onPress as () => void)();
       await fixture.settle();
       assert.equal(picks, 1, "double clicks do not open a second picker");
-      const first = fixture.requests[1];
-      assert.equal(first.input.mode, "download");
+      const info = fixture.requests[1];
+      assert.deepEqual({ ...info.input }, { path: "/tmp/two.png" });
+      info.resolve({ size: 2 * chunkSize, fileVersion: "v1" });
+      await fixture.settle();
+      const first = fixture.requests[2];
       assert.equal(first.path, "/tmp/two.png");
       assert.equal(first.input.offset, 0);
-      assert.equal(first.input.length, compact ? COMPACT_FILE_TRANSFER_CHUNK_BYTES : DESKTOP_FILE_TRANSFER_CHUNK_BYTES);
+      assert.equal(first.input.length, chunkSize);
       fixture.press("Next image"); fixture.press("Close image viewer");
-      first.resolve({ ok: true, base64: "YWJj", size: 6, fileVersion: "v1", done: false });
+      const a = new Uint8Array(chunkSize).fill(1);
+      first.resolve(a);
       await fixture.settle();
-      const second = fixture.requests[3];
+      const second = fixture.requests[4];
       assert.equal(second.path, "/tmp/two.png", "navigation never replaces an in-flight download source");
-      assert.equal(second.input.offset, 3);
+      assert.equal(second.input.offset, chunkSize);
       assert.equal(second.input.fileVersion, "v1");
-      assert.equal(second.input.length, first.input.length);
+      assert.equal(second.input.length, chunkSize);
       fixture.press("Enlarge image");
       assert.match(visibleText(fixture.tree), /50%/);
-      second.resolve({ ok: true, base64: "ZGVm", size: 6, fileVersion: "v1", done: true });
+      const b = new Uint8Array(chunkSize).fill(2);
+      second.resolve(b);
       await fixture.settle();
-      assert.deepEqual(writes, [...Buffer.from("abcdef")]);
+      assert.equal(writes.length, 2);
+      assert.equal(writes[0], a);
+      assert.equal(writes[1], b);
       assert.equal(descendants(fixture.tree).find(element => element.props.accessibilityLabel === "Download original image")?.props.disabled, true, "remain locked until the destination closes");
       finish(); await fixture.settle();
       assert.equal(descendants(fixture.tree).find(element => element.props.accessibilityLabel === "Download original image")?.props.disabled, false);
-      assert.match(notices[noticeCount], /Downloaded two \(6 B\)/);
+      assert.equal(notices[noticeCount], compact ? "Downloaded two (1.5 MB)." : "Downloaded two (4.0 MB).");
     } finally { fixture.dispose(); }
   }
 });
@@ -469,8 +529,8 @@ test("gallery picker cancellation and transfer errors restore the download contr
       hooks.filePicker = async () => ({ createWritable: async () => ({ write: async () => {}, close: async () => {} }) });
       fixture.press("Download original image"); await fixture.settle();
       const retry = fixture.requests.at(-1)!;
-      assert.equal(retry.input.mode, "download");
-      retry.resolve({ ok: true, base64: "", size: 0, fileVersion: "v1", done: true });
+      assert.equal(retry.path, "/tmp/one.png");
+      retry.resolve({ size: 0, fileVersion: "v1" });
       await fixture.settle();
       assert.equal(descendants(fixture.tree).find(element => element.props.accessibilityLabel === "Download original image")?.props.disabled, false);
     } finally { fixture.dispose(); }
@@ -507,6 +567,110 @@ test("gallery downloads match file-preview support and require a local target", 
   hooks.platform.OS = "web";
 });
 
+test("the viewer moves its controls to the sides on short screens without losing the selection", async () => {
+  const fixture = new GalleryFixture(true);
+  try {
+    fixture.press("Next image");
+    fixture.press("Enlarge image");
+    fixture.requests[0].resolve({ ok: true, mimeType: "image/png", base64: "PHOTO" });
+    await fixture.settle();
+    for (const [width, height, side] of [
+      [320, 568, false], [320, 300, true], [360, 280, true], [360, 360, true],
+      [379, 300, true], [380, 300, true], [568, 320, true], [844, 390, true], [390, 844, false],
+    ] as const) {
+      const screen = descendants(fixture.tree).find(element => element.type === "SafeAreaView")!;
+      assert.equal(typeof screen.props.onLayout, "function");
+      (screen.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width, height } } });
+      fixture.render();
+      const strip = descendants(fixture.tree).find(element => element.props.renderItem)!;
+      assert.equal(strip.props.horizontal, !side);
+      const layout = (strip.props.getItemLayout as (rows: null, index: number) => { length: number; offset: number })(null, 2);
+      assert.equal(layout.length, side ? 66 : 84);
+      assert.equal(layout.offset, layout.length * 2);
+      const photo = descendants(fixture.fullTree).find(element => element.type === module.exports.ZoomableImage)!;
+      assert.equal(photo.props.sideControlWidth, side ? (width < 380 ? 58 : 76) : undefined);
+      if (side) assert.equal((strip.props.style as { width: number }).width, photo.props.sideControlWidth);
+      assert.match(visibleText(fixture.tree), /2 \/ 3/);
+      assert.equal(fixture.requests.length, 1, "rotation must not re-download the photo");
+    }
+  } finally { fixture.dispose(); }
+});
+
+test("the strip positions the selected thumbnail after layout, including the first image", () => {
+  const fixture = new GalleryFixture(true);
+  try {
+    const positions: number[] = [];
+    const thumbLayout = () => {
+      const { props } = descendants(fixture.tree).find(element => element.props.renderItem)!;
+      (props.ref as { current: unknown }).current = {
+        scrollToIndex: ({ index, viewPosition }: { index: number; viewPosition: number }) => {
+          positions.push(index * 84 + 84 * viewPosition);
+        },
+      };
+      assert.equal(typeof props.onLayout, "function");
+      (props.onLayout as () => void)();
+    };
+    thumbLayout();
+    assert.equal(positions.at(-1), 0);
+    fixture.press("Next image");
+    fixture.press("Enlarge image");
+    thumbLayout();
+    assert.equal(positions.at(-1), 126);
+  } finally { fixture.dispose(); }
+});
+
+test("identical thumbnail paths on different installations never reuse the other host's bytes", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fixture = new GalleryFixture();
+  const preview = descendants(fixture.tree).find(element =>
+    typeof element.type === "function" && element.type.name === "ImagePreview")!;
+  const calls: string[] = [];
+  const first = {}, second = {};
+  try {
+    for (const host of [first, second, first]) {
+      hooks.paseo = host;
+      const bytes = host === first ? "AQ==" : "Ag==";
+      const load = async () => {
+        calls.push(bytes);
+        return { ok: true, base64: bytes, mimeType: "image/png", fileVersion: "1" };
+      };
+      hooks.rpc = () => load;
+      const scope = new HookScope();
+      const renderPreview = () => scope.render(preview.type as Component, preview.props);
+      renderPreview();
+      t.mock.timers.tick(80);
+      await new Promise(resolve => setImmediate(resolve));
+      const img = descendants(renderPreview()).find(el => el.props.source);
+      assert.ok(img);
+      assert.equal((img.props.source as { uri: string }).uri, "data:image/png;base64," + bytes);
+      scope.dispose();
+    }
+    assert.deepEqual(calls, ["AQ==", "Ag=="]);
+  } finally { hooks.paseo = {}; fixture.dispose(); }
+});
+
+test("a narrow chat moves gallery navigation below the caption without resetting the photo", () => {
+  const fixture = new GalleryFixture();
+  try {
+    fixture.props.onImageComment = () => {};
+    fixture.render();
+    fixture.press("Next image");
+    for (const width of [560, 210, 560]) {
+      const gallery = fixture.tree as Element;
+      (gallery.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width } } });
+      fixture.render();
+      const rows = descendants(fixture.tree);
+      const toolbar = rows.find(row => Array.isArray(row.props.children) &&
+        row.props.children.some(child => child?.props?.accessibilityLabel === "Enlarge image"));
+      assert.ok(toolbar);
+      const hasNext = (nodes: Element[]) => nodes.some(node => node.props.accessibilityLabel === "Next image");
+      assert.equal(hasNext(rows), true);
+      assert.equal(hasNext(descendants(toolbar)), width === 560);
+      assert.match(visibleText(fixture.tree), /2 \/ 3/);
+    }
+  } finally { fixture.dispose(); }
+});
+
 test("carousel selection, thumbnails and shrinking streamed groups retain a valid current image", () => {
   const fixture = new GalleryFixture(true);
   try {
@@ -527,6 +691,78 @@ test("carousel selection, thumbnails and shrinking streamed groups retain a vali
     fixture.props.images = [];
     fixture.render();
     assert.equal(fixture.tree, null);
+  } finally { fixture.dispose(); }
+});
+
+test("inserting and reordering photos keeps the viewer and comments on the selected file", () => {
+  const fixture = new GalleryFixture();
+  try {
+    const [one, two, three] = fixture.props.images as { url: string; alt: string }[];
+    let comment: unknown;
+    fixture.props.onImageComment = (image: unknown, index: number) => { comment = { image, index }; };
+    fixture.props.images = [one, two];
+    fixture.render();
+    fixture.press("Next image");
+    fixture.press("Enlarge image");
+    const original = fixture.fullKey;
+    assert.equal(fixture.requests[0].path, two.url);
+    fixture.props.images = [three, one, { ...two }];
+    fixture.render();
+    assert.match(visibleText(fixture.tree), /3 \/ 3/);
+    assert.equal(fixture.fullKey, original, "preserve zoom by keeping the full image mounted");
+    fixture.props.images = [two, three, one];
+    fixture.render();
+    assert.match(visibleText(fixture.tree), /1 \/ 3/);
+    assert.equal(fixture.requests.length, 1);
+    fixture.key("ArrowRight");
+    assert.equal(fixture.requests[1].path, three.url);
+    fixture.props.images = [three, one, two];
+    fixture.render();
+    fixture.press("Comment on image", descendants(fixture.tree).find(node => node.type === "Modal"));
+    assert.deepEqual(comment, { image: three, index: 0 });
+  } finally { fixture.dispose(); }
+});
+
+test("a web preview is a keyboard button and Escape returns focus to the current photo", () => {
+  const fixture = new GalleryFixture();
+  const scope = new HookScope();
+  try {
+    fixture.props.resolveFile = () => null;
+    fixture.render();
+    const preview = () => {
+      const el = descendants(fixture.tree).find(node => typeof node.type === "function" && node.type.name === "ImagePreview")!;
+      return descendants(scope.render(el.type as Component, el.props))[0];
+    };
+    const first = preview();
+    assert.equal(first.props.accessibilityRole, "button");
+    fixture.press("Enlarge image one", first);
+    fixture.key("ArrowRight");
+    const second = preview();
+    assert.equal(second.props.accessibilityLabel, "Enlarge image two");
+    let focused = 0;
+    (second.props.ref as { current: unknown }).current = { focus() { focused++; } };
+    fixture.key("Escape");
+    assert.equal(focused, 1);
+    fixture.press("Enlarge image");
+    fixture.key("Escape");
+    assert.equal(focused, 1, "the toolbar keeps its own focus target");
+  } finally { scope.dispose(); fixture.dispose(); }
+});
+
+test("the viewer closes before the selected image opens its comment editor", () => {
+  const fixture = new GalleryFixture();
+  try {
+    let selected: number | undefined;
+    fixture.props.onImageComment = (_image: unknown, index: number) => { selected = index; };
+    fixture.press("Enlarge image");
+    fixture.key("ArrowRight");
+    const modal = descendants(fixture.tree).find(node => node.type === "Modal")!;
+    const comment = descendants(modal).find(node => node.props.accessibilityLabel === "Comment on image")!;
+    (comment.props.onPress as () => void)();
+    assert.equal(selected, undefined, "a live modal will steal the editor's initial focus");
+    fixture.render();
+    assert.equal(selected, 1);
+    assert.equal(descendants(fixture.tree).some(node => node.type === "Modal"), false);
   } finally { fixture.dispose(); }
 });
 
@@ -610,6 +846,42 @@ test("returning to a loaded full image and reopening it reuses the cached payloa
   } finally { fixture.dispose(); }
 });
 
+test("the viewer explains missing images without rendering the daemon's filesystem paths", async () => {
+  for (const [locale, expected] of [["es", "No se encontró la imagen."], ["en", "Image not found."]]) {
+    hooks.locale = locale;
+    const fixture = new GalleryFixture();
+    try {
+      fixture.press(locale === "es" ? "Ampliar imagen" : "Enlarge image");
+      fixture.requests[0].resolve({ ok: false, error: "ENOENT: no such file or directory, open '/remote/private.jpg'" });
+      await fixture.settle();
+      assert.ok(visibleText(fixture.fullTree).includes(expected));
+      assert.doesNotMatch(visibleText(fixture.fullTree), /ENOENT|private\.jpg/);
+      fixture.press(locale === "es" ? "Reintentar imagen completa" : "Retry full image", fixture.fullTree);
+      fixture.requests[1].resolve({ ok: false, error: "EACCES: permission denied, open '/remote/private.jpg'" });
+      await fixture.settle();
+      assert.doesNotMatch(visibleText(fixture.fullTree), /EACCES|private\.jpg/);
+      assert.match(visibleText(fixture.fullTree), /No se pudo mostrar|Could not display/);
+    } finally { fixture.dispose(); hooks.locale = "en"; }
+  }
+});
+
+test("full-image recovery actions keep their touch targets when rotated", async () => {
+  const fixture = new GalleryFixture(true);
+  try {
+    fixture.press("Enlarge image");
+    fixture.requests[0].resolve({ ok: false, error: "ENOENT: missing file" });
+    await fixture.settle();
+    for (const [width, height] of [[390, 844], [320, 240]]) {
+      const screen = descendants(fixture.tree).find(element => element.type === "SafeAreaView")!;
+      (screen.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width, height } } });
+      fixture.render();
+      const actions = descendants(fixture.fullTree).filter(element => element.type === "Pressable");
+      assert.deepEqual(actions.map(action => action.props.accessibilityLabel), ["Retry full image", "Open image in file preview"]);
+      assert.deepEqual(actions.map(action => (action.props.style as { minHeight?: number } | undefined)?.minHeight), [44, 44]);
+    }
+  } finally { fixture.dispose(); }
+});
+
 test("full-image errors support retry, decode errors, and the existing file-preview fallback", async () => {
   const fixture = new GalleryFixture();
   try {
@@ -672,10 +944,10 @@ class FilePreviewFixture {
   fullTree: unknown;
   requests: { input: Record<string, unknown>; resolve(value: unknown): void; reject(error: Error): void }[] = [];
   props: Record<string, unknown>;
-  constructor(compact: boolean) {
+  constructor(compact: boolean, path = "/tmp/linked-image") {
     const loader = (input: Record<string, unknown>) => new Promise((resolve, reject) => this.requests.push({ input, resolve, reject }));
     hooks.rpc = () => loader;
-    this.props = { target: { path: "/tmp/linked-image", requestId: "first", agentId: "a", workspaceId: "w" }, theme, layout: { compact, platform: hooks.platform.OS } };
+    this.props = { target: { path, requestId: "first", agentId: "a", workspaceId: "w" }, theme, layout: { compact, platform: hooks.platform.OS } };
     this.render();
   }
   render(): void {
@@ -687,6 +959,72 @@ class FilePreviewFixture {
   async settle(): Promise<void> { await new Promise(resolve => setImmediate(resolve)); this.render(); }
   dispose(): void { this.scope.dispose(); this.fullScope?.dispose(); module.exports.disposeImagePreviews(); }
 }
+
+test("binary and text previews offer exactly one download action on supported devices", async () => {
+  for (const OS of ["web", "ios", "android"]) for (const binary of [true, false]) {
+    hooks.platform.OS = OS;
+    const fixture = new FilePreviewFixture(false, binary ? "/demo/archive.bin" : "/demo/doc.md");
+    try {
+      fixture.requests[0].resolve({ ok: true, binary, size: 12, content: binary ? undefined : "Sample" });
+      await fixture.settle();
+      const downloads = descendants(fixture.tree).filter(node => node.props.accessibilityLabel === "Download the file");
+      assert.equal(downloads.length, OS === "web" ? 1 : 0, OS + (binary ? " binary" : " text"));
+    } finally {
+      fixture.dispose();
+      hooks.platform.OS = "web";
+    }
+  }
+});
+
+test("compact preview actions stay together below the path with full touch targets", async () => {
+  const fixture = new FilePreviewFixture(true, "/demo/a long directory name/README.md");
+  try {
+    fixture.requests[0].resolve({ ok: true, content: "# Project" });
+    await fixture.settle();
+    const toolbar = descendants(fixture.tree).find(node => node.type === "View" &&
+      (node.props.style as { flexDirection?: string })?.flexDirection === "row" &&
+      descendants(node.props.children).some(child => child.props.accessibilityLabel === "Preview rendered Markdown"));
+    assert.ok(toolbar);
+    const controls = descendants(toolbar.props.children);
+    assert.ok(!controls.some(child => child.props.children === "/demo/a long directory name/README.md"));
+    const buttons = controls.filter(child => child.type === "Pressable");
+    assert.deepEqual(Array.from(buttons, child => child.props.accessibilityLabel),
+      ["Preview rendered Markdown", "Open the file on the agent machine", "Download the file"]);
+    for (const button of buttons) assert.ok((button.props.style as { minHeight: number }).minHeight >= 44);
+  } finally { fixture.dispose(); }
+});
+
+test("file previews can retry a read and toggle localized Markdown controls without another read", async () => {
+  for (const [locale, retry, preview, source] of [
+    ["en", "Retry", "Preview rendered Markdown", "Show Markdown source"],
+    ["es", "Reintentar", "Previsualizar Markdown", "Mostrar código Markdown"],
+  ]) {
+    hooks.locale = locale;
+    const fixture = new FilePreviewFixture(true, "/demo/README.md");
+    try {
+      function press(label: string) {
+        const button = descendants(fixture.tree).find(node => node.props.accessibilityLabel === label || node.type === "Pressable" &&
+          descendants(node.props.children).some(child => child.props.children === label));
+        assert.ok(button, label);
+        (button.props.onPress as () => void)();
+        fixture.render();
+      }
+      fixture.requests[0].reject(new Error("offline"));
+      await fixture.settle();
+      press(retry);
+      fixture.requests[1].resolve({ ok: true, content: "# Project" });
+      await fixture.settle();
+      press(preview);
+      assert.ok(descendants(fixture.tree).some(node => node.type === module.exports.MarkdownText));
+      press(source);
+      assert.ok(descendants(fixture.tree).some(node => node.type === module.exports.FileCodeBlock));
+      assert.equal(fixture.requests.length, 2);
+    } finally {
+      fixture.dispose();
+      hooks.locale = "en";
+    }
+  }
+});
 
 test("file tabs identify images first, load the shared bounded viewer and reuse its cached payload", async () => {
   for (const OS of ["ios", "android", "web"]) for (const compact of [true, false]) {
@@ -764,6 +1102,97 @@ class ZoomFixture {
   }
 }
 const touch = (...points: [number, number][]) => ({ nativeEvent: { touches: points.map(([locationX, locationY]) => ({ locationX, locationY })) } });
+
+// Simulate the browser moving focus to the document when a control
+// becomes disabled, or when changing photos replaces the zoom controls.
+function focusGroup(tree: unknown, lower: string, higher: string) {
+  const page = { body: {}, activeElement: {} };
+  const button = (label: string) => {
+    const el = descendants(tree).find(node => node.props.accessibilityLabel === label)!;
+    const node = { focus() { page.activeElement = node; } };
+    const ref = el.props.ref as { current: unknown } | undefined;
+    if (ref) ref.current = node;
+    return node;
+  };
+  const less = button(lower), more = button(higher), zoom = {};
+  const root = tree as Element;
+  const ref = root.props.ref as { current: unknown } | undefined;
+  if (ref) ref.current = { ownerDocument: page, contains: (node: object) => [less, more, zoom].includes(node) };
+  return { less, more, zoom, page };
+}
+
+test("gallery navigation restores lost focus at both ends without taking it from another control", () => {
+  const gallery = new GalleryFixture();
+  try {
+    const { less, more, page } = focusGroup(gallery.tree, "Previous image", "Next image");
+    const step = (name: string, after: object) => {
+      const button = descendants(gallery.tree).find(node => node.props.accessibilityLabel === name)!;
+      (button.props.onPress as () => void)();
+      page.activeElement = after;
+      gallery.render();
+    };
+    more.focus();
+    step("Next image", more);
+    assert.equal(page.activeElement, more);
+    step("Next image", page.body);
+    assert.equal(page.activeElement, less);
+    step("Previous image", less);
+    step("Previous image", page.body);
+    assert.equal(page.activeElement, more);
+    step("Next image", more);
+    const other = {};
+    step("Next image", other);
+    assert.equal(page.activeElement, other);
+  } finally { gallery.dispose(); }
+});
+
+test("arrow keys keep focus in the viewer when switching images replaces zoom buttons", () => {
+  const gallery = new GalleryFixture();
+  try {
+    gallery.press("Enlarge image");
+    const modal = descendants(gallery.tree).find(node => node.type === "SafeAreaView")!;
+    const { more, zoom, page } = focusGroup(modal, "Previous image", "Next image");
+    page.activeElement = zoom;
+    for (const listener of keys) listener({ key: "ArrowRight", preventDefault() {} });
+    page.activeElement = page.body;
+    gallery.render();
+    assert.equal(page.activeElement, more);
+  } finally { gallery.dispose(); }
+});
+
+test("the keyboard can reverse zoom at either limit without losing focus", () => {
+  const zoom = new ZoomFixture();
+  try {
+    const { less, more, page } = focusGroup(zoom.tree, "Zoom out", "Zoom in");
+    for (const [label, from, to] of [["Zoom in", more, less], ["Zoom out", less, more]] as const) {
+      from.focus();
+      for (let i = 0; i < 3; i++) zoom.press(label);
+      assert.equal(page.activeElement, from);
+      const button = descendants(zoom.tree).find(node => node.props.accessibilityLabel === label)!;
+      (button.props.onPress as () => void)();
+      page.activeElement = page.body;
+      zoom.render();
+      assert.equal(page.activeElement, to);
+    }
+  } finally { zoom.scope.dispose(); }
+});
+
+test("zoom buttons follow visual order by keyboard and fit inside narrow side controls", () => {
+  const fixture = new ZoomFixture();
+  try {
+    for (const width of [undefined, 76, 58]) {
+      fixture.props.sideControlWidth = width;
+      fixture.render();
+      const buttons = descendants(fixture.tree).filter(el => el.type === "Pressable");
+      assert.deepEqual(buttons.map(b => b.props.accessibilityLabel), width
+        ? ["Zoom in", "Reset zoom", "Zoom out"] : ["Zoom out", "Reset zoom", "Zoom in"]);
+      if (width) {
+        const styles = buttons[1].props.style as Array<{ width: number }>;
+        assert.ok(Object.assign({}, ...styles).width <= width);
+      }
+    }
+  } finally { fixture.scope.dispose(); }
+});
 
 test("single-image file previews zoom and pan without a carousel navigation callback", () => {
   const fixture = new ZoomFixture();
@@ -894,4 +1323,31 @@ test("an off-center pinch keeps the same image point under the fingers", () => {
     assert.equal(fixture.transform()[0].translateX, 50);
     assert.equal(fixture.transform()[1].translateY, 0);
   } finally { fixture.scope.dispose(); }
+});
+
+test("Paseo content and code sizes drive text and measured virtual line offsets", () => {
+  const scaled = { ...theme, fontSize: { base: 16, content: 22, code: 20, sm: 14 } };
+  const rendered = render("Body", { theme: scaled });
+  assert.ok(rendered.elements.some(element => (element.props.style as { fontSize?: number })?.fontSize === 22));
+  const file = module.exports.FileCodeBlock({
+    code: "first\nsecond\nthird", language: "ts", virtualized: true, compact: true, theme: scaled,
+  }) as Element;
+  const list = descendants((file.type as Component)(file.props)).find(element => element.props.getItemLayout)!;
+  const layout = (list.props.getItemLayout as (data: null, index: number) => { length: number; offset: number })(null, 2);
+  assert.ok(layout.length >= 24);
+  assert.equal(layout.offset, layout.length * 2);
+  const wrappedLine = (list.props.renderItem as (input: unknown) => Element)({ item: "first", index: 0 });
+  const line = (wrappedLine.type as Component)(wrappedLine.props) as Element;
+  assert.equal((line.props.style as { height: number }).height, layout.length);
+  const text = descendants(line).find(element => Array.isArray(element.props.style) &&
+    element.props.style.some(style => style?.fontSize === 20 && style?.lineHeight === layout.length));
+  assert.ok(text);
+});
+
+test("bullet and numbered items in one paragraph have distinct anchors", () => {
+  const anchors: number[] = [];
+  render("- first\n- second\n1. third\n2. fourth", {
+    listItemExtras: (index: number) => { anchors.push(index); return null; },
+  });
+  assert.deepEqual(anchors, [0, 1, 2, 3]);
 });

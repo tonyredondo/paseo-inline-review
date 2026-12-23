@@ -302,3 +302,63 @@ test("stale cleanup cannot stop the selected runtime", () => {
   }), false);
   assert.equal(preparations, 0);
 });
+
+test("two installed bundles can regain the same visible timeline on repeated host switches", async () => {
+  const scheduler = new FakeScheduler();
+  const window = Object.assign(host(), { location: { href: "paseo://app/h/A/workspace/shared" } });
+  const root = { clientWidth: 1024, clientHeight: 768 };
+  const events: string[] = [];
+  async function mount(hostId: string, instance = hostId) {
+    // Separate module instances share only the window, as in the app.
+    const leases: typeof import("../client/wide-frame-lease.ts") = await import(`../client/wide-frame-lease.ts?${instance}`);
+    const owners: typeof import("../client/wide-frame-owner.ts") = await import(`../client/wide-frame-owner.ts?${instance}`);
+    const lease = leases.acquireWideFrameLease(window);
+    const configure = () => leases.updateWideFrameLease(lease, {
+      host: window, hostId, enabled: true,
+      activate: () => { events.push(instance); return true; },
+      deactivate: () => assert.fail(),
+    });
+    const owner = owners.registerWideFrameOwner(root, hostId, active => {
+      if (active) configure();
+    }, window);
+    return {
+      select() {
+        window.location.href = `paseo://app/h/${hostId}/workspace/shared`;
+        owner.reconcile();
+      },
+      configure,
+      unmount() {
+        owner.release();
+        return leases.releaseWideFrameCleanupLease(lease, () => events.push("clean " + instance), {
+          host: window, scheduler, prepareCleanup: () => true,
+        });
+      },
+    };
+  }
+  const a = await mount("A");
+  const b = await mount("B");
+  b.select();
+  a.select();
+  b.select();
+  assert.deepEqual(events, ["A", "B", "A", "B"]);
+
+  const replacement = await mount("A", "new A");
+  replacement.select();
+  assert.equal(a.configure(), false, "an older copy on the same daemon is stale");
+  assert.equal(a.unmount(), false);
+  b.select();
+  assert.deepEqual(events, ["A", "B", "A", "B", "new A", "B"]);
+  // No visible fallback remains, but A is still installed.
+  root.clientWidth = 0;
+  b.unmount();
+  scheduler.advance(4_999);
+  assert.equal(events.at(-1), "B");
+  scheduler.advance(1);
+  assert.equal(events.at(-1), "clean B");
+  root.clientWidth = 1024;
+  replacement.select();
+  assert.equal(events.at(-1), "new A");
+  replacement.unmount();
+  scheduler.advance(5_000);
+  assert.deepEqual(events.slice(-3), ["clean B", "new A", "clean new A"]);
+});

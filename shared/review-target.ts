@@ -49,7 +49,10 @@ export function reviewTargetQuote(target: ReviewTarget): string {
   switch (target.kind) {
     case "response": return "Entire response";
     case "table-cell": return `${reviewTargetLabel(target)}: ${target.text}\nRow: ${target.rowText.join(" | ")}`;
-    case "image": return `${reviewTargetLabel(target)}: ${target.url}`;
+    case "image": {
+      const label = reviewTargetLabel(target);
+      return /^data:/i.test(target.url) ? label : `${label}: ${target.url}`;
+    }
     case "block": return `${reviewTargetLabel(target)}: ${target.text}`;
   }
 }

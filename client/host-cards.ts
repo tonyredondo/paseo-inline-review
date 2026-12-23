@@ -1,8 +1,8 @@
-/** Refines host user cards; Paseo 0.11 owns content width and row spacing. */
+/** Refines host user cards; Paseo owns content width and row spacing. */
 import { Platform } from "react-native";
 import { parseInline, type InlineToken } from "../shared/markdown-parse";
 import { createAdaptiveSweep } from "./adaptive-sweep";
-import { updateUserCardStyles } from "./user-card-styles";
+import { HOST_SENDER, updateUserCardStyles, type UserCardStyleColors } from "./user-card-styles";
 import {
   classifyWideFrameMutations,
   lowestCommonAncestor,
@@ -16,15 +16,12 @@ import {
   WIDE_FRAME_CLEANUP_GRACE_MS,
   type WideFrameLease,
 } from "./wide-frame-lease";
+import { readableInk, withAlpha } from "./colors";
 
 export { WIDE_FRAME_CLEANUP_GRACE_MS };
 export type { WideFrameLease };
 
-export interface HostCardColors {
-  accent?: string;
-  raised?: string;
-  border?: string;
-}
+export type HostCardColors = UserCardStyleColors;
 
 export interface HostCardAnchorRef {
   readonly current: unknown;
@@ -74,27 +71,6 @@ const USER_CARD_TEXT_VERTICAL_PADDING = 5;
 const USER_CARD_CONTROLS_BOTTOM_PADDING = 8;
 const EMPTY_DISPLAY = "__inline_review_empty__";
 
-/** Converts #rrggbb to rgba() so fills can fade without losing hue. */
-function withAlpha(hex: string, alpha: number): string {
-  const value = hex.replace("#", "");
-  const r = parseInt(value.slice(0, 2), 16);
-  const g = parseInt(value.slice(2, 4), 16);
-  const b = parseInt(value.slice(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-}
-
-/** Lightens a hex color so inline code remains legible on a raised surface. */
-function lighten(hex: string, factor: number): string {
-  const match = /^#([0-9a-fA-F]{6})$/.exec(hex);
-  if (!match) return hex;
-  const value = parseInt(match[1], 16);
-  const channels = [(value >> 16) & 0xff, (value >> 8) & 0xff, value & 0xff];
-  return `#${channels
-    .map((channel) => Math.round(channel + (255 - channel) * factor))
-    .map((channel) => channel.toString(16).padStart(2, "0"))
-    .join("")}`;
-}
-
 function markdownFingerprint(text: string): string {
   // FNV-1a keeps the idempotency marker small even for long user messages.
   let hash = 0x811c9dc5;
@@ -141,7 +117,7 @@ function appendInlineMarkdown(parent: WNode, tokens: InlineToken[], doc: WDoc): 
         appendInlineMarkdown(node, token.tokens, doc);
         break;
       case "code":
-        node.style.color = lighten(userCardAccent, 0.45);
+        node.style.color = readableInk(userCardAccent, userCardBorder);
         node.style.backgroundColor = userCardBorder;
         node.style.fontFamily =
           "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, Liberation Mono, monospace";
@@ -152,10 +128,10 @@ function appendInlineMarkdown(parent: WNode, tokens: InlineToken[], doc: WDoc): 
         node.textContent = token.text;
         break;
       case "link": {
-        node.style.color = userCardAccent;
-        node.style.textDecoration = "none";
+        node.style.color = readableInk(userCardAccent, userCardRaised);
         const href = safeLink(token.url);
         if (href) {
+          node.style.textDecoration = "underline";
           node.setAttribute("href", href);
           node.setAttribute("target", "_blank");
           node.setAttribute("rel", "noopener noreferrer");
@@ -167,11 +143,11 @@ function appendInlineMarkdown(parent: WNode, tokens: InlineToken[], doc: WDoc): 
       case "image":
         // Do not turn Markdown image syntax into another eager image fetch.
         // The host attachment rail remains the only automatic image surface.
-        node.style.color = userCardAccent;
+        node.style.color = readableInk(userCardAccent, userCardRaised);
         node.textContent = `[${token.alt}]`;
         break;
       case "footnoteRef":
-        node.style.color = userCardAccent;
+        node.style.color = readableInk(userCardAccent, userCardRaised);
         node.style.fontSize = "0.85em";
         node.style.fontWeight = "600";
         node.textContent = `[^${token.label}]`;
@@ -200,20 +176,10 @@ function restoreUserMessageText(source: WNode): void {
 function renderUserMessageMarkdown(
   root: WNode,
   doc: WDoc,
-  fallbackSource: WNode | null,
 ): void {
   const query = root.querySelectorAll?.bind(root);
   if (!query) return;
-  const markedSources = Array.from(query('[data-message-text="true"]'));
-  // Paseo 0.8.0 predates the data-message-text marker. In that release the
-  // raw Text node is the only leaf directly inside the bubble; image and file
-  // attachment rows are nested containers. Keep this structural fallback
-  // until the installed host reaches the newer explicit marker contract.
-  const sources = markedSources.length > 0
-    ? markedSources
-    : fallbackSource
-      ? [fallbackSource]
-      : [];
+  const sources = Array.from(query('[data-message-text="true"]'));
   const clones = (): WNode[] =>
     Array.from(query('[data-inline-review-user-markdown="1"]'));
 
@@ -274,12 +240,6 @@ let userCardAccent = "#58a6ff";
 let userCardRaised = "#1c2128";
 let userCardBorder = "#30363d";
 
-/**
- * Styles host user messages like the plugin's review cards: rounded card,
- * dimmed accent border on the left, and the card surface. The host renders
- * user messages right-aligned. Image attachments remain owned by the host,
- * but sit in a rail above the card instead of inside its painted surface.
- */
 function queryWithin(root: WDoc | WNode, selector: string): WNode[] {
   const result = root.querySelectorAll ? Array.from(root.querySelectorAll(selector)) : [];
   const node = root as WNode;
@@ -296,34 +256,38 @@ function styleUserMessages(root: WDoc | WNode, win: WWin, doc: WDoc): void {
   };
   const nodes = queryWithin(root, '[data-testid="user-message"]');
   const cs = win as unknown as UWin;
-  for (const el of Array.from(nodes)) {
+  const side = withAlpha(userCardAccent, 0.35);
+  for (const el of nodes) {
+    if (el.matches?.(HOST_SENDER)) {
+      if (el.dataset.inlineReviewUser === "1") unstyleUserMessages(el);
+      continue;
+    }
     el.style.borderRadius = "8px";
     el.style.borderTopStyle = "solid";
     el.style.borderTopColor = userCardBorder;
     el.style.borderRightStyle = "solid";
-    el.style.borderRightColor = userCardBorder;
+    el.style.borderRightColor = side;
     el.style.borderBottomStyle = "solid";
     el.style.borderBottomColor = userCardBorder;
     el.style.borderLeftStyle = "solid";
-    el.style.borderLeftColor = withAlpha(userCardAccent, 0.35);
-    // Chat-bubble sizing: the card hugs its text and sits at the right edge
-    // (margin-left auto right-aligns a fit-content block), wrapping at the
-    // pane width for long text.
+    el.style.borderLeftColor = side;
+    // Keep short prompts right-aligned and let long ones wrap inside the pane.
     el.style.width = "fit-content";
     el.style.maxWidth = "100%";
     el.style.boxSizing = "border-box";
     el.style.marginLeft = "auto";
     el.style.position = "relative";
     el.style.overflow = "visible";
-    el.style.paddingLeft = "10px";
-    el.style.paddingRight = "10px";
+    el.style.paddingLeft = "16px";
+    el.style.paddingRight = "16px";
     el.dataset.inlineReviewUser = "1";
-    // Clear the first painted descendant (the host bubble background) and
-    // tighten its vertical padding — the card ran taller than its text.
     const rootEl = el as unknown as UNode;
+    // The card stylesheet already clears the bubble in Paseo's attachment
+    // layout. Its first painted descendant is a chip in the native picker.
+    const hasAttachmentLine = rootEl.querySelectorAll('[data-testid="attachment-line"]').length > 0;
     let cardBubble =
       Array.from(rootEl.querySelectorAll('[data-inline-review-user-inner="1"]'))[0] ?? null;
-    if (!cardBubble) {
+    if (!cardBubble && !hasAttachmentLine) {
       for (const inner of Array.from(rootEl.querySelectorAll("*"))) {
         const bg = cs.getComputedStyle(inner).backgroundColor;
         if (bg && bg !== "transparent" && bg !== "rgba(0, 0, 0, 0)") {
@@ -339,30 +303,13 @@ function styleUserMessages(root: WDoc | WNode, win: WWin, doc: WDoc): void {
     // Keep the host attachment buttons and their lightbox behavior intact.
     // The attachment row and text already share this painted host container,
     // so a one-column grid can size itself to whichever one is wider.
-    const imageButtons = Array.from(
-      rootEl.querySelectorAll('[aria-label="Open image attachment"]'),
+    const imageButtons = hasAttachmentLine ? [] : Array.from(
+      rootEl.querySelectorAll('[data-inline-review-recovered-image="1"], [role="button"]:has(img), button:has(img)'),
     );
     const imageButton = imageButtons[0];
     let imageRow: WNode | null = imageButton ?? null;
     while (imageRow && imageRow.parentElement !== cardBubble) {
       imageRow = imageRow.parentElement;
-    }
-    let fallbackMessageText: WNode | null = null;
-    if (cardBubble) {
-      const directChildren = Array.from(cardBubble.children);
-      for (let index = directChildren.length - 1; index >= 0; index -= 1) {
-        const child = directChildren[index];
-        if (
-          child === imageRow ||
-          child.dataset.inlineReviewUserMarkdown === "1" ||
-          child.childElementCount > 0 ||
-          (child.textContent ?? "").trim().length === 0
-        ) {
-          continue;
-        }
-        fallbackMessageText = child;
-        break;
-      }
     }
     for (const previous of Array.from(
       rootEl.querySelectorAll('[data-inline-review-user-images="1"]'),
@@ -463,23 +410,19 @@ function styleUserMessages(root: WDoc | WNode, win: WWin, doc: WDoc): void {
       backdrop.style.backgroundColor = userCardRaised;
       backdrop.style.borderRadius = "8px";
       backdrop.style.borderTop = `1px solid ${userCardBorder}`;
-      backdrop.style.borderRight = `1px solid ${userCardBorder}`;
+      backdrop.style.borderRight = `5px solid ${side}`;
       backdrop.style.borderBottom = `1px solid ${userCardBorder}`;
-      backdrop.style.borderLeft = `5px solid ${withAlpha(userCardAccent, 0.35)}`;
+      backdrop.style.borderLeft = `5px solid ${side}`;
     } else {
-      // Solid raised fill + hairline border on the other sides for contrast
-      // against the timeline; the accent stays on the left edge. Assign the
-      // final no-image state directly so repeated passes do not oscillate
-      // between regular and image-card styles.
+      // Assign the final state directly so repeated passes do not oscillate
+      // between plain and image-card styles.
       el.style.backgroundColor = userCardRaised;
       el.style.borderTopWidth = "1px";
-      el.style.borderRightWidth = "1px";
+      el.style.borderRightWidth = "5px";
       el.style.borderBottomWidth = "1px";
       el.style.borderLeftWidth = "5px";
-      // The trailing row leaves dead space at the bottom; pad the top so the
-      // text sits vertically centered in the card.
-      el.style.paddingTop = "12px";
-      el.style.paddingBottom = "2px";
+      el.style.paddingTop = "32px";
+      el.style.paddingBottom = "4px";
       el.style.minWidth = "";
       el.style.isolation = "";
       for (const backdrop of previousBackdrops) backdrop.remove();
@@ -499,22 +442,21 @@ function styleUserMessages(root: WDoc | WNode, win: WWin, doc: WDoc): void {
         cardBubble.style.overflowWrap = "";
       }
     }
-    // The trailing row (timestamp + actions) adds a band under the text;
-    // pull it up so the card hugs the content.
+    // Keep the host controls above the attachment backdrop.
     const trail = Array.from(rootEl.querySelectorAll('[data-testid="user-message-trailing-row"]'))[0];
     if (trail) {
-      trail.style.marginTop = "-10px";
+      trail.style.marginTop = "0px";
       trail.style.marginBottom = "0px";
       trail.style.position = "relative";
       trail.style.zIndex = "2";
     }
-    renderUserMessageMarkdown(el, doc, fallbackMessageText);
+    renderUserMessageMarkdown(el, doc);
   }
 }
 
 /** Restore only rows decorated by this plugin, preserving other host styles. */
-function unstyleUserMessages(doc: WDoc): void {
-  const nodes = doc.querySelectorAll('[data-testid="user-message"]');
+function unstyleUserMessages(doc: WDoc | WNode): void {
+  const nodes = queryWithin(doc, '[data-testid="user-message"]');
   for (const el of Array.from(nodes)) {
     if (el.dataset.inlineReviewUser !== "1") continue;
     const rootEl = el as unknown as { querySelectorAll(selector: string): ArrayLike<WNode> };
@@ -753,7 +695,9 @@ function ensureHostCardsRuntime(
     const body = doc.body;
     const adaptiveSweep = createAdaptiveSweep({
       run: () => {
-        if (queryWithin(timelineRoot, markerSelector).some(node => node.dataset.inlineReviewUser !== "1")) schedule();
+        if (queryWithin(timelineRoot, markerSelector).some(node =>
+          node.dataset.inlineReviewUser !== "1" && !node.matches?.(HOST_SENDER),
+        )) schedule();
       },
     });
     adaptiveSweep.start();

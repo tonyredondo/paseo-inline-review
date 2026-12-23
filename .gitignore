@@ -1,5 +1,6 @@
 node_modules/
 client/generated-entry.js
 client/generated-entry.js.tmp
+client/generated-entry.js.*.tmp
 *.log
 .DS_Store

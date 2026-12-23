@@ -1,3 +1,5 @@
+import { disposeTimelineUsers, forgetTimelineUsers, hasTimelineUser, publishTimelineUsers, type TimelineUser } from "./timeline-users.ts";
+
 /**
  * Turn-finality index backed by the client timeline. A final card belongs to
  * the last assistant item after the last tool call of a completed turn.
@@ -7,11 +9,19 @@ interface TimelineCursor {
   seq: number;
 }
 
-type TimelineItem = { type: string; text?: string; messageId?: string; status?: string };
+type TimelineItem = {
+  type: string;
+  text?: string;
+  messageId?: string;
+  clientMessageId?: string;
+  images?: readonly { path: string; fileName: string }[];
+  status?: string;
+};
 
 interface TimelinePage {
   entries: Array<{
     item: TimelineItem;
+    timestamp?: string;
     turnId?: string;
     seqStart?: number;
     seqEnd: number;
@@ -24,6 +34,7 @@ interface TimelinePage {
 
 type TimelineSubscriptionEvent = {
   agentId?: string;
+  timestamp?: string;
   epoch?: string;
   seq?: number;
   event?: {
@@ -35,10 +46,11 @@ type TimelineSubscriptionEvent = {
 };
 
 interface TimelineHandle {
-  subscribe(handler: (message: unknown) => void): unknown;
+  subscribe(handler: (message: unknown) => void): (() => void) & { ready?: Promise<void> };
   refetch(options?: {
     direction?: string;
     limit?: number;
+    wholeTurns?: boolean;
     cursor?: TimelineCursor;
   }): Promise<TimelinePage>;
 }
@@ -48,7 +60,9 @@ const HISTORICAL_PAGE_ENTRIES = 200;
 const INCREMENTAL_PUBLISH_MS = 50;
 
 type Entry = {
-  kind: "user" | "assistant" | "tool";
+  kind: "user" | "assistant" | "tool" | "notice";
+  user?: TimelineUser;
+  timestamp?: number;
   id: string | null;
   idSafe: boolean;
   turnId: string | null;
@@ -63,9 +77,16 @@ function sameSet(current: Set<string>, next: Set<string>): boolean {
   return true;
 }
 
-function sameMap(current: Map<string, string>, next: Map<string, string>): boolean {
+function sameMap<T>(
+  current: Map<string, T>,
+  next: Map<string, T>,
+  equal: (a: T, b: T) => boolean = Object.is,
+): boolean {
   if (current.size !== next.size) return false;
-  for (const [key, value] of next) if (current.get(key) !== value) return false;
+  for (const [key, value] of next) {
+    const previous = current.get(key);
+    if (previous === undefined || !equal(previous, value)) return false;
+  }
   return true;
 }
 
@@ -151,18 +172,18 @@ interface AgentTurnIndex {
   setAgentStatus(status: string | undefined): void;
   subscribe(cb: () => void): () => void;
   isFinal(messageId: string | null): boolean;
-  isFinalText(text: string | null): boolean;
   finalText(messageId: string | null, text: string | null): string | null;
   trackLiveCandidate(sourceKey: string, messageId: string | null, text: string | null): void;
+  watchUser(id: string | null, timestamp: number): () => void;
   ensureKnown(sourceKey: string, messageId: string | null, text: string | null): void;
   forgetKnown(sourceKey: string): void;
   diagnostics(): { tailEntries: number; liveEntries: number };
 }
 
-function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
-  let finalIds = new Set<string>();
+function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTurnIndex {
   let finalTexts = new Set<string>();
   let finalTextById = new Map<string, string>();
+  let finalTextByReusedId = new Map<string, Map<string, string>>();
   let finalTextByCanonicalText = new Map<string, string>();
   const olderEntries = new Map<number, Entry>();
   const tailEntries = new Map<number, Entry>();
@@ -185,12 +206,20 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
   let backfillInFlight: Promise<void> | null = null;
   let backfillBlockedByRpc: Promise<void> | null = null;
   const liveCandidates = new Map<string, { id: string | null; text: string | null }>();
+  const visibleUsers = new Set<{ id: string | null; timestamp: number }>();
+  let earliestTime = 0;
   const requestedMessages = new Map<string, { id: string | null; text: string | null }>();
   let version = 0;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   let incrementalTimer: ReturnType<typeof setTimeout> | null = null;
   let incrementalDirty = false;
-  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryDelay = 1_000;
+  let subscriptionVersion = 0;
+  let historyVersion = 0;
+  // A rewind can retire rows without changing the epoch. After invalidation
+  // re-index mounted rows only, including previously satisfied lookups.
+  const mountedMessages = new Map<string, { id: string | null; text: string | null }>();
   let timelineUnsubscribe: (() => void) | null = null;
   let refreshInFlight: Promise<void> | null = null;
   let liveReconciliationInFlight: Promise<void> | null = null;
@@ -208,65 +237,74 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
     item: TimelineItem,
     turnId: string | undefined,
     seq: number,
-    existing?: Entry,
-    allowEmptyAssistant = false,
+    timestamp?: string,
+    live = false,
   ): Entry | null {
-    const type = item.type;
-    if (type !== "assistant_message" && type !== "user_message" && type !== "tool_call") return null;
-    if (!allowEmptyAssistant && type === "assistant_message" && item.text?.trim() === "") return null;
-    const entry = existing ?? {
-      kind: "tool",
-      id: null,
+    const { type } = item;
+    const notice = type === "notification" || type === "plugin";
+    if (!notice && type !== "assistant_message" && type !== "user_message" && type !== "tool_call") return null;
+    if (!live && type === "assistant_message" && item.text?.trim() === "") return null;
+    const id = item.messageId ?? null;
+    const time = timestamp ? Date.parse(timestamp) : NaN;
+    return {
+      kind: notice ? "notice" : type === "assistant_message" ? "assistant" : type === "user_message" ? "user" : "tool",
+      id,
       idSafe: true,
-      turnId: null,
+      turnId: turnId ?? null,
       seqStart: seq,
       seq,
-      text: null,
+      text: item.text ?? null,
+      timestamp: Number.isFinite(time) ? time : undefined,
+      user: type === "user_message" && Number.isFinite(time) ? {
+        messageId: id, clientMessageId: item.clientMessageId, timestamp: time,
+        text: item.text ?? "",
+        images: item.images?.map(image => ({ path: image.path, alt: image.fileName || "Image" })),
+      } : undefined,
     };
-    const nextId = item.messageId ?? null;
-    if (existing && existing.id !== nextId) entry.idSafe = true;
-    entry.kind = type === "assistant_message"
-      ? "assistant"
-      : type === "user_message"
-        ? "user"
-        : "tool";
-    entry.id = nextId;
-    entry.turnId = turnId ?? null;
-    entry.seq = seq;
-    entry.text = item.text ?? null;
-    return entry;
   }
 
+  // Match Paseo's timeline projection. Each new sequence contributes a delta,
+  // even when it happens to be identical to all the preceding text.
   function mergeAssistantEntries(
-    previous: Entry | undefined,
-    next: Entry | null,
+    previous: Entry | null | undefined,
+    next: Entry | null | undefined,
   ): Entry | null {
     if (
-      !previous || !next || previous.kind !== "assistant" || next.kind !== "assistant" ||
-      previous.seq + 1 !== next.seqStart || previous.turnId !== next.turnId
+      previous?.kind !== "assistant" || next?.kind !== "assistant" ||
+      previous.turnId !== next.turnId || (next.id !== null && previous.id !== next.id)
     ) return null;
-    if (previous.id !== null && next.id !== null && previous.id !== next.id) return null;
-    const previousText = previous.text ?? "";
-    const fragment = next.text ?? "";
     return {
-      kind: "assistant",
-      id: next.id ?? previous.id,
-      // Several raw rows may reuse one provider ID. The concatenated text is
-      // exact, but that ID is not safe for selecting every rendered sibling.
+      ...next,
+      id: previous.id,
+      // A raw provider ID may also identify another rendered sibling.
       idSafe: false,
-      turnId: previous.turnId,
       seqStart: previous.seqStart,
-      seq: next.seq,
-      // Newer hosts stream deltas. Older/compatibility paths may repeat the
-      // accumulated text, which must replace rather than duplicate the prefix.
-      text: fragment.startsWith(previousText) ? fragment : previousText + fragment,
+      text: (previous.text ?? "") + (next.text ?? ""),
     };
+  }
+
+  function applyLive(seq: number, entry: Entry | null): void {
+    if (!entry) {
+      tailEntries.delete(seq);
+      return;
+    }
+    if (entry.kind === "assistant") {
+      let prior = entry.seqStart - 1;
+      // Only a named message can resume across plugin or notification rows.
+      while (entry.id !== null && tailEntries.get(prior)?.kind === "notice") prior--;
+      const merged = mergeAssistantEntries(tailEntries.get(prior), entry);
+      if (merged) {
+        tailEntries.delete(prior);
+        entry = merged;
+      }
+    }
+    tailEntries.set(seq, entry);
   }
 
   function parseEntries(page: TimelinePage): Entry[] {
     const entries: Entry[] = [];
     for (const entry of page.entries) {
-      const parsed = parseEntry(entry.item, entry.turnId, entry.seqEnd);
+      const parsed = parseEntry(entry.item, entry.turnId, entry.seqEnd, entry.timestamp);
       if (parsed) parsed.seqStart = entry.seqStart ?? entry.seqEnd;
       if (parsed) entries.push(parsed);
     }
@@ -281,7 +319,7 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
       lastToolSeq: number;
     }>();
     for (const entry of entries) {
-      if (!entry.turnId) continue;
+      if (!entry.turnId || entry.kind === "notice") continue;
       const turn = turns.get(entry.turnId) ?? {
         firstSeq: entry.seq,
         lastAssistant: null,
@@ -319,7 +357,7 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
         anonymousToolSeq = Number.NEGATIVE_INFINITY;
         continue;
       }
-      if (entry.turnId) continue;
+      if (entry.turnId || entry.kind === "notice") continue;
       if (entry.kind === "assistant") {
         anonymousAssistant = entry;
       } else {
@@ -354,63 +392,69 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
   }
 
   function isKnown(request: { id: string | null; text: string | null }): boolean {
-    return (
-      (request.id !== null && knownAssistantIds.has(request.id)) ||
-      (request.text !== null && knownAssistantTexts.has(request.text))
-    );
+    if (request.id !== null) return knownAssistantIds.has(request.id);
+    return request.text !== null && knownAssistantTexts.has(request.text);
   }
 
   function effectiveAgentStatus(): string | undefined {
     return eventAgentStatus ?? snapshotAgentStatus ?? timelineAgentStatus;
   }
 
-  function isSelectedFinal(request: { id: string | null; text: string | null }): boolean {
-    return (
-      (request.id !== null && finalIds.has(request.id)) ||
-      (request.text !== null && (
-        finalTexts.has(request.text) ||
-        finalTextByCanonicalText.has(canonicalAssistantText(request.text))
-      ))
-    );
+  function finalText(messageId: string | null, text: string | null): string | null {
+    // Only anonymous renderers can use text from any turn. For a reused
+    // provider ID require the complete text of a final with that same ID.
+    if (messageId !== null) {
+      const indexed = finalTextById.get(messageId);
+      if (indexed !== undefined) return indexed;
+      if (text === null) return null;
+      return finalTextByReusedId.get(messageId)?.get(canonicalAssistantText(text)) ?? null;
+    }
+    if (text === null) return null;
+    if (finalTexts.has(text)) return stripTrailingHiddenAssistantMetadata(text);
+    return finalTextByCanonicalText.get(canonicalAssistantText(text)) ?? null;
   }
 
   function publishFinals(): void {
     const deduped = allEntries();
+    earliestTime = deduped.find(entry => entry.timestamp !== undefined)?.timestamp ?? 0;
+    publishTimelineUsers(scope, deduped);
     const idCounts = new Map<string, number>();
     for (const entry of deduped) {
-      if (entry.kind === "assistant" && entry.id && entry.idSafe) {
+      if (entry.kind === "assistant" && entry.id) {
         idCounts.set(entry.id, (idCounts.get(entry.id) ?? 0) + 1);
       }
     }
 
-    const nextIds = new Set<string>();
     const nextTexts = new Set<string>();
     const nextTextById = new Map<string, string>();
+    const nextTextByReusedId = new Map<string, Map<string, string>>();
     const nextTextByCanonicalText = new Map<string, string>();
     const selection = selectFinalEntries(deduped, effectiveAgentStatus());
     for (const entry of selection) {
-      if (entry.text) {
-        nextTexts.add(entry.text);
-        const canonical = canonicalAssistantText(entry.text);
-        if (canonical.length > 0) {
-          nextTextByCanonicalText.set(canonical, stripTrailingHiddenAssistantMetadata(entry.text));
-        }
-      }
-      if (entry.id && entry.idSafe && entry.text && idCounts.get(entry.id) === 1) {
-        nextIds.add(entry.id);
-        nextTextById.set(entry.id, stripTrailingHiddenAssistantMetadata(entry.text));
+      if (!entry.text) continue;
+      nextTexts.add(entry.text);
+      const canonical = canonicalAssistantText(entry.text);
+      const visible = stripTrailingHiddenAssistantMetadata(entry.text);
+      if (canonical) nextTextByCanonicalText.set(canonical, visible);
+      if (!entry.id) continue;
+      if (entry.idSafe && idCounts.get(entry.id) === 1) {
+        nextTextById.set(entry.id, visible);
+      } else if (canonical) {
+        const matches = nextTextByReusedId.get(entry.id) ?? new Map<string, string>();
+        matches.set(canonical, visible);
+        nextTextByReusedId.set(entry.id, matches);
       }
     }
     const changed = !(
-      sameSet(finalIds, nextIds) &&
       sameSet(finalTexts, nextTexts) &&
       sameMap(finalTextById, nextTextById) &&
+      sameMap(finalTextByReusedId, nextTextByReusedId, sameMap) &&
       sameMap(finalTextByCanonicalText, nextTextByCanonicalText)
     );
     if (!changed) return;
-    finalIds = nextIds;
     finalTexts = nextTexts;
     finalTextById = nextTextById;
+    finalTextByReusedId = nextTextByReusedId;
     finalTextByCanonicalText = nextTextByCanonicalText;
     version += 1;
     for (const listener of listeners) listener();
@@ -422,15 +466,26 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
     }
   }
 
+  function needsHistory(): boolean {
+    if (requestedMessages.size) return true;
+    // Do not walk older pages for an optimistic message still awaiting its
+    // acknowledgement. The mounted card must be at the history boundary.
+    for (const { id, timestamp } of visibleUsers) {
+      if (timestamp <= earliestTime && !hasTimelineUser(scope, id, timestamp)) return true;
+    }
+    return false;
+  }
+
   function startBackfill(): void {
     if (
-      stopped || olderComplete || backfillInFlight || backfillBlockedByRpc ||
-      requestedMessages.size === 0 || !olderCursor
+      stopped || !active || olderComplete || backfillInFlight || backfillBlockedByRpc ||
+      !olderCursor || !needsHistory()
     ) return;
+    const generation = historyVersion;
     const run = async (): Promise<void> => {
       let pages = 0;
       try {
-        while (!stopped && !olderComplete && requestedMessages.size > 0 && pages < 12) {
+        while (!stopped && active && !olderComplete && needsHistory() && pages < 12) {
           const cursor = olderCursor;
           if (!cursor) {
             olderComplete = true;
@@ -453,7 +508,7 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
           }
           if (outcome.kind === "rejected") throw outcome.error;
           const page = outcome.page;
-          if (stopped) return;
+          if (stopped || generation !== historyVersion) return;
           if (page.startCursor?.epoch && timelineEpoch && page.startCursor.epoch !== timelineEpoch) {
             olderEntries.clear();
             invalidateEntries();
@@ -480,12 +535,18 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
     let operation: Promise<void>;
     operation = run().finally(() => {
       if (backfillInFlight === operation) backfillInFlight = null;
+      if (generation !== historyVersion) startBackfill();
     });
     backfillInFlight = operation;
   }
 
   function scheduleRefresh(delayMs = 400): void {
-    if (stopped || !active || refreshTimer) return;
+    if (stopped || !active) return;
+    if (refreshTimer) {
+      if (delayMs > 0) return;
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
     if (refreshBlockedByRpc) {
       refreshQueued = true;
       return;
@@ -499,44 +560,33 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
   async function refreshOnce(): Promise<void> {
     if (stopped || !active || refreshBlockedByRpc) return;
     try {
-      let payload: TimelinePage | null = null;
-      let payloadStatusRevision = statusRevision;
-      const attempts = [
-        { direction: "tail", limit: INITIAL_TAIL_ENTRIES },
-        undefined,
-        { limit: INITIAL_TAIL_ENTRIES },
-      ] as const;
-      for (const attempt of attempts) {
-        const requestStatusRevision = statusRevision;
-        const outcome = await refetchWithTimeout(timeline, attempt, 4000);
-        if (outcome.kind === "timed-out") {
-          let blocker: Promise<void>;
-          blocker = outcome.pending.finally(() => {
-            if (refreshBlockedByRpc !== blocker) return;
-            refreshBlockedByRpc = null;
-            if (stopped) return;
-            if (!active) refreshWhilePaused = true;
-            else scheduleRefresh(0);
-          });
-          refreshBlockedByRpc = blocker;
-          return;
-        }
-        if (outcome.kind === "rejected") continue;
-        payload = outcome.page;
-        payloadStatusRevision = requestStatusRevision;
-        break;
+      const generation = historyVersion;
+      const payloadStatusRevision = statusRevision;
+      const outcome = await refetchWithTimeout(timeline, {
+        direction: "tail",
+        limit: INITIAL_TAIL_ENTRIES,
+        ...(terminalReconciliationRevision !== null ? { wholeTurns: true } : {}),
+      }, 4000);
+      if (outcome.kind === "timed-out") {
+        let blocker: Promise<void>;
+        blocker = outcome.pending.finally(() => {
+          if (refreshBlockedByRpc !== blocker) return;
+          refreshBlockedByRpc = null;
+          if (stopped) return;
+          if (!active) refreshWhilePaused = true;
+          else scheduleRefresh(0);
+        });
+        refreshBlockedByRpc = blocker;
+        return;
       }
-      if (!payload || stopped) return;
-
+      if (stopped || generation !== historyVersion) return;
+      if (outcome.kind === "rejected") {
+        scheduleRefresh(5_000);
+        return;
+      }
+      const payload = outcome.page;
       const nextEpoch = payload.startCursor?.epoch ?? null;
-      if (timelineEpoch && nextEpoch && nextEpoch !== timelineEpoch) {
-        olderEntries.clear();
-        liveEntries.clear();
-        finalIds = new Set();
-        finalTexts = new Set();
-        finalTextById = new Map();
-        finalTextByCanonicalText = new Map();
-      }
+      if (timelineEpoch && nextEpoch && nextEpoch !== timelineEpoch) resetTimeline(nextEpoch);
       if (nextEpoch) timelineEpoch = nextEpoch;
       timelineAgentStatus = payload.agent?.status;
       olderCursor = payload.startCursor ?? null;
@@ -562,25 +612,15 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
         if (payloadClosed) eventAgentStatus = undefined;
       }
       const coveredByPayload = (seq: number): boolean => payload.entries.some(
-        (entry) => (entry.seqStart ?? entry.seqEnd) <= seq && seq <= entry.seqEnd,
+        (entry) => (payloadClosed || (entry.seqStart ?? entry.seqEnd) < entry.seqEnd) &&
+          (entry.seqStart ?? entry.seqEnd) <= seq && seq <= entry.seqEnd,
       );
       const overlay = [...liveEntries].sort(([left], [right]) => left - right);
       for (const [seq, entry] of overlay) {
-        // Once Paseo publishes a closed canonical snapshot, its accumulated
-        // row supersedes partial live fragments from the same sequence range.
-        // Keep later events, and keep live overlays while the turn is running.
-        if (payloadClosed && coveredByPayload(seq)) {
-          liveEntries.delete(seq);
-          continue;
-        }
-        if (!entry) {
-          tailEntries.delete(seq);
-          continue;
-        }
-        const previous = tailEntries.get(entry.seqStart - 1);
-        const merged = mergeAssistantEntries(previous, entry);
-        if (merged && previous) tailEntries.delete(previous.seq);
-        tailEntries.set(seq, merged ?? entry);
+        // A consolidated row already includes every covered delta, even
+        // while running. Keep same-sequence edits to unmerged live rows.
+        if (coveredByPayload(seq)) liveEntries.delete(seq);
+        else applyLive(seq, entry);
       }
       trimIncrementalTail();
       lastObservedSeq = payload.entries.reduce(
@@ -594,7 +634,7 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
       publishFinals();
       startBackfill();
     } catch {
-      // Timeline events and the polling fallback provide the next retry.
+      scheduleRefresh(5_000);
     }
   }
 
@@ -605,24 +645,26 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
       return refreshInFlight;
     }
     const run = async (): Promise<void> => {
-      do {
-        refreshQueued = false;
-        await refreshOnce();
-      } while (refreshQueued && !stopped);
+      try {
+        do {
+          refreshQueued = false;
+          await refreshOnce();
+        } while (refreshQueued && !stopped);
+      } finally {
+        // A renderer can mount in the very next microtask. Release the flight
+        // together with the last queue check so it can start a fresh read.
+        refreshInFlight = null;
+      }
     };
-    let operation: Promise<void>;
-    operation = run().finally(() => {
-      if (refreshInFlight === operation) refreshInFlight = null;
-    });
-    refreshInFlight = operation;
-    return operation;
+    refreshInFlight = run();
+    return refreshInFlight;
   }
 
   function reconcileUnknownLiveCandidates(): void {
     const status = effectiveAgentStatus();
     if (
       stopped || !active || status === undefined || status === "running" || status === "initializing" ||
-      liveReconciliationInFlight || ![...liveCandidates.values()].some((candidate) => !isSelectedFinal(candidate))
+      liveReconciliationInFlight || ![...liveCandidates.values()].some(({ id, text }) => finalText(id, text) === null)
     ) return;
     let operation: Promise<void>;
     operation = refresh().finally(() => {
@@ -659,6 +701,9 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
   }
 
   function resetTimeline(epoch: string | null): void {
+    historyVersion += 1;
+    requestedMessages.clear();
+    for (const [key, request] of mountedMessages) requestedMessages.set(key, request);
     discardIncrementalPublication();
     olderEntries.clear();
     tailEntries.clear();
@@ -695,6 +740,10 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
       let oldest = Number.POSITIVE_INFINITY;
       for (const seq of liveEntries.keys()) oldest = Math.min(oldest, seq);
       if (!Number.isFinite(oldest)) break;
+      // Preserve the prefix of a long stream when the raw replay buffer
+      // fills up. Later snapshots can still absorb individual recent deltas.
+      const merged = mergeAssistantEntries(liveEntries.get(oldest), liveEntries.get(oldest + 1));
+      if (merged) liveEntries.set(oldest + 1, merged);
       liveEntries.delete(oldest);
     }
     if (tailTrimmed && timelineEpoch && firstRetained !== undefined) {
@@ -706,11 +755,11 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
   function handleTimelineEvent(message: TimelineSubscriptionEvent): void {
     const event = message && typeof message === "object" ? message.event : undefined;
     if (!event || typeof event !== "object" || typeof event.type !== "string") {
-      // Compatibility with older SDKs that only sent an invalidation signal.
+      // A malformed event cannot be applied incrementally.
       scheduleRefresh();
       return;
     }
-    if (event.type === "replacement") {
+    if (event.type === "subscription_restored" || event.type === "rewind" || event.type === "replacement") {
       const replacementEpoch = typeof event.epoch === "string"
         ? event.epoch
         : typeof message.epoch === "string"
@@ -739,24 +788,13 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
         return;
       }
 
-      const previousSeq = lastObservedSeq;
-      const previous = previousSeq === null ? undefined : tailEntries.get(previousSeq);
-      const candidate = parseEntry(
-        event.item,
-        event.turnId,
-        seq,
-        liveEntries.get(seq) ?? tailEntries.get(seq),
-        true,
-      );
-      const merged = mergeAssistantEntries(previous, candidate);
-      const parsed = merged ?? candidate;
-      if (merged && previousSeq !== null) {
-        tailEntries.delete(previousSeq);
-        liveEntries.set(previousSeq, null);
-      }
-      liveEntries.set(seq, parsed);
-      if (parsed) tailEntries.set(seq, parsed);
-      else tailEntries.delete(seq);
+      const existing = tailEntries.get(seq);
+      if (existing && existing.seqStart < seq) return; // replay of the last delta in a merged row
+      const entry = parseEntry(event.item, event.turnId, seq, message.timestamp, true);
+      // Keep raw sequences separate from the projected tail. A racing
+      // snapshot may already cover just the first part of this stream.
+      liveEntries.set(seq, entry);
+      applyLive(seq, entry);
       lastObservedSeq = Math.max(lastObservedSeq ?? seq, seq);
       trimIncrementalTail();
       scheduleIncrementalPublication();
@@ -786,46 +824,100 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
     }
   }
 
-  function start(): void {
-    if (started) return;
-    started = true;
-    active = true;
-    stopped = false;
+  function disconnect(): void {
+    subscriptionVersion += 1;
+    const unsubscribe = timelineUnsubscribe;
+    timelineUnsubscribe = null;
+    unsubscribe?.();
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+
+  function observe(): void {
+    if (stopped || !active || timelineUnsubscribe || retryTimer) return;
+    const current = ++subscriptionVersion;
+    function failed(): void {
+      if (current !== subscriptionVersion) return;
+      disconnect();
+      if (stopped || !active) return;
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        observe();
+      }, retryDelay);
+      retryDelay = Math.min(30_000, retryDelay * 2);
+    }
+    function ready(): void {
+      if (current !== subscriptionVersion) return;
+      retryDelay = 1_000;
+      if (!active) {
+        refreshWhilePaused = true;
+        return;
+      }
+      if (current > 1) resetTimeline(null);
+      void refresh();
+    }
     try {
       const cleanup = timeline.subscribe((message) => {
+        if (current !== subscriptionVersion) return;
+        const update = message as TimelineSubscriptionEvent | undefined;
+        if (update?.event?.type === "error") {
+          failed();
+          return;
+        }
         if (!active) {
           refreshWhilePaused = true;
           return;
         }
         handleTimelineEvent(message as TimelineSubscriptionEvent);
       });
-      if (typeof cleanup === "function") timelineUnsubscribe = cleanup as () => void;
+      if (current !== subscriptionVersion) {
+        cleanup();
+        void cleanup.ready?.catch(() => {});
+        return;
+      }
+      timelineUnsubscribe = cleanup;
+      // Read after the membership acknowledgement so no row can slip
+      // between the initial snapshot and the first live event.
+      if (cleanup.ready) void cleanup.ready.then(ready, failed);
+      else ready();
     } catch {
-      pollTimer = setInterval(() => void refresh(), 5000);
+      failed();
     }
-    void refresh();
+  }
+
+  function start(): void {
+    if (started) return;
+    started = true;
+    active = true;
+    observe();
   }
 
   function pause(): void {
     if (stopped || !active) return;
     active = false;
-    if (refreshTimer) clearTimeout(refreshTimer);
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
+      refreshWhilePaused = true;
+    }
     if (incrementalTimer) clearTimeout(incrementalTimer);
     refreshTimer = null;
     incrementalTimer = null;
-    if (pollTimer) clearInterval(pollTimer);
-    pollTimer = null;
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = null;
   }
 
   function resume(): void {
     if (stopped || active) return;
     active = true;
-    if (!timelineUnsubscribe && !pollTimer) {
-      pollTimer = setInterval(() => void refresh(), 5000);
-    }
-    if (refreshWhilePaused) {
+    if (!timelineUnsubscribe) {
       refreshWhilePaused = false;
+      observe();
+    } else if (refreshWhilePaused) {
+      refreshWhilePaused = false;
+      resetTimeline(null);
       scheduleRefresh(0);
+    } else {
+      startBackfill();
     }
     if (incrementalDirty) scheduleIncrementalPublication();
   }
@@ -836,13 +928,11 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
     active = false;
     if (refreshTimer) clearTimeout(refreshTimer);
     if (incrementalTimer) clearTimeout(incrementalTimer);
-    if (pollTimer) clearInterval(pollTimer);
+    disconnect();
     refreshTimer = null;
     incrementalTimer = null;
     incrementalDirty = false;
-    pollTimer = null;
-    timelineUnsubscribe?.();
-    timelineUnsubscribe = null;
+
     listeners.clear();
   }
 
@@ -874,37 +964,32 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
       return () => listeners.delete(cb);
     },
     isFinal(messageId: string | null): boolean {
-      return messageId !== null && finalIds.has(messageId);
+      return messageId !== null && finalTextById.has(messageId);
     },
-    isFinalText(text: string | null): boolean {
-      return text !== null && (
-        finalTexts.has(text) || finalTextByCanonicalText.has(canonicalAssistantText(text))
-      );
-    },
-    finalText(messageId: string | null, text: string | null): string | null {
-      if (messageId !== null) {
-        const indexedText = finalTextById.get(messageId);
-        if (indexedText !== undefined) return indexedText;
-      }
-      if (text === null) return null;
-      if (finalTexts.has(text)) return stripTrailingHiddenAssistantMetadata(text);
-      return finalTextByCanonicalText.get(canonicalAssistantText(text)) ?? null;
-    },
+    finalText,
     trackLiveCandidate(sourceKey: string, messageId: string | null, text: string | null): void {
       if (stopped || (messageId === null && text === null)) return;
       requestedMessages.delete(sourceKey);
+      mountedMessages.delete(sourceKey);
       reconciledCompletedCandidates.delete(sourceKey);
       liveCandidates.set(sourceKey, { id: messageId, text });
       reconcileUnknownLiveCandidates();
+    },
+    watchUser(id, timestamp) {
+      const row = { id, timestamp };
+      visibleUsers.add(row);
+      startBackfill();
+      return () => { visibleUsers.delete(row); };
     },
     ensureKnown(sourceKey: string, messageId: string | null, text: string | null): void {
       if (stopped || (messageId === null && text === null)) return;
       liveCandidates.delete(sourceKey);
       flushIncrementalPublication();
       const request = { id: messageId, text };
+      mountedMessages.set(sourceKey, request);
       const previousReconciliation = reconciledCompletedCandidates.get(sourceKey);
       const needsTerminalReconciliation =
-        !isSelectedFinal(request) &&
+        finalText(messageId, text) === null &&
         (effectiveAgentStatus() === "running" || effectiveAgentStatus() === "initializing") &&
         (
           !previousReconciliation ||
@@ -928,6 +1013,7 @@ function createAgentTurnIndex(timeline: TimelineHandle): AgentTurnIndex {
     forgetKnown(sourceKey: string): void {
       liveCandidates.delete(sourceKey);
       requestedMessages.delete(sourceKey);
+      mountedMessages.delete(sourceKey);
       reconciledCompletedCandidates.delete(sourceKey);
     },
     diagnostics(): { tailEntries: number; liveEntries: number } {
@@ -961,7 +1047,6 @@ type TurnFinalFragment = {
   phase: "streaming" | "complete";
   order: number;
   visible: boolean;
-  finalTextMatch: boolean;
   token: symbol;
 };
 
@@ -1085,19 +1170,15 @@ export function mountTurnFinalFragment(input: TurnFinalFragmentInput): {
       : appendOnly
         ? hasRenderableText(next.text.slice(existing.text.length))
         : hasRenderableText(next.text);
-    const oldFinalText = existing?.finalTextMatch ?? false;
-    // A running fragment cannot own a completed-turn card. Avoid normalizing
-    // the growing message on every streamed chunk; completion and index
-    // invalidations still rebuild the exact final-card position.
-    const nextFinalText = next.phase === "complete"
-      ? (index?.isFinalText(next.text) ?? false)
-      : false;
+    // Keep ordinary streaming appends local. Completion or a rewritten
+    // completed row can change which sibling owns the full response.
     const previousMessageId = existing?.messageId ?? null;
     const topologyChanged = !existing ||
       existing.messageId !== next.messageId ||
       existing.timestamp !== next.timestamp ||
       existing.visible !== visible ||
-      oldFinalText !== nextFinalText;
+      existing.phase !== next.phase ||
+      (next.phase === "complete" && existing.text !== next.text);
     const affected = topologyChanged
       ? affectedFragmentSources(input.agentId, input.sourceKey, previousMessageId, next.messageId)
       : null;
@@ -1109,7 +1190,6 @@ export function mountTurnFinalFragment(input: TurnFinalFragmentInput): {
       phase: next.phase,
       order: existing?.order ?? nextFinalFragmentOrder++,
       visible,
-      finalTextMatch: nextFinalText,
       token,
     });
     updateFragmentMessageIndex(input.agentId, input.sourceKey, previousMessageId, next.messageId);
@@ -1190,12 +1270,20 @@ export function getTurnFinalCardPosition(
       const siblings = groups.get(fragment.messageId) ?? [];
       siblings.push(fragment);
       groups.set(fragment.messageId, siblings);
-    } else if (index.isFinalText(fragment.text)) {
+    } else if (index.finalText(fragment.messageId, fragment.text) !== null) {
       positions.set(fragment.sourceKey, "single");
     }
   }
-  for (const siblings of groups.values()) {
-    const consolidated = siblings.find((candidate) => index.isFinalText(candidate.text));
+  for (const [messageId, siblings] of groups) {
+    if (siblings.length === 1) {
+      positions.set(siblings[0].sourceKey, "single");
+      continue;
+    }
+    // A short fragment may repeat the entire answer from a different turn.
+    // Only the indexed text for this message can replace its other slices.
+    const full = index.finalText(messageId, null);
+    const canonical = full && canonicalAssistantText(full);
+    const consolidated = canonical && siblings.find(candidate => canonicalAssistantText(candidate.text) === canonical);
     if (consolidated) {
       positions.set(consolidated.sourceKey, "single");
       continue;
@@ -1204,19 +1292,38 @@ export function getTurnFinalCardPosition(
     siblings.forEach((fragment, position) => {
       positions.set(
         fragment.sourceKey,
-        siblings.length === 1
-          ? "single"
-          : position === 0
-            ? "start"
-            : position === siblings.length - 1
-              ? "end"
-              : "middle",
+        position === 0 ? "start" : position === siblings.length - 1 ? "end" : "middle",
       );
     });
   }
   finalFragmentPositionBuilds.set(agentId, (finalFragmentPositionBuilds.get(agentId) ?? 0) + 1);
   finalFragmentPositionCache.set(agentId, { fragmentVersion, indexVersion: index.version, positions });
   return positions.get(sourceKey) ?? "none";
+}
+
+/** One provider message may have several mounted renderers before consolidation. */
+export function reviewFragmentRole(scope: string, key: string): "only" | "first" | "part" | "hidden" {
+  const rows = finalFragments.get(scope);
+  const own = rows?.get(key);
+  if (!own?.messageId) return "only";
+  if (!own.visible) return "hidden";
+  const siblings = finalFragmentSourcesByMessage.get(scope)?.get(own.messageId);
+  if (!siblings || siblings.size < 2) return "only";
+  const position = getTurnFinalCardPosition(scope, key);
+  if (position === "single") return "only";
+  if (position === "start") return "first";
+  if (position !== "none") return "part";
+  // Live siblings may not have a final position yet. Only one can carry a
+  // general comment. Once the consolidated row mounts it owns all comments.
+  let role: "only" | "first" | "part" = "only";
+  for (const otherKey of siblings) {
+    const other = rows?.get(otherKey);
+    if (!other?.visible || other === own) continue;
+    if (getTurnFinalCardPosition(scope, otherKey) === "single") return "hidden";
+    if (role === "only") role = "first";
+    if (other.timestamp < own.timestamp || (other.timestamp === own.timestamp && other.order < own.order)) role = "part";
+  }
+  return role;
 }
 
 /** Exact completed response owned by the visible end of one final card. */
@@ -1237,7 +1344,13 @@ function disposeStoredIndex(agentId: string, stored: StoredIndex): void {
   stored.disposalTimer = null;
   stored.unsubscribe();
   stored.index.stop();
+  forgetTimelineUsers(agentId);
   stores.delete(agentId);
+}
+
+/** Register a visible user row after retaining its agent's shared timeline. */
+export function retainTimelineUser(scope: string, id: string | null, timestamp: number): () => void {
+  return stores.get(scope)?.index.watchUser(id, timestamp) ?? (() => {});
 }
 
 /** Retains one shared index per agent and keeps it warm across virtualized remounts. */
@@ -1249,7 +1362,7 @@ export function retainTurnIndex(
   let stored = stores.get(agentId);
   if (!stored) {
     try {
-      const index = createAgentTurnIndex(timeline);
+      const index = createAgentTurnIndex(timeline, agentId);
       const unsubscribe = index.subscribe(() => {
         for (const listener of listeners.get(agentId) ?? []) listener();
       });
@@ -1276,7 +1389,7 @@ export function retainTurnIndex(
     if (released) return;
     released = true;
     const current = stores.get(agentId);
-    if (!current) return;
+    if (!current || current !== stored) return;
     current.references -= 1;
     if (current.references > 0) return;
     current.index.pause();
@@ -1295,6 +1408,7 @@ export function retainTurnIndex(
 export function disposeTurnIndexes(): void {
   for (const [agentId, stored] of stores) disposeStoredIndex(agentId, stored);
   stores.clear();
+  disposeTimelineUsers();
   listeners.clear();
   finalFragments.clear();
   finalFragmentSourcesByMessage.clear();
@@ -1328,7 +1442,7 @@ export function isTurnFinalMessage(agentId: string, messageId: string | null): b
 }
 
 export function isTurnFinalText(agentId: string, text: string | null): boolean {
-  return stores.get(agentId)?.index.isFinalText(text) ?? false;
+  return stores.get(agentId)?.index.finalText(null, text) != null;
 }
 
 /** Applies the host agent snapshot without waiting for another timeline RPC. */

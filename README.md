@@ -2,46 +2,115 @@
 
 A [Paseo](https://paseo.sh) plugin for commenting on agent responses inline and sending the comments back as a review.
 
-## What it does
+**Requires Paseo 0.22.3 or later on both the app and daemon.** The client uses
+the 0.22.3 plugin SDK. Enable plugins on the daemon and allow the plugin in
+each app where you want to use it.
 
-- Replaces each assistant response with Markdown that supports inline review. Use Cmd/Ctrl + click on desktop or double-tap on mobile to comment on text, headings, quotes, callouts, footnotes and individual table cells. Cells also offer a long-press comment action in the native app. Images and details sections have dedicated comment buttons. Text uses the plugin's own CommonMark-style parser with GFM tables because Paseo does not expose its native markdown renderer to plugins.
-- **Comment on response** appears once on each final response card and adds general feedback for the whole response. General comments appear before targeted comments in the panel and in the review sent to the agent.
-- Native user-message cards include a visible Copy icon that copies the original message, including its Markdown formatting. Touch browsers keep Paseo's original message actions visible without hover.
-- For Codex, user-message images omitted by Paseo's plugin timeline are recovered from the agent's session on the daemon. They appear as thumbnails inside our mobile cards and missing desktop attachment rails, and open the shared zoom viewer. Recovery requires a unique message match and a readable Codex session; older attachments outside the bounded recent index may be unavailable. It does not require changes to Paseo or the native app.
-- The enlarged image carousel, image links and file tabs share a viewer with pinch/pan and zoom controls. Oversized local images are compressed into detailed previews without changing the original; transfers remain capped at 3 MiB on mobile and 5 MiB on desktop. Loaded images use a shared LRU: up to 8 entries / 24 MiB on mobile and 16 entries / 64 MiB on desktop, counting retained Base64 strings conservatively. Returning to an image or reopening its viewer shares pending loads. After one minute, cached images stay visible while a file-version check avoids retransmitting unchanged files. Visible images remain retained until their viewer closes; the platform owns decoded-image memory.
-- Adds a "Review (n)" composer pill for every agent that opens the plugin panel.
-- On web, the enlarged carousel can download the selected original local image, with progress and bounded transfer chunks.
-- Comments persist in the daemon store and carry a status: **pending** comments are included in the next "Send to agent"; **sent** comments stay visible as muted conversation context (and can be re-opened).
-- The agent panel offers:
-  - **Send to agent**: sends the pending comments (plus an optional note) directly to the agent through the SDK and marks them sent.
-  - **Clear**: discards the agent's comments.
+Your messages appear in blue on the right, sized to fit their text. Sent
+reviews use the same blue in a full-width row that starts collapsed.
+Replies from the agent you’re chatting with keep the usual review controls. Messages
+from other agents start collapsed in a violet row. Select the sender to read
+the full message, copy it or collapse it again.
+
+## Review a response
+
+1. **Pick a passage.** Cmd-click on macOS, Ctrl-click on Windows or Linux, or
+   double-tap on touch screens. You can comment on paragraphs, list items,
+   code lines, headings, quotes, callouts, footnotes and table cells. Images
+   and details sections have comment buttons. Use **Comment on response** for
+   feedback on the whole answer.
+2. **Save a comment.** Press Cmd/Ctrl+Enter in the editor to save or Escape
+   to cancel. Pending comments appear inline and in the workspace badge.
+   Comments stay in the review until you send, mark or delete them.
+3. **Open Review** above the composer or search for **Open review** in the
+   Command Center. Edit the comments, reopen a sent comment, or add an
+   optional note. The tab preserves the note when you switch away.
+4. **Send** the pending comments and the note, or press Cmd/Ctrl+Shift+Enter
+   in the note field. General feedback comes first. If the agent is busy,
+   the panel queues the review. The quick-send button above the composer
+   sends pending comments without the note and offers an explicit interrupt
+   action when the agent is working.
+
+**Insert in composer** appends the review to the existing draft so you can
+edit it before sending. Insertion leaves the comments pending. If you send
+the draft yourself, use **Mark all as sent** in the review tab. Editing a
+sent comment reopens it. **Clear** asks for confirmation before deleting
+the agent’s comments and the current note. If the list changes while you
+decide, review the updated list and confirm again.
+
+If another device changes or deletes a comment while you edit it, the
+editor keeps your draft. Choose **Save as new** to add it as a separate
+comment or **Cancel** to discard your draft. A queued review counts as
+sent once Paseo accepts it.
+
+The interface follows Paseo’s language (English and Spanish) and font sizes.
+Under **Settings → Plugins → Inline review**, you can hide quick send, show
+a pending count below the chat, or switch between Paseo’s file viewer and
+the plugin preview for workspace files. Each device has its own settings.
+Paseo controls the reading width under **Appearance → Layout → Content width**.
+
+## Working with several hosts
+
+Install the plugin on each daemon you use. Devices connected to the same
+daemon share its comments and their pending or sent status. Each daemon
+keeps its own store, even when two hosts have projects with the same name.
+The workspace badge counts pending comments on that host. Links such as
+`~/guide.md` open the file in the home directory of the agent’s host.
+
+When a connection drops or another device changes a comment, the plugin
+refreshes the review before you can send it or insert it into a draft.
+If the refresh fails, open **Review** and choose **Retry**. Your edits
+stay in the editor while you wait.
+
+## Files, images and storage
+
+- Follow a workspace link to open the file at the referenced lines. The
+  plugin keeps a separate preview for images, archives and files outside the
+  workspace. It supports Markdown previews, syntax highlighting and image
+  zoom. Opening another line in the same file reuses its tab.
+- Browsers with a file save picker can download local originals up to 1 GiB.
+  Transfers use binary chunks with progress and stop if the file changes.
+  Viewer transfers are capped at 3 MiB on compact layouts and 5 MiB on
+  desktop. macOS daemons can generate smaller previews without changing
+  the original. On hosts without thumbnail support, you can still open
+  recovered attachments within the viewer limit.
+- On the web and desktop, select **View gallery** next to a message with
+  two or more attached images to browse them together. You can still open
+  individual attachments in Paseo’s viewer.
+- In an agent’s reply, consecutive images share a gallery even across blank
+  lines. Text between images starts a new group. On compact screens, select
+  **Load previews** to see the photos. Comments follow the selected image.
+- For missing attachments, the plugin checks the public timeline first.
+  For Codex, it can recover an image from the local session on the daemon
+  when there is a unique match. Older or ambiguous images may be unavailable.
+- The daemon stores comments, passage snapshots, statuses and deleted IDs in
+  `$PASEO_HOME/plugin-data/inline-review/comments.json`. The default home is
+  `~/.paseo`. If a save fails, the panel shows a warning and retries
+  automatically. Keep the app open until it clears.
+  Comments reach the agent only through a message you send.
 
 ## Install
 
-```bash
-paseo plugin add github:tonyredondo/paseo-inline-review
-```
-
-Paseo runs the plugin's declared build steps during managed installs and
-updates. They install the pinned npm dependencies and generate the minified
-client entry automatically; a failed build leaves the previous installed
-version active.
-
-or from a local checkout:
+To install the repository’s published default branch, run the following
+command on the host.
 
 ```bash
-npm install
-paseo plugin install /path/to/paseo-inline-review
+paseo plugin install github:tonyredondo/paseo-inline-review
 ```
 
-`npm install` also generates the client entry through the package `prepare`
-hook. This keeps local installation compatible with Paseo versions that
-predate managed plugin builds.
+Managed installs run `npm ci --ignore-scripts` and `npm run build:client`
+from the manifest. For an unpublished branch, run these commands from its
+checkout on the host. The npm `prepare` hook builds the client locally.
+
+```bash
+npm ci
+paseo plugin install "$PWD"
+```
 
 ## Development
 
 ```bash
-npm install
+npm ci
 npm run dev                 # watch client/ and shared/ and rebuild on changes
 npm run typecheck
 npm test
@@ -51,25 +120,21 @@ paseo plugin logs inline-review
 
 The authored client entry is `client/plugin-entry.tsx`.
 `client/generated-entry.js` is an ignored, minified build artifact consumed by
-the stable `index.client.tsx` entry; do not edit it. `npm run build:client`
-updates it once, while `npm run dev` keeps it current during editing. The
-typecheck, test, performance, and reload commands rebuild it automatically.
-
-Performance checks:
+the stable `index.client.tsx` entry. Never edit it by hand. Run
+`npm run build:client` once or keep `npm run dev` active while editing.
+Typechecking, testing, benchmarking and reloading rebuild the entry.
 
 ```bash
 npm run benchmark:startup   # direct bundle versus the two-pass minified entry
-npm run perf                # rendering, stores, scanner cache, and transfer models
+npm run perf                # rendering, stores, scanner cache and transfers
 npm run size:client         # minified transfer proxy and client import boundary
-npm run size:installed      # authoritative bundle served by the running daemon
+npm run size:installed      # bundle served by the daemon after an actual reload
 ```
 
-The syntax highlighter keeps language data packed until first use and caches
-one immutable scanner template per canonical language. Host-card DOM styles
-use a five-second cross-bundle lease: a healthy reload takes ownership without
-flashing native bubbles, while a plugin that does not return still has its
-old card styles removed after the grace period.
+The syntax highlighter expands packed language data on first use and caches
+one immutable scanner template per language. The five-second cross-bundle
+lease lets the new plugin take over card styles during reload. If it never
+starts, the old bundle restores the host styles after the grace period.
 
-Requires Paseo >= 0.11.1 in both the app and daemon, with plugins enabled on the daemon (`Settings → Plugins → Enable plugins`, or `pluginsEnabled: true` in the daemon config). The plugin is built against SDK 0.11.2; its APIs are also available in 0.11.1.
-
-Paseo controls the reading width through **Settings → Appearance → Layout → Content width**. The plugin no longer widens timeline wrappers or changes native tool-row spacing. Existing experimental widening settings are ignored; reloading clears width overrides left by the old plugin without changing your saved Paseo appearance settings.
+See [implementation notes](implementation.md) for the API migration,
+remaining compatibility code and verification boundaries.

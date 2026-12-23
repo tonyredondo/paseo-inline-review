@@ -3,47 +3,75 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
+import { messageColors } from "../client/colors.ts";
 
-type Element = { type: string | ((props: Record<string, unknown>) => unknown); props: Record<string, unknown> };
-type Slot = { value?: unknown; cleanup?: () => void };
+type Element = { type: string | ((props: Record<string, unknown>) => unknown); props: Record<string, unknown>; key?: string };
+type Slot = { value?: unknown; cleanup?: () => void; deps?: unknown[] };
 const timers = new Map<number, { callback(): void; delay: number }>();
+const device: { maxTouchPoints?: number } = {};
 let nextTimer = 0;
 const bridge = {
-  current: null as Fixture | null,
+  current: null as HookScope | null,
   platform: { OS: "ios" },
   errors: [] as string[],
+  notices: [] as string[],
   copy: (_text: string): Promise<void> => Promise.reject(new Error("Missing fixture")),
   provider: "claude",
+  agents: [] as { id: string; hostId: string; title: string }[],
   loadImages: async (_input: unknown) => ({ status: "ready", images: [{ path: "/daemon/photo.png", alt: "Image" }] }),
 };
 const hostModules: Record<string, string> = {
-  react: `export const Fragment='Fragment', memo=fn=>fn, useMemo=fn=>fn(), useCallback=fn=>fn;
+  react: `export const Fragment='Fragment', memo=fn=>fn, useMemo=(fn,deps)=>__bridge.current.memo(fn,deps), useCallback=fn=>fn;
     export const useState=value=>__bridge.current.state(value), useRef=value=>__bridge.current.ref(value);
-    export const useEffect=effect=>__bridge.current.effect(effect), useLayoutEffect=useEffect;
+    export const useEffect=(effect,deps)=>__bridge.current.effect(effect,deps), useLayoutEffect=useEffect;
     export const useSyncExternalStore=(_subscribe,snapshot)=>snapshot();`,
-  "react/jsx-runtime": "export const Fragment='Fragment', jsx=(type,props)=>({type,props}), jsxs=jsx;",
+  "react/jsx-runtime": "export const Fragment='Fragment', jsx=(type,props,key)=>({type,props,key}), jsxs=jsx;",
   "react-native": `export const View='View', Text='Text', Pressable='Pressable', Image='Image', ScrollView='ScrollView', Modal='Modal', SafeAreaView='SafeAreaView', ActivityIndicator='ActivityIndicator';
     export const Platform=__bridge.platform, StyleSheet={hairlineWidth:1,create:v=>v}, PanResponder={create:v=>({panHandlers:v})}, Linking={openURL:()=>{}};`,
-  "@getpaseo/plugin": "export const defineRpc=v=>v, defineSettings=v=>v;",
-  "@getpaseo/plugin/client": "export const useRpc=contract=>contract.name==='review.user-images'?__bridge.loadImages:()=>{}, usePaseo=()=>{}, useAgent=(_id,selector)=>selector({provider:__bridge.provider}), useSettings=()=>{};",
-  "@getpaseo/plugin/client/react-native": `export const copyText=text=>__bridge.copy(text), useToast=()=>({error:message=>__bridge.errors.push(message)});
-    export const Icon='Icon', Modal='Modal', TextInput='TextInput', FlatList='FlatList', useRevealedText=text=>text;`,
+  "@getpaseo/plugin": "export const defineRpc=v=>v, defineSettings=v=>v, defineSubscription=v=>v;",
+  "@getpaseo/plugin/client": `export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null, useTabState=(tab,schema,fallback)=>[fallback,()=>{}], defineTranslations=v=>v, useTranslation=({resources})=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources.en[key]??resources.en[key+(args.count===1?'_one':'_other')])}); export const useRpc=contract=>contract.name==='review.user-images'?__bridge.loadImages:()=>{}, usePaseo=()=>({agents:{ref:()=>({timeline:{subscribe:()=>Object.assign(()=>{},{ready:new Promise(()=>{})})}})}}), useSettings=()=>{};
+    export const useHosts=()=>[{serverId:"remote",label:"Build Mac"}],
+      useAgents=({hosts,where})=>__bridge.agents.filter(a=>hosts.includes(a.hostId)&&where(a)),
+      useAgent=(ref,selector)=>selector({provider:__bridge.provider,...(typeof ref==="string"
+        ?__bridge.agents.find(a=>a.hostId==="host"&&a.id===ref):ref)});`,
+  "@getpaseo/plugin/client/ui": `export const ScrollView='ScrollView', Loading='Loading', SettingsRow='SettingsRow', SettingsSection='SettingsSection', SettingsSwitch='SettingsSwitch', Shortcut='Shortcut', Markdown='Markdown'; export const copyText=text=>__bridge.copy(text), useToast=()=>({error:message=>__bridge.errors.push(message),show:message=>__bridge.notices.push(message)});
+    export const Icon='Icon', Modal='Modal', TextInput='TextInput', FlatList='FlatList';`,
 };
 const bundle = await build({
-  stdin: { contents: 'export { UserMessageCard } from "./client/timeline";', resolveDir: process.cwd(), loader: "tsx" },
+  stdin: { contents: `
+    export { AgentMessageCard } from "./client/agent-message";
+    export { ReviewPanel } from "./client/panel";
+    export { hydrate } from "./client/review-store";
+    export { UserMessageCard, SentReviewCard, registerTimeline } from "./client/timeline";
+    export { publishTimelineUsers } from "./client/timeline-users";
+    export { disposeTurnIndexes } from "./client/turn-final-store";
+    export { revealExpandedHeader } from "./client/web";
+  `, resolveDir: process.cwd(), loader: "tsx" },
   bundle: true, write: false, format: "cjs", platform: "node", jsx: "automatic",
   plugins: [{ name: "user-copy-host", setup(builder) {
-    // Export the private component only in this test bundle.
+    // Export the private components only in this test bundle.
     builder.onLoad({ filter: /client\/timeline\.tsx$/ }, args => ({
-      contents: readFileSync(args.path, "utf8").replace("function UserMessageCard(", "export function UserMessageCard("), loader: "tsx",
+      contents: readFileSync(args.path, "utf8").replace(/function (UserMessageCard|SentReviewCard)\(/g, "export function $1("), loader: "tsx",
     }));
     builder.onResolve({ filter: /^(react|react-native|@getpaseo\/plugin)(\/.*)?$/ }, args => ({ path: args.path, namespace: "host" }));
     builder.onLoad({ filter: /.*/, namespace: "host" }, args => ({ contents: hostModules[args.path], loader: "js" }));
   } }],
 });
-const module = { exports: {} as { UserMessageCard(props: Record<string, unknown>): unknown } };
+type Card = (props: Record<string, unknown>) => Element;
+const module = { exports: {} as {
+  AgentMessageCard: Card;
+  ReviewPanel: Card;
+  hydrate: typeof import("../client/review-store.ts").hydrate;
+  registerTimeline(client: object, lease: symbol, cleanups: unknown[]): void;
+  UserMessageCard: Card;
+  SentReviewCard: Card;
+  revealExpandedHeader(view: unknown): (() => void) | undefined;
+  publishTimelineUsers(scope: string, rows: unknown[]): void;
+  disposeTurnIndexes(): void;
+} };
 runInNewContext(`(function(module,exports){${bundle.outputFiles[0].text}})(module,module.exports);`, {
-  module, __bridge: bridge, URL,
+  module, __bridge: bridge, navigator: device, URL, AbortController,
+  requestAnimationFrame: (fn: () => void) => fn(),
   setTimeout(callback: () => void, delay: number) { const id = ++nextTimer; timers.set(id, { callback, delay }); return id; },
   clearTimeout(id: number) { timers.delete(id); },
 });
@@ -53,36 +81,74 @@ function descendants(tree: unknown): Element[] {
   const node = tree as Element;
   return [node, ...descendants(node.props.children)];
 }
-class Fixture {
+class HookScope {
   slots: Slot[] = [];
   cursor = 0;
+  changed = false;
+  state(initial: unknown): [unknown, (value: unknown) => void] {
+    const slot = this.slots[this.cursor++] ??= { value: typeof initial === "function" ? initial() : initial };
+    return [slot.value, value => {
+      const next = typeof value === "function" ? value(slot.value) : value;
+      if (!Object.is(slot.value, next)) { slot.value = next; this.changed = true; }
+    }];
+  }
+  ref(initial: unknown): unknown { return (this.slots[this.cursor++] ??= { value: { current: initial } }).value; }
+  memo(fn: () => unknown, deps?: unknown[]): unknown {
+    const index = this.cursor++;
+    const previous = this.slots[index];
+    if (deps && previous?.deps?.length === deps.length && deps.every((value, i) => Object.is(value, previous.deps![i]))) {
+      return previous.value;
+    }
+    return (this.slots[index] = { value: fn(), deps }).value;
+  }
+  effect(effect: () => (() => void) | undefined, deps?: unknown[]): void {
+    const index = this.cursor++;
+    const previous = this.slots[index];
+    if (deps && previous?.deps?.length === deps.length && deps.every((value, i) => Object.is(value, previous.deps![i]))) return;
+    previous?.cleanup?.();
+    this.slots[index] = { deps, cleanup: effect() };
+  }
+  run(render: () => Element): Element {
+    for (let pass = 0; pass < 10; pass++) {
+      this.cursor = 0; this.changed = false; bridge.current = this;
+      try {
+        const node = render();
+        if (!this.changed) return node;
+      } finally { bridge.current = null; }
+    }
+    throw new Error("Component did not settle");
+  }
+  dispose(): void { this.slots.forEach(slot => slot.cleanup?.()); }
+}
+
+class Fixture {
+  scope = new HookScope();
   tree: unknown;
   requests: Array<{ text: string; resolve(): void; reject(error: Error): void }> = [];
   props: Record<string, unknown>;
-  constructor(text: string, compact = true) {
+  readonly card: Card;
+  constructor(text: string, compact = true, sender?: { id: string; title?: string; serverId?: string } | "review") {
+    this.card = sender === "review" ? module.exports.SentReviewCard
+      : sender ? module.exports.AgentMessageCard : module.exports.UserMessageCard;
     bridge.errors = []; timers.clear();
     bridge.copy = text => new Promise<void>((resolve, reject) => this.requests.push({ text, resolve, reject }));
     this.props = { host: { id: "host" }, agentId: "agent", item: { data: { messageId: "m", text } }, timestamp: new Date(0), layout: { platform: bridge.platform.OS, compact }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } };
+    if (sender && sender !== "review") this.props.item = { data: { callId: "delivery", sender, text } };
+    if (!sender) module.exports.publishTimelineUsers("4:hostagent", [{ user: { messageId: "m", timestamp: 0, text } }]);
     this.render();
   }
-  state(initial: unknown): [unknown, (value: unknown) => void] {
-    const slot = this.slots[this.cursor++] ??= { value: initial };
-    return [slot.value, value => { slot.value = typeof value === "function" ? value(slot.value) : value; }];
-  }
-  ref(initial: unknown): unknown { return (this.slots[this.cursor++] ??= { value: { current: initial } }).value; }
-  effect(effect: () => () => void): void {
-    const index = this.cursor++;
-    if (!this.slots[index]) this.slots[index] = { cleanup: effect() };
-  }
   render(): void {
-    this.cursor = 0; bridge.current = this;
-    try { this.tree = module.exports.UserMessageCard(this.props); } finally { bridge.current = null; }
+    this.tree = this.scope.run(() => {
+      let node = this.card(this.props);
+      while (typeof node.type === "function") node = node.type(node.props) as Element;
+      return node;
+    });
   }
   button(): Element { return descendants(this.tree).find(node => node.props.accessibilityRole === "button")!; }
   copied(): boolean { return descendants(this.button()).some(node => node.type === "Icon" && node.props.name === "Check"); }
   press(): void { (this.button().props.onPress as () => void)(); }
   async settle(): Promise<void> { await new Promise<void>(resolve => setImmediate(resolve)); this.render(); }
-  dispose(): void { this.slots.forEach(slot => slot.cleanup?.()); }
+  dispose(): void { this.scope.dispose(); module.exports.disposeTurnIndexes(); }
 }
 
 test("phone and tablet user cards copy the original Markdown and confirm only clipboard success", async () => {
@@ -92,6 +158,19 @@ test("phone and tablet user cards copy the original Markdown and confirm only cl
     const fixture = new Fixture(text, compact);
     try {
       assert.ok(fixture.button());
+      const card = (fixture.tree as Element).props.style as Record<string, unknown>;
+      assert.equal(card.alignSelf, "flex-end");
+      assert.equal(card.maxWidth, "100%");
+      assert.equal(card.borderLeftWidth, 5);
+      assert.equal(card.borderRightWidth, 5);
+      assert.equal(card.borderRightColor, card.borderLeftColor);
+      const footer = descendants(fixture.tree).find(node => Array.isArray(node.props.children) && node.props.children.includes(fixture.button()));
+      const layout = footer?.props.style as Record<string, number>;
+      assert.equal(layout.gap, 8);
+      assert.equal(layout.marginRight + Number(card.paddingHorizontal), 12);
+      assert.equal(layout.marginBottom + Number(card.paddingBottom) + (fixture.button().props.style as { minHeight: number }).minHeight / 2, 13);
+      assert.ok(descendants(fixture.tree).some(node => node.type === "Text" && node.props.children === "You"));
+      assert.equal(descendants(fixture.tree).find(node => node.type === "Markdown")?.props.children, text);
       assert.equal(fixture.button().props.accessibilityLabel, "Copy user message");
       const target = fixture.button().props.style as { minHeight: number; minWidth: number };
       const hitSlop = (fixture.button().props.hitSlop as number | undefined) ?? 0;
@@ -148,4 +227,537 @@ test("native user cards recover daemon image metadata omitted by the public tran
     assert.ok(rail, "the recovered attachment must be visible inside our card");
     assert.equal((rail.props.images as Array<{ path: string }>)[0].path, "/daemon/photo.png");
   } finally { fixture.dispose(); bridge.provider = "claude"; }
+});
+
+test("mobile uses public attachment metadata for every provider before session recovery", () => {
+  for (const provider of ["codex", "claude"]) {
+    bridge.provider = provider;
+    const fixture = new Fixture("Uploaded image");
+    try {
+      module.exports.publishTimelineUsers("4:hostagent", [{ user: {
+        text: "Uploaded image", messageId: "m", timestamp: 0,
+        images: [{ path: "/paseo/attachment.png", alt: "Screenshot" }],
+      } }]);
+      fixture.render();
+      const rail = descendants(fixture.tree).find(node => typeof node.type === "function" && node.type.name === "UserImageAttachments");
+      assert.ok(rail);
+      assert.equal((rail.props.images as Array<{ path: string }>)[0].path, "/paseo/attachment.png");
+    } finally { fixture.dispose(); }
+  }
+});
+
+function registeredCards() {
+  const cards = new Map<string, Card>();
+  module.exports.registerTimeline({
+    addTimelineRenderer({ kind, Component }: { kind: string; Component: Card }) { cards.set(kind, Component); },
+    addTimelineTransformer() {},
+  }, Symbol(), []);
+  return cards;
+}
+
+test("recycled rows isolate drafts, galleries and disclosures while a stream can acquire its ID", () => {
+  const cards = registeredCards();
+  for (const kind of ["inline-review", "inline-review-sent", "user-message-card"]) {
+    const render = cards.get(kind)!;
+    const scope = new HookScope();
+    function key(id: string | null, agentId = "agent", hostId = "host", time = 1) {
+      const props = { agentId, host: { id: hostId }, timestamp: new Date(time),
+        item: { data: { messageId: id, text: "same text", phase: id ? "complete" : "streaming" } } };
+      return scope.run(() => render(props)).key;
+    }
+    const stream = key(null);
+    const original = key("one");
+    if (kind === "inline-review") assert.equal(original, stream, "keep a live draft through ID assignment");
+    assert.equal(key("one"), original);
+    const second = key("two");
+    assert.notEqual(second, original, kind + " changed message");
+    const agent = key("two", "another");
+    assert.notEqual(agent, second, kind + " changed agent");
+    assert.notEqual(key("two", "another", "remote"), agent, kind + " changed host");
+    assert.notEqual(key(null), key(null, "agent", "host", 2), kind + " different anonymous rows");
+    scope.dispose();
+  }
+});
+
+function draftFixture(compact = false) {
+  const scope = new HookScope();
+  const chunks = new Map<number, HookScope>();
+  const render = registeredCards().get("inline-review")!;
+  const props = {
+    agentId: "agent", host: { id: "host" }, timestamp: new Date(0),
+    item: { data: { messageId: "reply", text: "First\n\nSecond", phase: "complete" } },
+    layout: { platform: "web", compact }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) },
+  };
+  function elements() {
+    const row = scope.run(() => {
+      const card = render(props);
+      return (card.type as Card)(card.props);
+    });
+    return descendants(row);
+  }
+  const nodes = () => elements().filter(node => node.props.onSetEditing);
+  const paragraphs = () => nodes().map(node => node.props);
+  function start(index: number) {
+    const paragraph = paragraphs()[index];
+    (paragraph.onSetEditing as (next: object) => void)({ paragraphIndex: index, paragraphText: paragraph.paragraph, draft: "" });
+  }
+  function editor(index: number) {
+    return descendants(paragraphs()[index].editorNode).find(node => node.props.onChangeText);
+  }
+  return {
+    elements, paragraphs, start,
+    markdown(index = 0) {
+      const chunk = nodes()[index];
+      const child = chunks.get(index) ?? new HookScope();
+      chunks.set(index, child);
+      const row = child.run(() => (chunk.type as Card)(chunk.props));
+      const elements = descendants(row);
+      const md = elements.find(node => node.props.onTargetPress)!.props;
+      // Wide web paragraphs delegate to the selectable wrapper.
+      return { ...md, onChunkPress: md.onChunkPress ?? elements.find(node => node.type === "Pressable")?.props.onPress } as {
+        onChunkPress(event: unknown): void;
+        onListItemPress(index: number, text: string, event: unknown): void;
+        onTargetPress(target: object, event: unknown, explicit?: boolean): void;
+        onCodeLinePress(anchor: object, event: unknown): void;
+      };
+    },
+    input: (index = 0) => editor(index)?.props,
+    mount(index: number) {
+      const field = editor(index)!;
+      const childScope = new HookScope();
+      return () => childScope.run(() => (field.type as Card)(field.props)).props;
+    },
+    update(text: string) { props.item.data.text = text; },
+    dispose() { chunks.forEach(child => child.dispose()); scope.dispose(); module.exports.disposeTurnIndexes(); },
+  };
+}
+
+test("web double taps follow the input device while mouse selection stays available at every width", () => {
+  for (const compact of [false, true]) {
+    const f = draftFixture(compact);
+    try {
+      const paragraph = f.markdown();
+      const tap = (pointerType: string, timeStamp: number) =>
+        paragraph.onChunkPress({ nativeEvent: { pointerType, timeStamp } });
+      tap("mouse", 100);
+      tap("mouse", 200);
+      assert.equal(f.input(), undefined);
+      tap("touch", 250);
+      assert.equal(f.input(), undefined);
+      tap("touch", 350);
+      assert.ok(f.input());
+      (f.input()!.cancel as () => void)();
+      device.maxTouchPoints = compact ? 0 : 5;
+      tap("", 500);
+      tap("", 600);
+      assert.equal(Boolean(f.input()), !compact, "use the device when click events lack a pointer type");
+    } finally { delete device.maxTouchPoints; f.dispose(); }
+  }
+});
+
+test("double taps use input timestamps when presses are delivered together", () => {
+  for (const kind of ["paragraph", "list", "heading", "code"]) {
+    const f = draftFixture(true);
+    try {
+      const heading = { kind: "block", path: [0], blockKind: "heading", text: "First" };
+      const line = { blockIndex: 0, lineIndex: 0, lineText: "First", contextBefore: [], contextAfter: [] };
+      f.update(({ paragraph: "First", list: "- First", heading: "## First", code: "```\nFirst\n```" })[kind]!);
+      const md = f.markdown();
+      const tap = (time: number) => {
+        const event = { nativeEvent: kind === "paragraph" || kind === "heading" ? { timeStamp: time } : { timestamp: time } };
+        if (kind === "heading") md.onTargetPress(heading, event);
+        else if (kind === "code") md.onCodeLinePress(line, event);
+        else if (kind === "list") md.onListItemPress(0, "First", event);
+        else md.onChunkPress(event);
+      };
+      tap(1000); tap(1500);
+      assert.equal(f.input(), undefined, kind);
+      tap(1850);
+      assert.equal(f.input(), undefined, "350 ms is outside the double-tap window");
+      tap(1800);
+      assert.equal(f.input(), undefined, "a backwards clock cannot complete a double tap");
+      tap(1970);
+      assert.ok(f.input(), kind);
+    } finally { f.dispose(); }
+  }
+});
+
+test("double taps cannot jump to replacement text or skip an intervening target", () => {
+  const f = draftFixture(true);
+  const press = (timeStamp: number) => ({ nativeEvent: { timeStamp } });
+  try {
+    f.markdown().onChunkPress(press(1000));
+    f.update("Replacement\n\n## Second");
+    f.markdown().onChunkPress(press(1100));
+    assert.equal(f.input(), undefined);
+    f.markdown(1).onTargetPress({ kind: "block", path: [0], blockKind: "heading", text: "Second" }, press(1150));
+    f.markdown().onChunkPress(press(1200));
+    assert.equal(f.input(), undefined);
+    f.markdown().onChunkPress(press(1300));
+    assert.ok(f.input());
+    (f.input()!.cancel as () => void)();
+    f.update("- First");
+    f.markdown().onListItemPress(0, "First", press(1400));
+    f.update("- Second");
+    f.markdown().onListItemPress(0, "Second", press(1500));
+    assert.equal(f.input(), undefined);
+  } finally { f.dispose(); }
+});
+
+test("the selected range moves with its draft once and resets for the next comment", () => {
+  const { start, input, mount, update, dispose } = draftFixture();
+  try {
+    start(1);
+    (input(1)!.onChangeText as (text: string) => void)("Which hosts?");
+    const selection = { start: 2, end: 5 };
+    const change = mount(1)().onSelectionChange as (event: unknown) => void;
+    change({ nativeEvent: { selection } });
+    update("Second");
+    const moved = mount(0);
+    assert.deepEqual(moved().selection, selection);
+    (moved().onFocus as () => void)();
+    assert.equal(moved().selection, undefined, "normal typing owns the caret after focus");
+    (input()!.cancel as () => void)();
+    start(0);
+    assert.equal(mount(0)().selection, undefined);
+  } finally { dispose(); }
+});
+
+test("a moved draft only reclaims the keyboard while the comment still has focus", () => {
+  const { start, input, update, dispose } = draftFixture();
+  try {
+    start(1);
+    assert.equal(input(1)?.autoFocus, true);
+    (input(1)!.onChangeText as (text: string) => void)("Keep me");
+    update("Second");
+    assert.equal(input()?.autoFocus, true);
+    (input()!.onFocusChange as (focused: boolean) => void)(false);
+    update("First\n\nSecond");
+    assert.equal(input(1)?.value, "Keep me");
+    assert.equal(input(1)?.autoFocus, false);
+    (input(1)!.cancel as () => void)();
+    start(0);
+    assert.equal(input()?.autoFocus, true);
+  } finally { dispose(); }
+});
+
+test("closing the inline response editor returns to its button only for that draft", () => {
+  const { elements, start, input, dispose } = draftFixture();
+  const scope = new HookScope();
+  try {
+    module.exports.hydrate("agent", [{
+      agentId: "agent", id: "feedback", messageId: "reply", paragraphIndex: -1, paragraphText: "First Second",
+      target: { kind: "response" }, text: "Clarify this", status: "pending", createdAt: "2026-01-02", revision: 1,
+    }]);
+    let focused = 0;
+    const card = elements().find(node => node.props.onEdit)!;
+    const controls = descendants(scope.run(() => (card.type as Card)(card.props)));
+    const button = controls.find(node => node.props.accessibilityLabel === "Edit comment")!;
+    const ref = button.props.ref as { current: unknown } | undefined;
+    if (ref) ref.current = { focus() { focused++; } };
+    (button.props.onPress as () => void)();
+    const response = elements().find(node => node.props.onChangeText)!;
+    (response.props.cancel as () => void)();
+    assert.equal(focused, 1);
+    start(0);
+    (input()!.cancel as () => void)();
+    assert.equal(focused, 1, "a paragraph gesture must not refocus an unrelated button");
+  } finally { scope.dispose(); dispose(); module.exports.hydrate("agent", [], ["feedback"]); }
+});
+
+test("a second comment gesture preserves unsaved text at its original paragraph", () => {
+  const { paragraphs, start, input, dispose } = draftFixture();
+  bridge.notices = [];
+  try {
+    start(1);
+    start(0); // Untouched editors can move.
+    (input()!.onChangeText as (text: string) => void)("Still typing");
+    start(1);
+    assert.equal(input()?.value, "Still typing");
+    assert.equal(paragraphs()[1].editing, null);
+    assert.equal(bridge.notices.length, 1);
+    (input()!.cancel as () => void)();
+    start(1);
+    assert.ok(paragraphs()[1].editorNode);
+  } finally { dispose(); }
+});
+
+function panelFixture(agentId: string) {
+  const scope = new HookScope();
+  const props = {
+    params: { agentId }, layout: { platform: "web", compact: true },
+    theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) },
+    tab: { setTitle() {}, setModified() {} },
+  };
+  const render = () => descendants(scope.run(() => module.exports.ReviewPanel(props)));
+  const comments = ["one", "two", "three"].map((id, paragraphIndex) => ({
+    agentId, messageId: "reply", id, paragraphIndex, paragraphText: id, text: id,
+    status: "pending" as const, createdAt: "2026-01-02", revision: 1,
+  }));
+  module.exports.hydrate(agentId, comments);
+  return { scope, render, comments };
+}
+
+test("clearing a review focuses Cancel first and returns to Clear on cancellation", () => {
+  const { scope, render } = panelFixture("clear-focus");
+  const focused: string[] = [];
+  function actions() {
+    const buttons = new Map<string, () => void>();
+    for (const button of render().filter(node => node.type === "Pressable")) {
+      const label = (button.props.children as Element).props.children as string;
+      (button.props.ref as ((el: unknown) => void) | undefined)?.({ focus: () => focused.push(label) });
+      buttons.set(label, button.props.onPress as () => void);
+    }
+    return buttons;
+  }
+  try {
+    actions().get("Clear")!();
+    const confirm = actions();
+    assert.ok(confirm.has("Delete all"));
+    assert.deepEqual(focused, ["Cancel"]);
+    confirm.get("Cancel")!();
+    actions();
+    actions();
+    assert.deepEqual(focused, ["Cancel", "Clear"]);
+  } finally { scope.dispose(); }
+});
+
+test("a remote deletion leaves the active editor between its neighbors until the user decides", () => {
+  const agentId = "review-in-progress";
+  const { scope, render, comments } = panelFixture(agentId);
+  const rows = () => render().filter(node => node.type === "View" && node.key);
+  const input = (row: Element) => descendants(row).find(node => typeof node.props.save === "function")!.props;
+  try {
+    const edit = descendants(rows()[1]).find(node => node.type === "Pressable")!;
+    (edit.props.onPress as () => void)();
+    (input(rows()[1]).onChangeText as (text: string) => void)("Still typing");
+    module.exports.hydrate(agentId, [comments[0], comments[2]], ["two"]);
+    const changed = rows();
+    assert.deepEqual(changed.map(row => row.key), ["one", "two", "three"]);
+    assert.equal(input(changed[1]).value, "Still typing");
+    assert.ok(descendants(changed[1]).some(node => node.props.accessibilityLabel === "Save as new"));
+    (input(changed[1]).cancel as () => void)();
+    const remaining = rows();
+    assert.deepEqual(remaining.map(row => row.key), ["one", "three"]);
+    // Cancel should return to the next Edit button if the old one is gone.
+    const focused: string[] = [];
+    function mountActions() {
+      for (const row of rows()) {
+        const edit = descendants(row).find(node => node.type === "Pressable")!;
+        (edit.props.ref as ((el: unknown) => void) | undefined)?.({ focus: () => focused.push(row.key!) });
+      }
+    }
+    mountActions();
+    mountActions();
+    assert.deepEqual(focused, ["three"]);
+    const first = descendants(remaining[0]).find(node => node.type === "Pressable")!;
+    (first.props.onPress as () => void)();
+    (input(rows()[0]).cancel as () => void)();
+    mountActions();
+    assert.deepEqual(focused, ["three", "one"]);
+  } finally { scope.dispose(); }
+});
+
+test("resizing a short review panel follows the note only while it has focus", () => {
+  const scope = new HookScope();
+  const props = {
+    params: { agentId: "agent" }, layout: { platform: "web", compact: true },
+    theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) },
+    tab: { setTitle() {}, setModified() {} },
+  };
+  const render = () => scope.run(() => module.exports.ReviewPanel(props));
+  try {
+    const panel = render();
+    assert.equal(panel.type, "ScrollView");
+    const cards = descendants(panel).find(child => child !== panel && child.type === "ScrollView");
+    assert.ok((cards?.props.style as { minHeight: number }).minHeight > 0);
+    let scrolls = 0;
+    (panel.props.ref as { current: object }).current = { scrollToEnd() { scrolls++; } };
+    const note = descendants(panel).find(child => child.type === "TextInput")!;
+    const resize = () => (render().props.onLayout as () => void)();
+    resize();
+    assert.equal(scrolls, 0);
+    (note.props.onFocus as () => void)();
+    assert.equal(scrolls, 1);
+    resize();
+    assert.equal(scrolls, 2);
+    (note.props.onBlur as () => void)();
+    resize();
+    assert.equal(scrolls, 2);
+  } finally { scope.dispose(); }
+});
+
+test("a photo-only message has no empty copy action", () => {
+  const fixture = new Fixture("");
+  try {
+    module.exports.publishTimelineUsers("4:hostagent", [{ user: { messageId: "m", timestamp: 0, text: "",
+      images: [{ path: "/p/one.jpg", alt: "one" }] } }]);
+    fixture.render();
+    assert.ok(descendants(fixture.tree).some(node => node.props.images));
+    assert.equal(fixture.button(), undefined);
+    assert.equal(descendants(fixture.tree).some(node => node.type === "Markdown"), false);
+  } finally { fixture.dispose(); }
+});
+
+test("historical review cards hide a truncated embedded image only in the quote", () => {
+  const uri = "data:image/jpeg;base64," + "ABCD".repeat(48) + "…";
+  const message = `Review:\n\n[1] On: "Entire response: ![Chart](${uri}"\nComment: "Keep ${uri}"`;
+  const fixture = new Fixture(message, true, "review");
+  try {
+    fixture.press(); fixture.render();
+    const text = descendants(fixture.tree).filter(node => node.type === "Text").map(node => node.props.children);
+    assert.ok(text.includes('"Entire response: [Chart]…"'));
+    assert.ok(text.includes(`Keep ${uri}`));
+  } finally { fixture.dispose(); }
+});
+
+test("sent reviews keep a full-width disclosure in the user's blue palette", () => {
+  const { background, ink } = messageColors("user", "#aaaaaa");
+  for (const compact of [false, true]) {
+    const fixture = new Fixture('Review:\n\n[1] On: "Code block 1, line 1:\\n>>> example"\nComment: "Review this"', compact, "review");
+    try {
+      for (const open of [false, true, false]) {
+        const card = fixture.tree as Element;
+        const style = card.props.style as Record<string, unknown>;
+        assert.equal(style.alignSelf, "stretch");
+        assert.equal(style.borderRadius, 10);
+        assert.equal(style.borderWidth, 1);
+        assert.equal(style.backgroundColor, background);
+        assert.equal(descendants(card).find(node => node.props.name === "MessageSquareQuote")?.props.color, ink);
+        assert.equal(fixture.button().props["aria-expanded"], open);
+        assert.equal(descendants(card).some(node => node.props.children === "Review this"), open);
+        if (open) {
+          const line = descendants(card).find(node => Array.isArray(node.props.style) && node.props.style[1]?.borderLeftColor);
+          const selected = (line?.props.style as Record<string, string>[])[1];
+          assert.equal(selected.backgroundColor, background);
+          assert.equal(selected.borderLeftColor, ink);
+        }
+        fixture.press(); fixture.render();
+      }
+    } finally { fixture.dispose(); }
+  }
+});
+
+test("incoming messages default to a labeled disclosure and copy the full original report", async () => {
+  const text = "Results\n\n  log.txt\n" + "x".repeat(4096);
+  for (const os of ["ios", "android", "web"]) {
+    bridge.platform.OS = os;
+    const fixture = new Fixture(text, os !== "web", { id: "peer", title: "Test runner" });
+    const body = () => descendants(fixture.tree).find(node => node.props.selectable);
+    try {
+      assert.match(String(fixture.button().props.accessibilityLabel), /^Message from agent Test runner at /);
+      assert.equal(fixture.button().props["aria-expanded"], false);
+      assert.equal(body(), undefined);
+      fixture.press(); fixture.render();
+      assert.equal(fixture.button().props["aria-expanded"], true);
+      assert.equal(body()?.props.children, text);
+      const [, copy, collapse] = descendants(fixture.tree).filter(node => node.props.accessibilityRole === "button");
+      (copy.props.onPress as () => void)();
+      assert.equal(fixture.requests[0].text, text);
+      fixture.requests[0].resolve(); await fixture.settle();
+      assert.ok(descendants(fixture.tree).some(node => node.props.children === "Copied"));
+      (collapse.props.onPress as () => void)(); fixture.render();
+      assert.equal(fixture.button().props["aria-expanded"], false);
+      assert.equal(body(), undefined);
+    } finally { fixture.dispose(); }
+  }
+});
+
+test("expanding a sent review reveals its header once and collapsing stops following it", () => {
+  bridge.platform.OS = "web";
+  const fixture = new Fixture('Review:\n\n[1] On: "First"\nComment: "Review this"', true, "review");
+  let reveals = 0;
+  const pane = Object.assign(new EventTarget(), { scrollTop: 700, scrollHeight: 1300, clientHeight: 600 });
+  try {
+    const ref = fixture.button().props.ref as { current: unknown };
+    assert.ok(ref);
+    ref.current = {
+      ownerDocument: new EventTarget(), isConnected: true, getAttribute: () => "true", closest: () => pane,
+      scrollIntoView() { reveals++; pane.scrollTop = 90; },
+    };
+    fixture.press(); fixture.render(); fixture.render();
+    assert.equal(reveals, 1);
+    fixture.press(); fixture.render();
+    pane.scrollTop = 700;
+    pane.dispatchEvent(new Event("scroll"));
+    assert.equal(reveals, 1);
+  } finally { fixture.dispose(); }
+});
+
+test("a late bottom alignment cannot hide the beginning of a report opened at the bottom", () => {
+  bridge.platform.OS = "web";
+  for (const sender of ["review", { id: "peer", title: "Test runner" }] as const) {
+    const fixture = new Fixture('Review:\n\n[1] On: "First"\nComment: "Review this"', true, sender);
+    const pane = Object.assign(new EventTarget(), { scrollTop: 400, scrollHeight: 900, clientHeight: 500 });
+    const ownerDocument = new EventTarget();
+    const ref = fixture.button().props.ref as { current: unknown };
+    try {
+      ref.current = {
+        ownerDocument, isConnected: true, getAttribute: () => "true", closest: () => pane,
+        scrollIntoView({ block }: { block: string }) {
+          // A visible header can be the last visible line with its entire body below the fold.
+          if (block === "start" || pane.scrollTop > 850) pane.scrollTop = 850;
+        },
+      };
+      fixture.press();
+      pane.scrollHeight += 1200;
+      fixture.render();
+      assert.equal(pane.scrollTop, 850, "show the first lines on expansion");
+      pane.scrollTop = 1600;
+      pane.dispatchEvent(new Event("scroll"));
+      assert.equal(pane.scrollTop, 850, "restore the header after Paseo follows new content");
+      ownerDocument.dispatchEvent(new Event("wheel"));
+      pane.scrollTop = 1600;
+      pane.dispatchEvent(new Event("scroll"));
+      assert.equal(pane.scrollTop, 1600, "let the reader scroll to the end");
+    } finally { fixture.dispose(); }
+  }
+});
+
+test("only a pinned transcript follows an opened report until the reader interacts", () => {
+  bridge.platform.OS = "web";
+  for (const action of ["wheel", "pointerdown", "keydown", "unmount", "unpinned"]) {
+    let reveals = 0;
+    const ownerDocument = new EventTarget();
+    const atEnd = 700;
+    const pane = Object.assign(new EventTarget(), {
+      scrollTop: action === "unpinned" ? 350 : atEnd, scrollHeight: 1300, clientHeight: 600,
+    });
+    const header = {
+      ownerDocument, isConnected: true, getAttribute: () => "true", closest: () => pane,
+      scrollIntoView() { reveals++; pane.scrollTop = 90; },
+    };
+    const scroll = (top: number) => {
+      pane.scrollTop = top;
+      pane.dispatchEvent(new Event("scroll"));
+    };
+    const release = module.exports.revealExpandedHeader(header);
+    scroll(90);
+    assert.equal(reveals, 1);
+    scroll(atEnd);
+    const expected = action === "unpinned" ? 1 : 2;
+    assert.equal(reveals, expected, "only correct Paseo's return to the bottom");
+    if (action === "unmount") release?.();
+    else ownerDocument.dispatchEvent(new Event(action));
+    scroll(atEnd);
+    assert.equal(reveals, expected, "stop correcting once the reader takes over");
+    release?.();
+  }
+});
+
+test("remote sender lookup is scoped to its host and missing metadata never borrows a local title", () => {
+  bridge.agents = [
+    { hostId: "host", id: "same", title: "Local title" },
+    { hostId: "remote", id: "other", title: "Another build" },
+    { hostId: "remote", id: "same", title: "Remote title" },
+  ];
+  const fixture = new Fixture("Report", true, { id: "same", serverId: "remote" });
+  try {
+    assert.match(String(fixture.button().props.accessibilityLabel), /Build Mac · Remote title/);
+    fixture.press(); fixture.render();
+    bridge.agents.pop(); fixture.render();
+    assert.match(String(fixture.button().props.accessibilityLabel), /Build Mac · same/);
+    assert.equal(fixture.button().props["aria-expanded"], true);
+    assert.ok(descendants(fixture.tree).some(node => node.props.children === "Report"));
+  } finally { fixture.dispose(); bridge.agents = []; }
 });

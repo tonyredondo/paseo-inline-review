@@ -1,10 +1,13 @@
-import type { InlineToken } from "../shared/markdown-parse";
+import { readableInk, withAlpha } from "./colors";
+import { useReviewTranslation } from "./translations";
+import { extractRefDefs, type Block, type InlineToken, type LocalFileTarget } from "../shared/markdown-parse";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Linking, Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Fragment, useMemo, useState, type ReactNode } from "react";
+import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { MarkdownSpan } from "./markdown-span";
 import {
   createCodeLineAnchor,
+  listItemText,
   blockReviewTarget,
   tableCellReviewTarget,
   imageReviewTarget,
@@ -12,13 +15,10 @@ import {
   isValidHttpUrl,
   type CodeLineAnchor,
 } from "../shared/review";
-import type { LocalFileTarget } from "../shared/markdown-parse";
-import {
-  type Block,
-} from "../shared/markdown-parse";
 import { highlightCode, type CodeToken } from "../shared/syntax";
-import { copyText, FlatList, Icon } from "@getpaseo/plugin/client/react-native";
-import { openExternalUrlOnWeb } from "./web";
+import { FlatList, Icon } from "@getpaseo/plugin/client/ui";
+import { useCopy } from "./use-copy";
+import { openExternalUrl } from "@getpaseo/plugin/client";
 import { compileMarkdown } from "./markdown-compile";
 import { codeHighlightWindow } from "../shared/code-window";
 import { ImageGallery, type GalleryImage } from "./image-gallery";
@@ -31,11 +31,8 @@ type MarkdownReviewProps = {
   annotatedTargets?: readonly ReviewTarget[];
 };
 
-/**
- * Renders parsed markdown blocks with React Native primitives. Paseo does not
- * expose its native markdown renderer to plugins, so the plugin parses and
- * draws its own (see shared/markdown-parse.ts and test/markdown.test.ts).
- */
+// The host Markdown component renders read-only text. Review targets need
+// precise block, code-line and table-cell handlers on the parsed source.
 
 // iOS has no CSS-style overflow-wrap: a long identifier that cannot fit a
 // justified line stretches the previous line instead of breaking. Insert
@@ -58,17 +55,8 @@ const WEB_NONSELECTABLE_STYLE = Platform.OS === "web"
   ? ({ userSelect: "none", WebkitUserSelect: "none" } as object)
   : undefined;
 
-/** Converts #rrggbb to rgba() so fills can fade without losing hue. */
 /** Line-highlight band over the black code background (gutter included). */
 const HIGHLIGHT_ALPHA = 0.38;
-
-function withAlpha(hex: string, alpha: number): string {
-  const value = hex.replace("#", "");
-  const r = parseInt(value.slice(0, 2), 16);
-  const g = parseInt(value.slice(2, 4), 16);
-  const b = parseInt(value.slice(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-}
 
 function breakLongWords(text: string): string {
   if (Platform.OS !== "ios") return text;
@@ -84,32 +72,12 @@ function breakLongWords(text: string): string {
 }
 
 async function openLink(url: string): Promise<void> {
-  // mailto: and other schemes skip the http check; the OS opener routes them.
   if (!url.startsWith("mailto:") && !isValidHttpUrl(url)) return;
   try {
-    // Desktop must use Paseo's Electron bridge so the operating system opens
-    // the default browser. Browser builds use a new tab through the same helper.
-    if (await openExternalUrlOnWeb(url)) return;
-    // Native clients keep opening the URL on the device the user tapped.
-    await Linking.openURL(url);
+    await openExternalUrl(url);
   } catch (error) {
     console.error("inline-review: could not open external link", error);
   }
-}
-
-/**
- * Lightens a #rrggbb color toward white so accent-colored text stays readable
- * on muted themes. factor 0 keeps the color, 1 yields white.
- */
-function lighten(hex: string, factor: number): string {
-  const match = /^#([0-9a-fA-F]{6})$/.exec(hex);
-  if (!match) return hex;
-  const value = parseInt(match[1], 16);
-  const channels = [(value >> 16) & 0xff, (value >> 8) & 0xff, value & 0xff];
-  const lifted = channels
-    .map((channel) => Math.round(channel + (255 - channel) * factor))
-    .map((channel) => channel.toString(16).padStart(2, "0"));
-  return `#${lifted.join("")}`;
 }
 
 function monospaceFont(): { fontFamily?: string } {
@@ -170,7 +138,7 @@ function InlineRun({
               <MarkdownSpan
                 key={index}
                 style={{
-                  color: lighten(theme.colors.accent, 0.45),
+                  color: styles.accentText,
                   backgroundColor: theme.colors.surface2,
                   fontSize: styles.codeFontSize,
                   paddingHorizontal: 5,
@@ -196,7 +164,7 @@ function InlineRun({
             return (
               <MarkdownSpan
                 key={index}
-                style={{ color: theme.colors.accent }}
+                style={{ color: styles.accentText, textDecorationLine: "underline" }}
                 accessibilityRole="link"
                 onPress={() => {
                   if (localTarget) onLocalFilePress?.(localTarget);
@@ -211,7 +179,7 @@ function InlineRun({
             return (
               <MarkdownSpan
                 key={index}
-                style={{ color: theme.colors.accent, fontSize: styles.codeFontSize - 1, fontWeight: "600" }}
+                style={{ color: styles.accentText, fontSize: styles.codeFontSize - 1, fontWeight: "600" }}
                 selectable={selectable}
               >
                 {`[^${token.label}]`}
@@ -237,7 +205,7 @@ function InlineRun({
             return (
               <MarkdownSpan
                 key={index}
-                style={{ color: theme.colors.accent }}
+                style={{ color: styles.accentText, textDecorationLine: "underline" }}
                 accessibilityRole="link"
                 onPress={() => {
                   if (localTarget) {
@@ -300,6 +268,7 @@ function DetailsView({
   onComment?: () => void;
   reviewProps?: MarkdownReviewProps;
 }) {
+  const t = useReviewTranslation();
   const [open, setOpen] = useState(false);
   return (
     <View
@@ -312,16 +281,16 @@ function DetailsView({
     >
       <View style={{ flexDirection: "row", alignItems: "center" }}><Pressable
         accessibilityRole="button"
-        accessibilityLabel={`Toggle ${block.summary || "details"}`}
+        accessibilityLabel={t("toggleDetails", { label: block.summary || t("details") })}
         onPress={() => setOpen((value) => !value)}
         style={{ flex: 1, flexDirection: "row", alignItems: "center", paddingHorizontal: 10, paddingVertical: 8, gap: 6 }}
       >
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{open ? "▼" : "▶"}</Text>
-        <MarkdownSpan style={{ color: theme.colors.foreground, fontWeight: "700", flex: 1, fontSize: compact ? 13 : 14 }}>
-          {block.summary || "Details"}
+        <MarkdownSpan style={{ color: theme.colors.foreground, fontWeight: "700", flex: 1, fontSize: theme.fontSize?.content ?? (compact ? 13 : 14) }}>
+          {block.summary || t("details")}
         </MarkdownSpan>
       </Pressable>
-      {onComment ? <Pressable accessibilityRole="button" accessibilityLabel="Comment on details" onPress={onComment} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}><Icon name="MessageSquare" size={16} color={theme.colors.foregroundMuted} /></Pressable> : null}</View>
+      {onComment ? <Pressable accessibilityRole="button" accessibilityLabel={t("commentDetails")} onPress={onComment} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}><Icon name="MessageSquare" size={16} color={theme.colors.foregroundMuted} /></Pressable> : null}</View>
       {open ? (
         <View style={{ paddingHorizontal: 10, paddingBottom: 8 }}>
           <MarkdownText
@@ -386,9 +355,8 @@ export function FileCodeBlock({
   );
 }
 
-const VIRTUAL_LINE_HEIGHT = 18;
 const MAX_HIGHLIGHTED_LINE_LENGTH = 20_000;
-const VIRTUAL_CODE_PALETTE: Record<CodeToken["type"], string> = {
+const darkPalette = {
   plain: "#d7dce3",
   keyword: "#c678dd",
   string: "#98c379",
@@ -425,7 +393,7 @@ function VirtualizedCodeLine({
   return (
     <View
       style={{
-        height: VIRTUAL_LINE_HEIGHT,
+        height: styles.codeLineHeight,
         flexDirection: "row",
         backgroundColor: highlighted ? withAlpha(theme.colors.accent, HIGHLIGHT_ALPHA) : "transparent",
       }}
@@ -436,13 +404,13 @@ function VirtualizedCodeLine({
           mono,
           WEB_NONSELECTABLE_STYLE,
           {
-            width: 64,
+            width: Math.max(64, String(lineIndex + 1).length * styles.codeFontSize * 0.68 + 16),
             paddingRight: 10,
-            color: "#565e69",
+            color: "#88929e",
             borderRightWidth: StyleSheet.hairlineWidth,
             borderRightColor: "rgba(139,148,158,0.25)",
             fontSize: styles.codeFontSize,
-            lineHeight: VIRTUAL_LINE_HEIGHT,
+            lineHeight: styles.codeLineHeight,
             textAlign: "right",
           },
         ]}
@@ -454,9 +422,9 @@ function VirtualizedCodeLine({
         style={[
           mono,
           {
-            color: VIRTUAL_CODE_PALETTE.plain,
+            color: darkPalette.plain,
             fontSize: styles.codeFontSize,
-            lineHeight: VIRTUAL_LINE_HEIGHT,
+            lineHeight: styles.codeLineHeight,
             paddingLeft: 10,
           },
           Platform.OS === "web" ? ({ whiteSpace: "pre" } as object) : null,
@@ -467,13 +435,31 @@ function VirtualizedCodeLine({
           : tokens.map((token, tokenIndex) => (
               <Text
                 key={tokenIndex}
-                style={[mono, { color: VIRTUAL_CODE_PALETTE[token.type] }]}
+                style={[mono, { color: darkPalette[token.type] }]}
               >
                 {token.text}
               </Text>
             ))}
       </Text>
     </View>
+  );
+}
+
+function CopyCode({ code, styles }: { code: string; styles: ReturnType<typeof useStyles> }) {
+  const { copied, copy } = useCopy(code, 2_000);
+  const t = useReviewTranslation();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={t(copied ? "copied" : "copyCode")}
+      accessibilityLiveRegion="polite"
+      pointerEvents="box-only"
+      hitSlop={6}
+      style={[styles.copyButton, WEB_COPY_BUTTON_STYLE]}
+      onPress={() => void copy()}
+    >
+      <Icon name={copied ? "Check" : "Copy"} size={16} color={copied ? "#58a6ff" : "#adb6c2"} />
+    </Pressable>
   );
 }
 
@@ -495,42 +481,20 @@ function VirtualizedFileCodeBlock({
   highlightEnd?: number;
 }) {
   const lines = useMemo(() => code.split("\n"), [code]);
-  const [copied, setCopied] = useState(false);
-  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => {
-    if (copyTimer.current) clearTimeout(copyTimer.current);
-  }, []);
   const initialScrollIndex = Math.min(lines.length - 1, Math.max(0, (initialLine ?? 1) - 3));
   const highlightTo = highlightEnd ?? highlightStart;
 
-  async function copy(): Promise<void> {
-    try {
-      await copyText(code);
-      setCopied(true);
-      if (copyTimer.current) clearTimeout(copyTimer.current);
-      copyTimer.current = setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // Clipboard unavailable.
-    }
-  }
-
   return (
     <View style={[styles.codeBlock, { flex: 1, padding: 0, overflow: "hidden" }]}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel="Copy code"
-        pointerEvents="box-only"
-        hitSlop={6}
-        style={[styles.copyButton, WEB_COPY_BUTTON_STYLE, { backgroundColor: "#000000" }]}
-        onPress={() => void copy()}
-      >
-        {copied ? <Text style={styles.copyText}>Copied</Text> : <Icon name="Copy" size={13} color="#8b949e" />}
-      </Pressable>
+      <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 10 }}>
+        <Text selectable={false} style={styles.codeAction}>{language}</Text>
+        <CopyCode code={code} styles={styles} />
+      </View>
       <ScrollView horizontal style={{ flex: 1 }} contentContainerStyle={{ minWidth: "100%" }}>
         <FlatList
           data={lines}
           initialScrollIndex={initialScrollIndex}
-          getItemLayout={(_data, index) => ({ length: VIRTUAL_LINE_HEIGHT, offset: VIRTUAL_LINE_HEIGHT * index, index })}
+          getItemLayout={(_data, index) => ({ length: styles.codeLineHeight, offset: styles.codeLineHeight * index, index })}
           initialNumToRender={40}
           maxToRenderPerBatch={40}
           windowSize={7}
@@ -546,7 +510,7 @@ function VirtualizedFileCodeBlock({
             />
           )}
           style={{ flex: 1, minWidth: "100%" }}
-          contentContainerStyle={{ paddingVertical: 10, paddingRight: 36 }}
+          contentContainerStyle={{ paddingBottom: 10, paddingRight: 10 }}
           showsVerticalScrollIndicator
         />
       </ScrollView>
@@ -571,7 +535,7 @@ export function CodeBlockView({
   styles: ReturnType<typeof useStyles>;
   /** Opens the inline review editor for the code block's paragraph. */
   onComment?: () => void;
-  /** Desktop modifier-click target for one source line. */
+  /** One source line, selected by modifier-click or double tap. */
   onLineComment?: (lineIndex: number, event?: unknown) => void;
   /** Source lines with an open editor or an existing comment. */
   annotatedLines?: ReadonlySet<number>;
@@ -579,13 +543,7 @@ export function CodeBlockView({
   highlightStart?: number;
   highlightEnd?: number;
 }) {
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<number | null>(null);
-  useEffect(() => {
-    return () => {
-      if (timerRef.current !== null) clearTimeout(timerRef.current);
-    };
-  }, []);
+  const t = useReviewTranslation();
   // Very long dumps collapse: first COLLAPSE_LINES + an expander.
   const [showAll, setShowAll] = useState(false);
   const codeWindow = useMemo(
@@ -614,54 +572,13 @@ export function CodeBlockView({
   const webLineText = Platform.OS === "web" && onLineComment
     ? ({ cursor: "text", userSelect: "text" } as object)
     : undefined;
-  // Fixed custom palette (One Dark-inspired), vivid on the black background.
-  const darkPalette = {
-    plain: "#d7dce3",
-    keyword: "#c678dd",
-    string: "#98c379",
-    comment: "#7f848e",
-    number: "#d19a66",
-    function: "#61afef",
-    type: "#e5c07b",
-    added: "#3fb950",
-    removed: "#f85149",
-    meta: "#c8b3ff",
-    tag: "#e06c75",
-  };
   const mono = monospaceFont();
   // Web: code lines must not wrap; they scroll horizontally instead.
   const nowrap =
     Platform.OS === "web" ? ({ whiteSpace: "pre", flexWrap: "nowrap" } as object) : undefined;
 
-  async function copy(): Promise<void> {
-    try {
-      await copyText(code);
-      setCopied(true);
-      if (timerRef.current !== null) clearTimeout(timerRef.current);
-      timerRef.current = (setTimeout(() => setCopied(false), 2000) as unknown) as number;
-    } catch {
-      // clipboard unavailable
-    }
-  }
-
   return (
     <View style={styles.codeBlock}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel="Copy code"
-        pointerEvents="box-only"
-        hitSlop={6}
-        style={[styles.copyButton, WEB_COPY_BUTTON_STYLE]}
-        onPress={() => {
-          void copy();
-        }}
-      >
-        {copied ? (
-          <Text style={styles.copyText}>Copied</Text>
-        ) : (
-          <Icon name="Copy" size={13} color="#8b949e" />
-        )}
-      </Pressable>
       {(() => {
         // Line-number gutter. Web: a fixed column left of the scrolling code
         // (lines never wrap there, so heights align 1:1). Native: the number
@@ -670,7 +587,7 @@ export function CodeBlockView({
         // Generous mono width (0.68em per char) plus padding: a too-tight
         // fixed width makes the number itself wrap ("14" / "5") in wrap mode.
         const gutterWidth = Math.max(2, digits) * styles.codeFontSize * 0.68 + 16;
-        const gutterColor = "#565e69";
+        const gutterColor = "#88929e";
         const gutterRule = "rgba(139,148,158,0.25)";
         if (showAll && lines.length > 200 && !wrapMode) {
           return (
@@ -680,12 +597,12 @@ export function CodeBlockView({
                 initialNumToRender={40}
                 maxToRenderPerBatch={40}
                 windowSize={7}
-                getItemLayout={(_data, index) => ({ length: VIRTUAL_LINE_HEIGHT, offset: VIRTUAL_LINE_HEIGHT * index, index })}
+                getItemLayout={(_data, index) => ({ length: styles.codeLineHeight, offset: styles.codeLineHeight * index, index })}
                 keyExtractor={(_line, index) => String(index)}
                 renderItem={({ item: line, index: lineIndex }) => (
                   <View style={{
                     flexDirection: "row",
-                    height: VIRTUAL_LINE_HEIGHT,
+                    height: styles.codeLineHeight,
                     backgroundColor: lineIsMarked(lineIndex) ? withAlpha(theme.colors.accent, HIGHLIGHT_ALPHA) : "transparent",
                   }}>
                     <Text
@@ -700,7 +617,7 @@ export function CodeBlockView({
                           borderRightWidth: StyleSheet.hairlineWidth,
                           borderRightColor: gutterRule,
                           fontSize: styles.codeFontSize,
-                          lineHeight: VIRTUAL_LINE_HEIGHT,
+                          lineHeight: styles.codeLineHeight,
                           textAlign: "right",
                         },
                       ]}
@@ -714,7 +631,7 @@ export function CodeBlockView({
                       <Text numberOfLines={1} style={[mono, nowrap, {
                         color: darkPalette.plain,
                         fontSize: styles.codeFontSize,
-                        lineHeight: VIRTUAL_LINE_HEIGHT,
+                        lineHeight: styles.codeLineHeight,
                       }]}>
                         {line.length === 0 ? " " : line.map((token, tokenIndex) => (
                           <Text key={tokenIndex} style={[mono, { color: darkPalette[token.type] }]}>{token.text}</Text>
@@ -749,7 +666,7 @@ export function CodeBlockView({
                       {
                         color: gutterColor,
                         fontSize: styles.codeFontSize,
-                        lineHeight: 18,
+                        lineHeight: styles.codeLineHeight,
                         textAlign: "right",
                         // Highlighted rows paint the gutter cell too.
                         ...(lineIsMarked(lineIndex) ? { backgroundColor: withAlpha(theme.colors.accent, HIGHLIGHT_ALPHA) } : null),
@@ -790,12 +707,12 @@ export function CodeBlockView({
                       <Text style={[mono, nowrap, {
                         color: darkPalette.plain,
                         fontSize: styles.codeFontSize,
-                        lineHeight: 18,
+                        lineHeight: styles.codeLineHeight,
                       }]}>
                         {line.length === 0
                           ? " "
                           : line.map((token: CodeToken, tokenIndex: number) => (
-                              <Text key={tokenIndex} style={[mono, { color: darkPalette[token.type as keyof typeof darkPalette] }]}>
+                              <Text key={tokenIndex} style={[mono, { color: darkPalette[token.type] }]}>
                                 {token.text}
                               </Text>
                             ))}
@@ -826,7 +743,7 @@ export function CodeBlockView({
                     {
                       color: gutterColor,
                       fontSize: styles.codeFontSize,
-                      lineHeight: 18,
+                      lineHeight: styles.codeLineHeight,
                       textAlign: "right",
                       width: gutterWidth,
                       paddingRight: 10,
@@ -852,14 +769,14 @@ export function CodeBlockView({
                       {
                         color: darkPalette.plain,
                         fontSize: styles.codeFontSize,
-                        lineHeight: 18,
+                        lineHeight: styles.codeLineHeight,
                         flex: 1,
                         ...(webWrap ? ({ whiteSpace: "pre-wrap" } as object) : null),
                       },
                     ]}
                   >
                     {line.map((token: CodeToken, tokenIndex: number) => (
-                      <Text key={tokenIndex} style={[mono, { color: darkPalette[token.type as keyof typeof darkPalette] }]}>
+                      <Text key={tokenIndex} style={[mono, { color: darkPalette[token.type] }]}>
                         {token.text}
                       </Text>
                     ))}
@@ -873,40 +790,43 @@ export function CodeBlockView({
       {collapsed ? (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Show more lines"
+          accessibilityLabel={t("showLines")}
           onPress={() => setShowAll(true)}
           style={[WEB_NONSELECTABLE_STYLE, { paddingTop: 6 }]}
         >
           <Text selectable={false} style={{ color: "#58a6ff", fontSize: 11 }}>
-            {`Show ${codeWindow.totalLines - codeWindow.visibleLines} more lines`}
+            {t("moreLines", { count: codeWindow.totalLines - codeWindow.visibleLines })}
           </Text>
         </Pressable>
       ) : null}
       <View
         style={[
           WEB_NONSELECTABLE_STYLE,
-          { flexDirection: "row", alignItems: "center", gap: 14, paddingTop: 6 },
+          { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 14, paddingTop: 4 },
         ]}
       >
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={wrapMode ? "Scroll long lines" : "Wrap long lines"}
+          accessibilityLabel={wrapMode ? t("scrollLines") : t("wrapLines")}
+          style={styles.codeControl}
           onPress={() => setWrapMode((value) => !value)}
         >
-          <Text selectable={false} style={{ color: "#8b949e", fontSize: 11 }}>{wrapMode ? "Scroll" : "Wrap"}</Text>
+          <Text selectable={false} style={styles.codeAction}>{t(wrapMode ? "scroll" : "wrap")}</Text>
         </Pressable>
         {onComment ? (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Comment on this code block"
+            accessibilityLabel={t("commentCode")}
+            style={styles.codeControl}
             onPress={onComment}
           >
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-              <Icon name="MessageSquareQuote" size={11} color="#8b949e" />
-              <Text selectable={false} style={{ color: "#8b949e", fontSize: 11 }}>Comment</Text>
+              <Icon name="MessageSquareQuote" size={14} color="#adb6c2" />
+              <Text selectable={false} style={styles.codeAction}>{t("comment")}</Text>
             </View>
           </Pressable>
         ) : null}
+        <CopyCode code={code} styles={styles} />
       </View>
     </View>
   );
@@ -944,7 +864,7 @@ function Cell({
       else onPress?.(event);
     }} onLongPress={Platform.OS === "web" ? undefined : onComment}
       accessibilityRole={onPress ? "button" : undefined} accessibilityLabel={label}
-      accessibilityActions={onComment ? [{ name: "activate", label: "Comment on cell" }] : undefined} onAccessibilityAction={onComment}
+      accessibilityActions={onComment ? [{ name: "activate", label }] : undefined} onAccessibilityAction={onComment}
       style={{ flex, padding: styles.cell.padding, minHeight: onPress ? styles.tableTouchHeight : undefined, justifyContent: "center", backgroundColor: marked ? withAlpha(theme.colors.accent, 0.18) : undefined }}>
       <Text style={{ color: theme.colors.foreground, fontSize: styles.tableFontSize, textAlign: cell.align as "left" | "center" | "right" }}>
         <InlineRun tokens={cell.spans} theme={theme} styles={styles} localFileResolver={localFileResolver} onLocalFilePress={onLocalFilePress} />
@@ -954,10 +874,16 @@ function Cell({
 }
 
 function useStyles(theme: PluginTheme, compact: boolean) {
+  const content = theme.fontSize?.content ?? (compact ? 14 : 15);
+  const codeFontSize = theme.fontSize?.code ?? (Platform.OS === "ios" ? (compact ? 11 : 12) : compact ? 12 : 13);
+  const lineHeight = Math.round(content * 1.48);
+  const codeLineHeight = Math.max(18, Math.round(codeFontSize * 1.4));
   return useMemo(
     () => ({
-      codeFontSize: Platform.OS === "ios" ? (compact ? 11 : 12) : compact ? 12 : 13,
-      tableFontSize: compact ? 12 : 13,
+      accentText: readableInk(theme.colors.accent, theme.colors.surface2),
+      codeFontSize,
+      codeLineHeight,
+      tableFontSize: content - 2,
       tableTouchHeight: compact ? 44 : 0,
       cell: { padding: 6 } as const,
       blockGap: { gap: compact ? 10 : 14 } as const,
@@ -966,14 +892,14 @@ function useStyles(theme: PluginTheme, compact: boolean) {
       // overflowing narrow lines (web; iOS gets ZWSP breaks, Android native).
       paragraph: {
         color: theme.colors.foreground,
-        fontSize: compact ? 14 : 15,
-        lineHeight: 22,
+        fontSize: content,
+        lineHeight,
         overflowWrap: "anywhere",
       } as const,
       paragraphLine: {
         color: theme.colors.foreground,
-        fontSize: compact ? 14 : 15,
-        lineHeight: 22,
+        fontSize: content,
+        lineHeight,
         overflowWrap: "anywhere",
       } as const,
       codeBlock: {
@@ -984,31 +910,26 @@ function useStyles(theme: PluginTheme, compact: boolean) {
         padding: 10,
       } as const,
       copyButton: {
-        position: "absolute",
-        top: 4,
-        right: 4,
-        zIndex: 4,
-        minWidth: 32,
-        minHeight: 32,
+        marginLeft: "auto",
+        minWidth: compact ? 40 : 32,
+        minHeight: compact ? 40 : 32,
         alignItems: "center",
         justifyContent: "center",
         borderRadius: 6,
       } as const,
-      copyText: { color: "#58a6ff", fontSize: 11 } as const,
-      codeText: { color: theme.colors.foreground, fontSize: compact ? 12 : 13, lineHeight: 18 } as const,
-      heading: (level: number) =>
-        ({
-          color: theme.colors.foreground,
-          fontWeight: "700",
-          fontSize: compact
-            ? level === 1 ? 18 : level === 2 ? 16 : 15
-            : level === 1 ? 20 : level === 2 ? 18 : 15,
-        }) as const,
+      codeAction: { color: "#adb6c2", fontSize: theme.fontSize?.sm ?? 12 } as const,
+      codeControl: { minHeight: compact ? 40 : 32, justifyContent: "center" } as const,
+      codeText: { color: theme.colors.foreground, fontSize: codeFontSize, lineHeight: codeLineHeight } as const,
+      headingSize: (level: number) => content + (
+        level === 1 ? compact ? 6 : 7
+          : level === 2 ? compact ? 3 : 4
+          : level === 3 && !compact ? 2 : 1
+      ),
       quote: { borderLeftColor: theme.colors.border, borderLeftWidth: 3, paddingLeft: 10 } as const,
-      quoteText: { color: theme.colors.foregroundMuted, fontSize: compact ? 13 : 14, fontStyle: "italic" } as const,
+      quoteText: { color: theme.colors.foregroundMuted, fontSize: content - 1, fontStyle: "italic" } as const,
       listRow: { flexDirection: "row", gap: 6 } as const,
-      marker: { color: theme.colors.foregroundMuted, fontSize: compact ? 14 : 15, lineHeight: 22 } as const,
-      taskDone: { color: theme.colors.statusSuccess, fontSize: compact ? 14 : 15, lineHeight: 22 } as const,
+      marker: { color: theme.colors.foregroundMuted, fontSize: content, lineHeight } as const,
+      taskDone: { color: theme.colors.statusSuccess, fontSize: content, lineHeight } as const,
       table: {
         borderWidth: 1,
         borderColor: theme.colors.border,
@@ -1028,7 +949,7 @@ export function MarkdownText({
   text,
   theme,
   compact,
-  refs,
+  refs: suppliedRefs,
   selectable,
   onChunkPress,
   onCommentRequest,
@@ -1077,6 +998,8 @@ export function MarkdownText({
   blockPath?: number[];
   annotatedTargets?: MarkdownReviewProps["annotatedTargets"];
 }) {
+  const t = useReviewTranslation();
+  const refs = useMemo(() => suppliedRefs ?? extractRefDefs(text), [suppliedRefs, text]);
   const compiled = useMemo(() => compileMarkdown(text, refs, cacheKey), [text, refs, cacheKey]);
   const blocks = compiled.blocks;
   const codeBlockIndexes = useMemo(() => {
@@ -1101,6 +1024,7 @@ export function MarkdownText({
     ));
   }
 
+  let nextItem = 0;
   return (
     <View style={styles.blockGap}>
       {blocks.map((block, index) => {
@@ -1157,9 +1081,7 @@ export function MarkdownText({
                     fontWeight: "700",
                     marginTop: block.level === 1 ? 16 : 12,
                     marginBottom: block.level <= 2 ? 2 : 8,
-                    fontSize: compact
-                      ? block.level === 1 ? 20 : block.level === 2 ? 17 : block.level === 3 ? 16 : 15
-                      : block.level === 1 ? 22 : block.level === 2 ? 19 : block.level === 3 ? 17 : 16,
+                    fontSize: styles.headingSize(block.level),
                   }}
                 >
                   <InlineRun tokens={compiled.inline(block.text)} theme={theme} styles={styles} refs={refs} localFileResolver={localFileResolver} onLocalFilePress={onLocalFilePress} />
@@ -1176,65 +1098,45 @@ export function MarkdownText({
               </Fragment>
             );
           case "bullet":
+          case "ordered": {
+            const offset = nextItem;
+            nextItem += block.items.length;
             return (
               <View key={index} style={{ gap: 6, marginTop: 10 }}>
-                {block.items.map((item, itemIndex) => (
-                  <View key={itemIndex} style={[styles.listRow, { paddingLeft: 14 * item.level }]}>
-                    {item.task ? (
-                      <Text style={item.checked ? styles.taskDone : styles.marker}>
-                        {item.checked ? "\u2713" : "\u25CB"}
-                      </Text>
-                    ) : (
-                      <Text style={styles.marker}>{"\u2022"}</Text>
-                    )}
-                    <View style={{ flex: 1, gap: 4 }}>
-                      <MarkdownSpan
-                        style={styles.paragraph}
-                        selectable={selectable}
-                        onPress={onListItemPress ? (event) => onListItemPress(itemIndex, item.spans.map((token) => ("text" in token ? token.text : "")).join(""), event) : undefined}
-                      >
-                        <InlineRun
-                        tokens={item.spans}
-                        theme={theme}
-                        styles={styles}
-                        selectable={selectable}
-                        localFileResolver={localFileResolver}
-                        onLocalFilePress={onLocalFilePress}
-                      />
-                      </MarkdownSpan>
-                      {listItemExtras ? listItemExtras(itemIndex) : null}
+                {block.items.map((item, position) => {
+                  const itemIndex = offset + position;
+                  return (
+                    <View key={position} style={[styles.listRow, { paddingLeft: 14 * item.level }]}>
+                      {"marker" in item ? (
+                        <Text style={styles.marker}>{item.marker}.</Text>
+                      ) : item.task ? (
+                        <Text style={item.checked ? styles.taskDone : styles.marker}>{item.checked ? "✓" : "○"}</Text>
+                      ) : (
+                        <Text style={styles.marker}>•</Text>
+                      )}
+                      <View style={{ flex: 1, gap: 4 }}>
+                        <MarkdownSpan
+                          style={styles.paragraph}
+                          selectable={selectable}
+                          onPress={onListItemPress ? event => onListItemPress(itemIndex, listItemText(item.spans), event) : undefined}
+                        >
+                          <InlineRun
+                            tokens={item.spans}
+                            theme={theme}
+                            styles={styles}
+                            selectable={selectable}
+                            localFileResolver={localFileResolver}
+                            onLocalFilePress={onLocalFilePress}
+                          />
+                        </MarkdownSpan>
+                        {listItemExtras?.(itemIndex)}
+                      </View>
                     </View>
-                  </View>
-                ))}
+                  );
+                })}
               </View>
             );
-          case "ordered":
-            return (
-              <View key={index} style={{ gap: 6, marginTop: 10 }}>
-                {block.items.map((item, itemIndex) => (
-                  <View key={itemIndex} style={[styles.listRow, { paddingLeft: 14 * item.level }]}>
-                    <Text style={styles.marker}>{item.marker}.</Text>
-                    <View style={{ flex: 1, gap: 4 }}>
-                      <MarkdownSpan
-                        style={styles.paragraph}
-                        selectable={selectable}
-                        onPress={onListItemPress ? (event) => onListItemPress(itemIndex, item.spans.map((token) => ("text" in token ? token.text : "")).join(""), event) : undefined}
-                      >
-                        <InlineRun
-                        tokens={item.spans}
-                        theme={theme}
-                        styles={styles}
-                        selectable={selectable}
-                        localFileResolver={localFileResolver}
-                        onLocalFilePress={onLocalFilePress}
-                      />
-                      </MarkdownSpan>
-                      {listItemExtras ? listItemExtras(itemIndex) : null}
-                    </View>
-                  </View>
-                ))}
-              </View>
-            );
+          }
           case "details": {
             return (
               <DetailsView
@@ -1254,8 +1156,8 @@ export function MarkdownText({
           case "footnote": {
             return (
               <View key={index} style={{ gap: 2 }}>
-                <MarkdownSpan onPress={blockPress} style={{ color: theme.colors.foregroundMuted, fontSize: compact ? 12 : 13 }} selectable={selectable}>
-                  <Text style={{ color: theme.colors.accent, fontWeight: "700" }}>{`[^${block.label}]`}</Text>
+                <MarkdownSpan onPress={blockPress} style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.base ?? (compact ? 12 : 13) }} selectable={selectable}>
+                  <Text style={{ color: styles.accentText, fontWeight: "700" }}>{`[^${block.label}]`}</Text>
                   {" "}
                   <InlineRun tokens={compiled.inline(block.text)} theme={theme} styles={styles} refs={refs} selectable={selectable} localFileResolver={localFileResolver} onLocalFilePress={onLocalFilePress} />
                 </MarkdownSpan>
@@ -1300,7 +1202,7 @@ export function MarkdownText({
               >
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                   <Icon name={alertIcons[block.alertType] ?? "Info"} size={14} color={alertColor} />
-                  <MarkdownSpan onPress={blockPress} style={{ color: alertColor, fontWeight: "700", fontSize: compact ? 13 : 14 }}>
+                  <MarkdownSpan onPress={blockPress} style={{ color: alertColor, fontWeight: "700", fontSize: theme.fontSize?.content ?? (compact ? 13 : 14) }}>
                     {alertLabels[block.alertType]}
                   </MarkdownSpan>
                 </View>
@@ -1337,7 +1239,7 @@ export function MarkdownText({
                   {block.header.map((cell, cellIndex) => (
                     <Cell key={cellIndex} cell={cell} theme={theme} styles={styles} flex={weights?.[cellIndex] ?? 1} localFileResolver={localFileResolver} onLocalFilePress={onLocalFilePress}
                       marked={markedCells?.has(`-1:${cellIndex}`)}
-                      label={onTargetPress ? `Comment on table header ${cell.text}` : undefined}
+                      label={onTargetPress ? t("commentHeader", { text: cell.text }) : undefined}
                       onPress={onTargetPress ? event => onTargetPress(tableCellReviewTarget(block, path, -1, cellIndex), event) : undefined}
                       onComment={onTargetPress ? () => onTargetPress(tableCellReviewTarget(block, path, -1, cellIndex), undefined, true) : undefined} />
                   ))}
@@ -1351,7 +1253,7 @@ export function MarkdownText({
                       <View key={cellIndex} style={[{ flex: weights?.[cellIndex] ?? 1 }, cellIndex < row.length - 1 ? { borderRightWidth: 1, borderColor: theme.colors.border } : null]}>
                         <Cell cell={cell} theme={theme} styles={styles} flex={weights?.[cellIndex] ?? 1} localFileResolver={localFileResolver} onLocalFilePress={onLocalFilePress}
                           marked={markedCells?.has(`${rowIndex}:${cellIndex}`)}
-                          label={onTargetPress ? `Comment on table row ${rowIndex + 1}, ${block.header[cellIndex]?.text || `column ${cellIndex + 1}`}: ${cell.text}` : undefined}
+                          label={onTargetPress ? t("commentRow", { row: rowIndex + 1, header: block.header[cellIndex]?.text || t("column", { column: cellIndex + 1 }), text: cell.text }) : undefined}
                           onPress={onTargetPress ? event => onTargetPress(tableCellReviewTarget(block, path, rowIndex, cellIndex), event) : undefined}
                           onComment={onTargetPress ? () => onTargetPress(tableCellReviewTarget(block, path, rowIndex, cellIndex), undefined, true) : undefined} />
                       </View>

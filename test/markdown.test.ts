@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseBlocks, parseInline, classifyLocalFileLink, type Block, type InlineToken } from "../shared/markdown-parse.ts";
+import { looksLikeSentReview } from "../shared/review.ts";
 import * as syntax from "../shared/syntax.ts";
 
 function first(blocks: Block[]): Block {
@@ -15,6 +16,14 @@ function kinds(blocks: Block[]): string[] {
 function inlineTypes(tokens: InlineToken[]): string[] {
   return tokens.map((token) => token.type);
 }
+
+test("Windows Markdown keeps the same headings, lists, quotes, code and footnotes as LF", () => {
+  const text = "## Heading\n\n- One\n- Two\n\n> Details\n\n```ts\nfirst\nsecond\n```\n\n[^f]: Footnote\n";
+  const windows = text.replaceAll("\n", "\r\n");
+  assert.deepEqual(parseBlocks(windows), parseBlocks(text));
+  assert.deepEqual(kinds(parseBlocks(windows)), ["heading", "bullet", "quote", "code", "footnote"]);
+  assert.equal(extractRefDefs(windows).has("^f"), false);
+});
 
 test("headings levels 1-6", () => {
   const blocks = parseBlocks("# Title\n## Sub\n### Sub sub\n#### Deep\n##### Deeper\n###### Deepest");
@@ -191,12 +200,37 @@ test("streaming table without separator line yet stays a paragraph", () => {
   assert.deepEqual(kinds(blocks), ["p"]);
 });
 
-test("table cells containing pipes inside code spans", () => {
-  const blocks = parseBlocks("| A | B |\n| --- | --- |\n| `x|y` | plain |");
+test("escaped pipes and inline code stay in the selected table column", () => {
+  const blocks = parseBlocks("| A | B |\n| --- | --- |\n| `x|y` | plain |\n| x\\|y | z\\|\n| `open | next |");
   const block = first(blocks);
   if (block.kind !== "table") throw new Error("expected table");
-  // naive pipe split still splits inside code spans; the cell text keeps both fragments
-  assert.ok(block.rows[0].length >= 2);
+  assert.deepEqual(block.rows.map(row => row.map(cell => cell.text)), [
+    ["`x|y`", "plain"], ["x|y", "z|"], ["`open", "next"],
+  ]);
+  assert.deepEqual(block.rows[0][0].spans, [{ type: "code", text: "x|y" }]);
+});
+
+test("tables accept a single column and optional outer pipes without absorbing the next block", () => {
+  const blocks = parseBlocks("| Host |\n| --- |\n| Alpha |\n\nHost | State\n:--- | ---:\nBeta | OK\n# Notes | Next");
+  assert.deepEqual(kinds(blocks), ["table", "table", "heading"]);
+  const [single, pair] = blocks;
+  if (single.kind !== "table" || pair.kind !== "table") throw new Error("expected tables");
+  assert.deepEqual(single.rows[0].map(cell => cell.text), ["Alpha"]);
+  assert.deepEqual(pair.rows[0].map(cell => [cell.text, cell.align]), [["Beta", "left"], ["OK", "right"]]);
+  assert.deepEqual(kinds(parseBlocks("A | B\n- | -\n1 | 2\n- next | item")), ["table", "bullet"]);
+  assert.deepEqual(kinds(parseBlocks("a | b\n---")), ["heading"]);
+  assert.deepEqual(kinds(parseBlocks("| A | B |\n| --- |")), ["p"]);
+  assert.deepEqual(kinds(parseBlocks("x\\|y\n| --- |")), ["p"]);
+});
+
+test("a rule immediately following a table or pipe-prefixed text always advances the parser", () => {
+  for (const rule of ["---", "***", "___"]) {
+    for (const rows of ["", "\n| Alpha | OK |"]) {
+      const source = `| Host | State |\n| --- | --- |${rows}\n${rule}\nDone`;
+      assert.deepEqual(kinds(parseBlocks(source)), ["table", "hr", "p"]);
+    }
+  }
+  assert.deepEqual(kinds(parseBlocks("| Heading\n___")), ["p", "hr"]);
 });
 
 test("paragraph line with pipe but no separator row stays a paragraph", () => {
@@ -331,12 +365,45 @@ test("reference definitions are extracted and skipped from blocks", () => {
   assert.ok(!JSON.stringify(blocks).includes("github.com/getpaseo"));
 });
 
+test("resolved definitions following text or images do not expose the path as a second line", () => {
+  for (const caption of ["See [notes]", "![Page][notes]"]) {
+    const text = caption + "\n[notes]: </docs/meeting notes.jpg>\nAfter.";
+    assert.equal(extractRefDefs(text).get("notes"), "/docs/meeting notes.jpg");
+    assert.deepEqual(parseBlocks(text), [{ kind: "p", lines: [caption] }, { kind: "p", lines: ["After."] }]);
+  }
+});
+
 test("parseInline resolves reference links when refs are provided", () => {
   const refs = new Map([["repo", "https://github.com/getpaseo"]]);
   const tokens = parseInline("see [repo] and [the repo][repo]", refs);
   const links = tokens.filter((token) => token.type === "link");
   assert.equal(links.length, 2);
   assert.ok(links.every((token) => token.type === "link" && token.url === "https://github.com/getpaseo"));
+});
+
+test("reference images retain their captions and resolve the complete file name", () => {
+  const refs = extractRefDefs('[Shot]: <file:///My Files/shot (1).png> "Title"\n[detail]: /detail.jpg');
+  assert.deepEqual(parseInline("![Mobile [v2]][SHOT]![detail][]![Shot]", refs), [
+    { type: "image", alt: "Mobile [v2]", url: "file:///My Files/shot (1).png" },
+    { type: "image", alt: "detail", url: "/detail.jpg" },
+    { type: "image", alt: "Shot", url: "file:///My Files/shot (1).png" },
+  ]);
+  for (const raw of ["![Shot][missing]", "![Shot](partial", "![missing]", "![Shot][partial"]) {
+    const tokens = parseInline(raw, refs);
+    assert.ok(tokens.every(token => token.type === "text"));
+    assert.equal(tokens.map(token => "text" in token ? token.text : "").join(""), raw);
+  }
+  assert.ok(!parseInline("\\![Shot]", refs).some(token => token.type === "image"));
+});
+
+test("linked photo references distinguish the thumbnail file from its destination", () => {
+  const refs = extractRefDefs("[pic]: <thumb 1.jpg>\n[destination]: page.md");
+  for (const text of ["[![Pic][pic]](page.md)", "[![Pic][]][destination]", "[![Pic]][destination]", "[![Pic](<thumb 1.jpg>)][destination]"]) {
+    assert.deepEqual(parseInline(text, refs), [{ type: "image", alt: "Pic", url: "thumb 1.jpg", linkUrl: "page.md" }]);
+  }
+  for (const text of ["[![Pic][missing]][destination]", "[![Pic][pic]][unresolved]"]) {
+    assert.deepEqual(parseInline(text, refs), [{ type: "text", text }]);
+  }
 });
 
 test("parseInline without refs leaves shortcut brackets as text", () => {
@@ -733,15 +800,11 @@ test("incomplete domains stay plain", () => {
 
 test("looksLikeSentReview detects formatted reviews with and without a note", () => {
   const review = "Review:\n\n[1] On: \"para one\"\nComment: fix this";
-  assert.ok(syntaxLooks(review));
-  assert.ok(syntaxLooks("here is my extra note\n\nReview:\n[1] On: \"x\"\nComment: y"));
-  assert.ok(!syntaxLooks("regular user question about the code"));
-  assert.ok(!syntaxLooks("Review:"));
+  assert.ok(looksLikeSentReview(review));
+  assert.ok(looksLikeSentReview("here is my extra note\n\nReview:\n[1] On: \"x\"\nComment: y"));
+  assert.ok(!looksLikeSentReview("regular user question about the code"));
+  assert.ok(!looksLikeSentReview("Review:"));
 });
-
-function syntaxLooks(text: string): boolean {
-  return /(?:^|\n)Review:\s*\n/.test(text) && /\[\d+\] On: "/.test(text);
-}
 
 // --- link support parity with the default renderer ---
 
@@ -781,9 +844,38 @@ test("image inside a link parses as a clickable image", () => {
   assert.ok(image.type === "image" && image.linkUrl === "https://x.com" && image.url === "https://i.png");
 });
 
-test("angle-bracket destinations work", () => {
-  const link = parseInline("[text](<https://example.com/my page>)").find((tk) => tk.type === "link");
-  assert.ok(link && link.type === "link" && link.url === "https://example.com/my page");
+test("images and links preserve whole destinations, optional titles and escaped punctuation", () => {
+  const image = (url: string) => ({ type: "image", alt: "A", url });
+  assert.deepEqual(parseInline('![A](</My photos/Blue (1).png> "After")'), [image("/My photos/Blue (1).png")]);
+  assert.deepEqual(parseInline("![A](file:///Blue%20(1).png)![A](/Two(1(2)).jpg)"),
+    [image("file:///Blue%20(1).png"), image("/Two(1(2)).jpg")]);
+  assert.deepEqual(parseInline('[![A](/Blue\\(1\\).jpg "Before")](</My images/Full (1).jpg>)'),
+    [{ ...image("/Blue(1).jpg"), linkUrl: "/My images/Full (1).jpg" }]);
+  const [link] = parseInline("[code](src/module(1)/main.ts#L11)");
+  assert.ok(link.type === "link" && link.url === "src/module(1)/main.ts#L11");
+  assert.ok(!parseInline("![A](file:///Blue(1)").some(token => token.type === "image"));
+});
+
+test("captions can contain brackets and whitespace around destinations does not hide a photo", () => {
+  const expected = { type: "image", alt: "Build [iOS]", url: "/one.jpg" };
+  for (const title of ["", " 'First'", ' "First"', " (First)"]) {
+    assert.deepEqual(parseInline("![Build [iOS]]( /one.jpg" + title + " )"), [expected]);
+  }
+  assert.deepEqual(parseInline("[![Build [iOS]](/one.jpg)]( </Full size/one.jpg> 'Open' )"),
+    [{ ...expected, linkUrl: "/Full size/one.jpg" }]);
+  assert.deepEqual(parseInline("![A](/a.jpg)![B](/b.jpg)").map(token => token.type), ["image", "image"]);
+});
+
+test("escaped local destinations are decoded once, independently of the line fragment", () => {
+  const root = { workspaceRoot: "/demo" };
+  assert.equal(classifyLocalFileLink("photos/Blue%20Day.png", root)?.path, "/demo/photos/Blue Day.png");
+  assert.equal(classifyLocalFileLink("./Planet%20%232.jpg", root)?.path, "/demo/Planet #2.jpg");
+  assert.equal(classifyLocalFileLink("./Planet%2523.jpg", root)?.path, "/demo/Planet%23.jpg");
+  assert.equal(classifyLocalFileLink("/photos/Blue%20Day.png")?.path, "/photos/Blue Day.png");
+  assert.equal(classifyLocalFileLink("file:///photos/Blue%2520Day.png")?.path, "/photos/Blue%20Day.png");
+  assert.equal(classifyLocalFileLink("photos/100%.png", root)?.path, "/demo/photos/100%.png");
+  assert.deepEqual(classifyLocalFileLink("~/My%20Guide.md#L1-L4"),
+    { path: "~/My Guide.md", lineStart: 1, lineEnd: 4 });
 });
 
 // --- local file link classifier ---
@@ -792,6 +884,24 @@ test("local file classifier: web urls and emails are never files", () => {
   assert.equal(classifyLocalFileLink("https://example.com/x.go"), null);
   assert.equal(classifyLocalFileLink("mailto:a@b.com"), null);
   assert.equal(classifyLocalFileLink("#anchor"), null);
+  const options = { workspaceRoot: "/project" };
+  for (const link of ["mailto:me@demo.zip", "https://example.org/a.bin", "ftp://example.org/a.pdf", "user@example.zip"]) {
+    assert.equal(classifyLocalFileLink(link, options), null, link);
+  }
+});
+
+test("local file classifier resolves links in documents at a volume root", () => {
+  assert.equal(classifyLocalFileLink("guide.md", { workspaceRoot: "/" })?.path, "/guide.md");
+  assert.equal(classifyLocalFileLink("guide.md", { workspaceRoot: "C:/" })?.path, "C:/guide.md");
+});
+
+test("links in home-relative previews stay relative to the daemon's home", () => {
+  for (const workspaceRoot of ["~/manual/", "~\\manual\\"]) {
+    const link = classifyLocalFileLink("./notes.md#L1-L2", { workspaceRoot });
+    assert.deepEqual(link, { path: "~/manual/notes.md", lineStart: 1, lineEnd: 2 });
+  }
+  assert.equal(classifyLocalFileLink("logo.png", { workspaceRoot: "~/" })?.path, "~/logo.png");
+  assert.equal(classifyLocalFileLink("notes.md", { workspaceRoot: "~other/" }), null);
 });
 
 test("local file classifier: file:// urls with and without line fragments", () => {

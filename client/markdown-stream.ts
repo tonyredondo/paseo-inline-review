@@ -1,3 +1,5 @@
+import { collectReference } from "../shared/markdown-parse.ts";
+
 function sameDefinitions(left: Map<string, string>, right: Map<string, string>): boolean {
   if (left.size !== right.size) return false;
   for (const [label, target] of right) {
@@ -7,7 +9,6 @@ function sameDefinitions(left: Map<string, string>, right: Map<string, string>):
 }
 
 const fencePattern = /^\s*(`{3,})/;
-const referencePattern = /^\s{0,3}\[([^\]]+)\]:\s*(\S+)/;
 
 type ReferenceScanState = {
   inFence: boolean;
@@ -30,8 +31,7 @@ function scanReferenceLine(
     return;
   }
   if (state.inFence) return;
-  const match = referencePattern.exec(line);
-  if (match) references.set(match[1].toLowerCase(), match[2].trim());
+  collectReference(line, references);
 }
 
 /**

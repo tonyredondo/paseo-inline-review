@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, test } from "node:test";
+import { afterEach, test, type TestContext } from "node:test";
 import {
   disposeTurnIndexes,
   getTurnFinalCardPosition,
@@ -9,6 +9,7 @@ import {
   mountTurnFinalFragment,
   retainTurnFinalFragment,
   retainTurnIndex,
+  reviewFragmentRole,
   subscribeTurnFinalFragments,
   subscribeTurnIndex,
   turnFinalFragmentDiagnostics,
@@ -17,7 +18,15 @@ import {
   updateTurnAgentStatus,
 } from "../client/turn-final-store.ts";
 
-after(() => disposeTurnIndexes());
+afterEach(() => disposeTurnIndexes());
+
+// Drain promise work on both sides of a scheduled refresh. Advancing a mock
+// clock alone does not run refetch promises or their subscription callbacks.
+async function advance(t: TestContext, milliseconds: number) {
+  await new Promise<void>(resolve => setImmediate(resolve));
+  t.mock.timers.tick(milliseconds);
+  await new Promise<void>(resolve => setImmediate(resolve));
+}
 
 test("turn indexes are shared and release their timeline subscription", async () => {
   const agentId = `turn-index-${Date.now()}`;
@@ -106,6 +115,13 @@ test("reused message ids do not mark every streamed segment final", async () => 
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(isTurnFinalMessage(agentId, "same"), false);
   assert.equal(isTurnFinalText(agentId, "complete"), true);
+  const row = { agentId, text: "complete", timestamp: 2, phase: "complete" as const };
+  const match = mountTurnFinalFragment({ ...row, sourceKey: "match", messageId: "same" });
+  const other = mountTurnFinalFragment({ ...row, sourceKey: "other", messageId: "unrelated" });
+  assert.equal(getTurnFinalCardText(agentId, "match"), "complete");
+  assert.equal(getTurnFinalCardText(agentId, "other"), null);
+  match.release();
+  other.release();
   release();
 });
 
@@ -207,10 +223,57 @@ test("live fragments sharing the final id form one continuous card", async () =>
   assert.equal(getTurnFinalCardText(agentId, "first"), null);
   assert.equal(getTurnFinalCardText(agentId, "divider"), null);
 
+  assert.equal(reviewFragmentRole(agentId, "first"), "first");
+  assert.equal(reviewFragmentRole(agentId, "last"), "part");
+  assert.equal(reviewFragmentRole(agentId, "divider"), "hidden");
+  const releaseComplete = retainTurnFinalFragment({
+    agentId, sourceKey: "combined", messageId: "shared-final",
+    text: "First paragraph.\n\nLast paragraph.", timestamp: 3, phase: "complete",
+  });
+  assert.equal(reviewFragmentRole(agentId, "combined"), "only");
+  assert.equal(reviewFragmentRole(agentId, "first"), "hidden");
+  assert.equal(reviewFragmentRole(agentId, "last"), "hidden");
+  releaseComplete();
   releaseLast();
   releaseDivider();
   releaseFirst();
   releaseIndex();
+});
+
+test("a previous turn's final text cannot take comments away from another message's fragments", async () => {
+  const agentId = "repeated-opening";
+  const release = retainTurnIndex(agentId, {
+    subscribe: () => () => {},
+    async refetch() {
+      return {
+        entries: [
+          { item: { type: "assistant_message", messageId: "old", text: "Done." }, turnId: "t1", seqEnd: 1 },
+          { item: { type: "user_message", text: "Next?" }, turnId: "t2", seqEnd: 2 },
+          { item: { type: "assistant_message", messageId: "new", text: "Done.\n\nNext step." },
+            turnId: "t2", seqStart: 3, seqEnd: 4, collapsed: ["assistant_merge"] },
+        ],
+        agent: { status: "running" }, hasOlder: false,
+      };
+    },
+  }, 0);
+  const row = { agentId, messageId: "new", phase: "complete" as const };
+  const first = mountTurnFinalFragment({ ...row, sourceKey: "first", text: "Done.", timestamp: 3 });
+  const last = mountTurnFinalFragment({ ...row, sourceKey: "last", text: "Next step.", timestamp: 4 });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(getTurnFinalCardPosition(agentId, "first"), "none");
+  assert.equal(reviewFragmentRole(agentId, "last"), "part");
+  updateTurnAgentStatus(agentId, "idle");
+  assert.equal(reviewFragmentRole(agentId, "first"), "first");
+  assert.equal(reviewFragmentRole(agentId, "last"), "part");
+  assert.equal(getTurnFinalCardText(agentId, "last"), "Done.\n\nNext step.");
+  first.update({ ...row, text: "---\nDone.\n\nNext step.", timestamp: 3 });
+  assert.equal(reviewFragmentRole(agentId, "first"), "only");
+  assert.equal(reviewFragmentRole(agentId, "last"), "hidden");
+  first.update({ ...row, text: "Done.", timestamp: 3 });
+  assert.equal(reviewFragmentRole(agentId, "last"), "part");
+  first.release();
+  last.release();
+  release();
 });
 
 test("streaming fragment text updates do not fan out to every sibling", async () => {
@@ -365,7 +428,8 @@ test("final card positions are built once per fragment and index version", async
   releaseIndex();
 });
 
-test("a completed turn marks only the assistant message after its final tool call", async () => {
+test("a completed turn marks only the assistant message after its final tool call", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `turn-tool-tail-${Date.now()}`;
   let agentStatus = "running";
   let notify: ((message: unknown) => void) | null = null;
@@ -416,8 +480,7 @@ test("a completed turn marks only the assistant message after its final tool cal
 
   agentStatus = "idle";
   (notify as unknown as (message: unknown) => void)(undefined);
-  await new Promise<void>((resolve) => setTimeout(resolve, 450));
-  await new Promise<void>((resolve) => setImmediate(resolve));
+  await advance(t, 450);
 
   assert.equal(isTurnFinalMessage(agentId, "progress"), false);
   assert.equal(isTurnFinalText(agentId, "Working on it."), false);
@@ -426,7 +489,8 @@ test("a completed turn marks only the assistant message after its final tool cal
   release();
 });
 
-test("a running completed-looking tail does not poll indefinitely without an event", async () => {
+test("a running completed-looking tail does not poll indefinitely without an event", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `no-running-poll-${Date.now()}`;
   let calls = 0;
   const timeline = {
@@ -446,7 +510,7 @@ test("a running completed-looking tail does not poll indefinitely without an eve
   };
 
   const release = retainTurnIndex(agentId, timeline, 0);
-  await new Promise<void>((resolve) => setTimeout(resolve, 950));
+  await advance(t, 950);
   assert.equal(calls, 1);
   release();
 });
@@ -479,7 +543,8 @@ test("an agent status event finalizes the tail without another timeline request"
   release();
 });
 
-test("starting a new user turn keeps the previous final card while history catches up", async () => {
+test("starting a new user turn keeps the previous final card while history catches up", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `new-turn-card-continuity-${Date.now()}`;
   let notify: ((message: unknown) => void) | null = null;
   let entries: Array<{
@@ -524,7 +589,7 @@ test("starting a new user turn keeps the previous final card while history catch
     },
   ];
   (notify as unknown as (message: unknown) => void)(undefined);
-  await new Promise<void>((resolve) => setTimeout(resolve, 450));
+  await advance(t, 450);
   assert.equal(isTurnFinalMessage(agentId, "previous-final"), true);
 
   // A real continuation of the same turn still removes the stale final card
@@ -538,7 +603,7 @@ test("starting a new user turn keeps the previous final card while history catch
     },
   ];
   (notify as unknown as (message: unknown) => void)(undefined);
-  await new Promise<void>((resolve) => setTimeout(resolve, 450));
+  await advance(t, 450);
   assert.equal(isTurnFinalMessage(agentId, "previous-final"), false);
 
   release();
@@ -579,7 +644,8 @@ test("an identified user boundary closes a preceding anonymous assistant turn", 
   release();
 });
 
-test("a native fragment without an id matches final text after host separators are removed", async () => {
+test("a native fragment without an id matches final text after host separators are removed", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `native-normalized-final-${Date.now()}`;
   let notify: ((message: unknown) => void) | null = null;
   let status = "running";
@@ -675,7 +741,7 @@ test("a native fragment without an id matches final text after host separators a
     phase: "complete",
   });
   (notify as unknown as (message: unknown) => void)(undefined);
-  await new Promise<void>((resolve) => setTimeout(resolve, 450));
+  await advance(t, 450);
 
   assert.equal(getTurnFinalCardPosition(agentId, "previous-visible-row"), "single");
   assert.equal(getTurnFinalCardPosition(agentId, "current-streaming-row"), "single");
@@ -794,7 +860,8 @@ test("a live idle snapshot wins over an older timeline response", async () => {
   release();
 });
 
-test("a closed snapshot reconciles a renderer-only final response once", async () => {
+test("a closed snapshot reconciles a renderer-only final response once", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `renderer-only-final-${Date.now()}`;
   let calls = 0;
   const timeline = {
@@ -848,7 +915,7 @@ test("a closed snapshot reconciles a renderer-only final response once", async (
 
   assert.equal(getTurnFinalCardPosition(agentId, "renderer-only-response"), "none");
   updateTurnAgentStatus(agentId, "idle");
-  await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  await advance(t, 20);
 
   assert.equal(calls, 2, "closing the turn must reconcile the missed timeline tail exactly once");
   assert.equal(getTurnFinalCardPosition(agentId, "renderer-only-response"), "single");
@@ -939,7 +1006,8 @@ test("renderer updates after an early idle snapshot share one tail reconciliatio
   releaseIndex();
 });
 
-test("a timeline-backed live final does not trigger terminal reconciliation", async () => {
+test("a timeline-backed live final does not trigger terminal reconciliation", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `timeline-backed-final-${Date.now()}`;
   let notify: ((message: unknown) => void) | null = null;
   let calls = 0;
@@ -980,7 +1048,7 @@ test("a timeline-backed live final does not trigger terminal reconciliation", as
     },
   });
   updateTurnAgentStatus(agentId, "idle");
-  await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  await advance(t, 20);
 
   assert.equal(calls, 1, "the already indexed final must not refetch the tail");
   assert.equal(getTurnFinalCardPosition(agentId, "timeline-backed-response"), "single");
@@ -988,7 +1056,8 @@ test("a timeline-backed live final does not trigger terminal reconciliation", as
   releaseIndex();
 });
 
-test("a retained index performs no refetch after its last consumer releases", async () => {
+test("a retained index performs no refetch after its last consumer releases", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `inactive-index-${Date.now()}`;
   let calls = 0;
   let notify: (() => void) | null = null;
@@ -1007,11 +1076,12 @@ test("a retained index performs no refetch after its last consumer releases", as
   await new Promise<void>((resolve) => setImmediate(resolve));
   release();
   (notify as unknown as () => void)();
-  await new Promise<void>((resolve) => setTimeout(resolve, 450));
+  await advance(t, 450);
   assert.equal(calls, 1);
 });
 
-test("overlapping refresh requests are serialized and keep a trailing refresh", async () => {
+test("overlapping refresh requests are serialized and keep a trailing refresh", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `serialized-refresh-${Date.now()}`;
   let notify: ((message: unknown) => void) | null = null;
   let active = 0;
@@ -1042,7 +1112,7 @@ test("overlapping refresh requests are serialized and keep a trailing refresh", 
   const release = retainTurnIndex(agentId, timeline);
   await new Promise<void>((resolve) => setImmediate(resolve));
   (notify as unknown as (message: unknown) => void)(undefined);
-  await new Promise<void>((resolve) => setTimeout(resolve, 450));
+  await advance(t, 450);
   assert.equal(resolvers.length, 1);
   resolvers[0]({ entries: [], hasOlder: false });
   await new Promise<void>((resolve) => setImmediate(resolve));
@@ -1053,7 +1123,8 @@ test("overlapping refresh requests are serialized and keep a trailing refresh", 
   release();
 });
 
-test("timeline stream events update the tail without refetching the last 100 entries", async () => {
+test("timeline stream events update the tail without refetching the last 100 entries", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `incremental-tail-${Date.now()}`;
   let notify: ((message: unknown) => void) | null = null;
   let calls = 0;
@@ -1096,12 +1167,13 @@ test("timeline stream events update the tail without refetching the last 100 ent
   updateTurnAgentStatus(agentId, "idle");
 
   assert.equal(isTurnFinalText(agentId, "stream 99"), true);
-  await new Promise<void>((resolve) => setTimeout(resolve, 450));
+  await advance(t, 450);
   assert.equal(calls, 1);
   release();
 });
 
-test("a stale bootstrap response cannot overwrite a newer timeline event", async () => {
+test("a stale bootstrap response cannot overwrite a newer timeline event", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `incremental-bootstrap-race-${Date.now()}`;
   let notify: ((message: unknown) => void) | null = null;
   let calls = 0;
@@ -1161,7 +1233,7 @@ test("a stale bootstrap response cannot overwrite a newer timeline event", async
       item: { type: "assistant_message", messageId: "tail", text: "event" },
     },
   });
-  await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  await advance(t, 10);
   updateTurnAgentStatus(agentId, "idle");
 
   assert.equal(calls, 1, "the preserved event sequence must prevent a redundant gap refetch");
@@ -1491,7 +1563,8 @@ test("bootstrap overlap keeps evicted tail history demand-loadable", async () =>
   release();
 });
 
-test("terminal and non-timeline stream events do not refetch history", async () => {
+test("terminal and non-timeline stream events do not refetch history", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `incremental-terminal-${Date.now()}`;
   let notify: ((message: unknown) => void) | null = null;
   let calls = 0;
@@ -1529,7 +1602,7 @@ test("terminal and non-timeline stream events do not refetch history", async () 
   });
 
   assert.equal(isTurnFinalMessage(agentId, "tail"), true);
-  await new Promise<void>((resolve) => setTimeout(resolve, 450));
+  await advance(t, 450);
   assert.equal(calls, 1);
   release();
 });
@@ -1583,7 +1656,8 @@ test("turn_started keeps an incrementally streamed tail provisional until comple
   release();
 });
 
-test("a completed renderer reconciles a missed running-to-idle snapshot transition", async () => {
+test("a completed renderer reconciles a missed running-to-idle snapshot transition", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `missed-status-transition-${Date.now()}`;
   let notify: ((message: unknown) => void) | null = null;
   let calls = 0;
@@ -1671,7 +1745,7 @@ test("a completed renderer reconciles a missed running-to-idle snapshot transiti
     timestamp: 1,
     phase: "complete",
   });
-  await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  await advance(t, 20);
 
   assert.equal(calls, 2);
   assert.equal(getTurnFinalCardPosition(agentId, "rendered-final"), "single");
@@ -1680,7 +1754,8 @@ test("a completed renderer reconciles a missed running-to-idle snapshot transiti
   release();
 });
 
-test("a closed response started before turn_started cannot finalize the active turn", async () => {
+test("a closed response started before turn_started cannot finalize the active turn", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `stale-closed-status-${Date.now()}`;
   let notify: ((message: unknown) => void) | null = null;
   let calls = 0;
@@ -1749,7 +1824,7 @@ test("a closed response started before turn_started cannot finalize the active t
     hasOlder: false,
     startCursor: { epoch: "epoch-1", seq: 1 },
   });
-  await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  await advance(t, 20);
 
   assert.equal(calls, 2);
   assert.equal(getTurnFinalCardPosition(agentId, "rendered-final"), "none");
@@ -1881,7 +1956,8 @@ test("fragmented final text preserves whitespace and does not cross tool boundar
   release();
 });
 
-test("a sequence gap refetches once instead of applying an incomplete tail", async () => {
+test("a sequence gap refetches once instead of applying an incomplete tail", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `incremental-gap-${Date.now()}`;
   let notify: ((message: unknown) => void) | null = null;
   let calls = 0;
@@ -1918,14 +1994,15 @@ test("a sequence gap refetches once instead of applying an incomplete tail", asy
       item: { type: "assistant_message", messageId: "tail", text: "three" },
     },
   });
-  await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  await advance(t, 10);
 
   assert.equal(calls, 2);
   assert.equal(isTurnFinalText(agentId, "three"), true);
   release();
 });
 
-test("an explicit epoch replacement clears stale finals and refetches once", async () => {
+test("an explicit epoch replacement clears stale finals and refetches once", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `explicit-replacement-${Date.now()}`;
   let notify: ((message: unknown) => void) | null = null;
   let epoch = "first";
@@ -1959,7 +2036,7 @@ test("an explicit epoch replacement clears stale finals and refetches once", asy
     event: { type: "replacement", epoch: "second" },
   });
   assert.equal(isTurnFinalMessage(agentId, "first"), false);
-  await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  await advance(t, 10);
 
   assert.equal(calls, 2);
   assert.equal(isTurnFinalMessage(agentId, "second"), true);
@@ -1996,7 +2073,8 @@ test("a timed-out refetch remains single-flight until its RPC settles", async (c
   }
 });
 
-test("failed history backfill is eligible for retry on the next update", async () => {
+test("failed history backfill is eligible for retry on the next update", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `backfill-retry-${Date.now()}`;
   let notify: ((message: unknown) => void) | null = null;
   let beforeCalls = 0;
@@ -2031,8 +2109,7 @@ test("failed history backfill is eligible for retry on the next update", async (
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(beforeCalls, 1);
   (notify as unknown as (message: unknown) => void)(undefined);
-  await new Promise<void>((resolve) => setTimeout(resolve, 450));
-  await new Promise<void>((resolve) => setImmediate(resolve));
+  await advance(t, 450);
   assert.equal(beforeCalls, 2);
   releaseFragment();
   release();
@@ -2286,7 +2363,8 @@ test("two mounted historical rows share one demand-driven page walk", async () =
   releaseFirstFragment();
 });
 
-test("an index remount inside the grace period reuses bootstrap and subscription", async () => {
+test("an index remount inside the grace period reuses bootstrap and subscription", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `index-grace-${Date.now()}`;
   let subscriptions = 0;
   let cleanups = 0;
@@ -2310,11 +2388,12 @@ test("an index remount inside the grace period reuses bootstrap and subscription
   assert.equal(tailCalls, 1);
   assert.equal(cleanups, 0);
   releaseSecond();
-  await new Promise<void>((resolve) => setTimeout(resolve, 40));
+  await advance(t, 40);
   assert.equal(cleanups, 1);
 });
 
-test("timeline epoch replacement drops stale final classifications", async () => {
+test("timeline epoch replacement drops stale final classifications", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `epoch-replacement-${Date.now()}`;
   let notify: (() => void) | null = null;
   let epoch = "first";
@@ -2351,8 +2430,7 @@ test("timeline epoch replacement drops stale final classifications", async () =>
   assert.equal(getTurnFinalCardText(agentId, "epoch-row"), "old");
   epoch = "second";
   (notify as unknown as () => void)();
-  await new Promise<void>((resolve) => setTimeout(resolve, 450));
-  await new Promise<void>((resolve) => setImmediate(resolve));
+  await advance(t, 450);
   assert.equal(isTurnFinalMessage(agentId, "old"), false);
   assert.equal(isTurnFinalMessage(agentId, "new"), true);
   assert.equal(getTurnFinalCardText(agentId, "epoch-row"), null);
@@ -2415,4 +2493,255 @@ test("a historical lookup completing after disposal cannot publish", async () =>
   assert.equal(isTurnFinalMessage(agentId, "old"), false);
   unsubscribe();
   releaseFragment();
+});
+
+function historyPage(id: string, seq = 5) {
+  return {
+    entries: [{ item: { type: "assistant_message", messageId: id, text: id }, turnId: id, seqEnd: seq }],
+    startCursor: { epoch: "history", seq },
+    agent: { status: "idle" },
+    hasOlder: false,
+  };
+}
+
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+for (const type of ["rewind", "subscription_restored"]) {
+  test(type + " invalidates live overlays and re-reads history even within one epoch", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const id = "history-" + type;
+    let emit!: (message: unknown) => void;
+    let reads = 0;
+    const release = retainTurnIndex(id, {
+      subscribe(listener) { emit = listener; return () => {}; },
+      async refetch() { return ++reads === 1 ? historyPage("retired") : historyPage("current", 8); },
+    }, 0);
+    t.after(release);
+    await settle();
+    emit({ seq: 6, epoch: "history", event: { type: "timeline", turnId: "live", item: {
+      type: "assistant_message", messageId: "live", text: "live",
+    } } });
+    t.mock.timers.tick(50);
+    assert.ok(isTurnFinalMessage(id, "retired"));
+    assert.ok(isTurnFinalMessage(id, "live"));
+    emit({ event: { type, epoch: "history", retireFromSeq: 5, seq: 7 } });
+    t.mock.timers.tick(0);
+    await settle();
+    assert.equal(isTurnFinalMessage(id, "retired"), false);
+    assert.equal(isTurnFinalMessage(id, "live"), false);
+    assert.equal(isTurnFinalMessage(id, "current"), true);
+    assert.equal(reads, 2);
+  });
+}
+
+test("a rewind during bootstrap fences off the old response before the trailing read", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const id = "rewind-while-loading";
+  let emit!: (message: unknown) => void;
+  const responses: Array<(page: ReturnType<typeof historyPage>) => void> = [];
+  const release = retainTurnIndex(id, {
+    subscribe(listener) { emit = listener; return () => {}; },
+    refetch() { return new Promise<ReturnType<typeof historyPage>>(resolve => responses.push(resolve)); },
+  }, 0);
+  t.after(release);
+  emit({ event: { type: "rewind", epoch: "history", retireFromSeq: 5, seq: 6 } });
+  t.mock.timers.tick(0);
+  responses[0](historyPage("old"));
+  await settle();
+  assert.equal(isTurnFinalMessage(id, "old"), false);
+  assert.equal(responses.length, 2);
+  responses[1](historyPage("new", 7));
+  await settle();
+  assert.equal(isTurnFinalMessage(id, "new"), true);
+});
+
+test("subscription errors release once and recover through a fresh listener and snapshot", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const id = "history-error";
+  const observers: Array<(message: unknown) => void> = [];
+  let releases = 0;
+  let reads = 0;
+  const release = retainTurnIndex(id, {
+    subscribe(listener) {
+      observers.push(listener);
+      return Object.assign(() => { releases++; }, { ready: Promise.resolve() });
+    },
+    async refetch() { return historyPage("page-" + ++reads); },
+  }, 0);
+  t.after(release);
+  await settle();
+  observers[0]({ event: { type: "error", error: "lost" } });
+  t.mock.timers.tick(5_000);
+  await settle();
+  assert.equal(releases, 1);
+  assert.equal(observers.length, 2);
+  assert.equal(isTurnFinalMessage(id, "page-2"), true);
+  observers[0]({ event: { type: "replacement", epoch: "stale" } });
+  assert.equal(isTurnFinalMessage(id, "page-2"), true);
+  release();
+  t.mock.timers.tick(60_000);
+  assert.equal(releases, 2);
+  assert.equal(observers.length, 2);
+});
+
+test("the same history read supplies native images, drops rewound metadata and isolates hosts", async () => {
+  const { timelineUser } = await import("../client/timeline-users.ts");
+  const scope = turnFinalScopeKey("images", "a");
+  let notify!: (event: unknown) => void;
+  let reads = 0;
+  const release = retainTurnIndex(scope, {
+    subscribe(callback) { notify = callback; return () => {}; },
+    async refetch() {
+      reads++;
+      return { entries: reads > 1 ? [] : [{
+        seqEnd: 1, timestamp: "2026-10-25T01:00:00Z",
+        item: { type: "user_message", text: "Photo", messageId: "m", clientMessageId: "c",
+          images: [{ path: "/host/path", fileName: "photo.png" }] },
+      }] };
+    },
+  }, 0);
+  await new Promise(resolve => setImmediate(resolve));
+  const user = timelineUser(scope, "c", "Photo");
+  assert.equal(user?.images?.[0].path, "/host/path");
+  assert.equal(timelineUser(scope, "m", "Photo"), user);
+  assert.equal(timelineUser(scope, "c", "Other"), null);
+  assert.equal(timelineUser(turnFinalScopeKey("other", "a"), "c", "Photo"), undefined);
+  assert.equal(reads, 1);
+  notify({ event: { type: "rewind", epoch: "one", seq: 2, retireFromSeq: 1 } });
+  assert.equal(timelineUser(scope, "c", "Photo"), null);
+  release();
+  assert.equal(timelineUser(scope, "c", "Photo"), undefined);
+});
+
+test("an older mounted user card gets public media without an assistant row or a second subscription", async (t) => {
+  const { timelineUser } = await import("../client/timeline-users.ts");
+  const { retainTimelineUser } = await import("../client/turn-final-store.ts");
+  const scope = "older-user-only";
+  const directions: string[] = [];
+  let subscriptions = 0;
+  const release = retainTurnIndex(scope, {
+    subscribe() { subscriptions++; return () => {}; },
+    async refetch({ direction = "tail" } = {}) {
+      directions.push(direction);
+      const older = direction === "before";
+      return {
+        hasOlder: true,
+        startCursor: { epoch: "one", seq: older ? 30 : 100 },
+        entries: [{
+          seqEnd: older ? 30 : 100, timestamp: older ? "2026-01-01T12:10:00Z" : "2026-01-01T12:32:00Z",
+          item: { type: "user_message", messageId: older ? "old" : "recent", text: "Photo",
+            images: [{ path: older ? "/old" : "/recent", fileName: "photo.png" }] },
+        }],
+      };
+    },
+  }, 0);
+  t.after(release);
+  const recent = retainTimelineUser(scope, "optimistic", Date.parse("2026-01-01T12:35:00Z"));
+  await settle();
+  assert.deepEqual(directions, ["tail"]);
+  recent();
+  const old = retainTimelineUser(scope, "old", Date.parse("2026-01-01T12:10:00Z"));
+  await settle();
+  assert.deepEqual(directions, ["tail", "before"]);
+  assert.equal(subscriptions, 1);
+  assert.equal(timelineUser(scope, "old", "Photo")?.images?.[0].path, "/old");
+  old();
+});
+
+test("id-less timeline users cannot shadow a real message ID or another ambiguous row", async () => {
+  const { timelineUser, publishTimelineUsers, forgetTimelineUsers } = await import("../client/timeline-users.ts");
+  const scope = "user-identities";
+  const anonymous = { messageId: null, timestamp: 9, text: "test" };
+  const named = { ...anonymous, messageId: "timestamp:9", timestamp: 10 };
+  publishTimelineUsers(scope, [{ user: anonymous }, { user: named }]);
+  assert.equal(timelineUser(scope, null, "test", 9), anonymous);
+  assert.equal(timelineUser(scope, "timestamp:9", "test"), named);
+  publishTimelineUsers(scope, [{ user: anonymous }, { user: anonymous }, { user: named }]);
+  assert.equal(timelineUser(scope, null, "test", 9), null);
+  forgetTimelineUsers(scope);
+});
+
+for (const [label, items, expected] of [
+  ["repeated words", [{text: "ha"}, {text: "ha"}, {text: "haha!"}], "hahahaha!"],
+  ["a repeated delivery", [{text: "Hello "}, {text: "world"}, {text: "world", seq: 2}], "Hello world"],
+  ["an identified reply after an anonymous one", [{text: "Aside.", messageId: undefined}, {text: "Answer"}], "Answer"],
+  ["a notification in a named stream", [{text: "First "}, {type: "notification"}, {type: "plugin"}, {text: "second"}], "First second"],
+  ["a notification between anonymous messages", [{text: "First", messageId: undefined}, {type: "notification"}, {text: "Second", messageId: undefined}], "Second"],
+] as const) {
+  test("live final text matches Paseo's projection for " + label, async t => {
+    let emit!: (message: unknown) => void;
+    const release = retainTurnIndex(label, {
+      subscribe(listener) { emit = listener; return () => {}; },
+      async refetch() { return { entries: [], hasOlder: false, agent: { status: "running" } }; },
+    }, 0);
+    t.after(release);
+    await settle();
+    for (const [index, item] of items.entries()) {
+      emit({ seq: "seq" in item ? item.seq : index + 1, epoch: "live", event: {
+        type: "timeline", turnId: "turn", item: { type: "assistant_message", messageId: "answer", ...item },
+      } });
+    }
+    emit({ event: { type: "turn_completed", turnId: "turn" } });
+    assert.ok(isTurnFinalText(label, expected), expected);
+  });
+}
+
+test("a running canonical row wins over its own live suffix when bootstrap overlaps the stream", async t => {
+  const agentId = "running-bootstrap-overlap";
+  let emit!: (message: unknown) => void;
+  const release = retainTurnIndex(agentId, {
+    subscribe(listener) { emit = listener; return () => {}; },
+    async refetch() {
+      return {
+        entries: [{ seqStart: 1, seqEnd: 2, turnId: "turn", item: {
+          type: "assistant_message", messageId: "m", text: "Hello world",
+        } }],
+        hasOlder: false, agent: { status: "running" },
+      };
+    },
+  }, 0);
+  t.after(release);
+  for (const [seq, text] of [[2, "world"], [3, "!"]] as const) {
+    emit({ seq, epoch: "live", event: { type: "timeline", turnId: "turn",
+      item: { type: "assistant_message", messageId: "m", text },
+    } });
+  }
+  await settle();
+  emit({ event: { type: "turn_completed", turnId: "turn" } });
+  assert.ok(isTurnFinalText(agentId, "Hello world!"));
+});
+
+test("a live renderer mounted as the previous refresh settles still reconciles its final turn", async () => {
+  const agentId = "tail-while-settling";
+  let calls = 0;
+  let fragment: ReturnType<typeof mountTurnFinalFragment> | undefined;
+  const unsubscribe = subscribeTurnIndex(agentId, () => {
+    if (calls !== 1 || !isTurnFinalMessage(agentId, "first")) return;
+    // The host can mount a new renderer just after the earlier page publishes.
+    queueMicrotask(() => queueMicrotask(() => {
+      fragment = mountTurnFinalFragment({
+        agentId, sourceKey: "later", messageId: "last", text: "Last", timestamp: 2, phase: "streaming",
+      });
+    }));
+  });
+  const release = retainTurnIndex(agentId, {
+    subscribe: () => () => {},
+    async refetch() {
+      const current = ++calls === 1 ? ["first", "First"] : ["last", "Last"];
+      return {
+        entries: [{ item: { type: "assistant_message", messageId: current[0], text: current[1] }, seqEnd: calls, turnId: "turn-" + calls }],
+        hasOlder: false, agent: { status: "idle" },
+      };
+    },
+  }, 0);
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.ok(fragment);
+    assert.equal(calls, 2);
+    assert.equal(isTurnFinalMessage(agentId, "last"), true);
+  } finally {
+    fragment?.release();
+    unsubscribe();
+    release();
+  }
 });

@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { copyFile, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 
 import { build } from "esbuild";
+import type { PluginTimelineTransformerContribution } from "@getpaseo/plugin/client";
 
 import { buildClientBundle } from "../scripts/build-client.mjs";
 
@@ -115,4 +120,131 @@ test("development and managed installs both rebuild the generated entry", () => 
   assert.equal(packageJson.scripts.prepare, "npm run build:client");
   assert.match(packageJson.scripts.reload, /npm run typecheck/);
   assert.match(packageJson.scripts.reload, /paseo plugin reload inline-review/);
+});
+
+test("overlapping watch and command builds publish a complete file without sharing a temporary path", async t => {
+  const root = await mkdtemp(join(tmpdir(), "inline-review-build-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const script = join(root, "scripts/build-client.mjs");
+  await mkdir(join(root, "scripts"));
+  await mkdir(join(root, "client"));
+  await symlink(resolve("node_modules"), join(root, "node_modules"), "junction");
+  await copyFile("scripts/build-client.mjs", script);
+  await writeFile(join(root, "client/plugin-entry.tsx"), "export default function contribute() { return 'demo'; }");
+  const builder: typeof import("../scripts/build-client.mjs") = await import(pathToFileURL(script).href);
+  const results = await Promise.allSettled(Array.from({ length: 8 }, () => builder.buildClientBundle()));
+  assert.deepEqual(results.flatMap(result => result.status === "rejected" ? [result.reason] : []), []);
+  assert.equal((await builder.buildClientBundle({ check: true })).changed, false);
+  assert.deepEqual((await readdir(join(root, "client"))).sort(), ["generated-entry.js", "plugin-entry.tsx"]);
+});
+
+test("the manifest and the pinned client SDK target the same Paseo release", () => {
+  const manifest = JSON.parse(readFileSync("paseo-plugin.json", "utf8"));
+  const packageJson = JSON.parse(readFileSync("package.json", "utf8"));
+  assert.equal(manifest.requirements.paseo, ">=0.22.3");
+  assert.equal(packageJson.devDependencies["@getpaseo/plugin"], "0.22.3");
+});
+
+function checkAgentMessages(
+  { transform }: PluginTimelineTransformerContribution<"tool_call">,
+  schemas: Map<string, { parse(input: unknown): unknown }>,
+) {
+  const tool = {
+    type: "tool_call" as const, callId: "paseo-agent-message:delivery", name: "agent_message",
+    status: "completed" as const, error: null, detail: { type: "plain_text" as const, text: "tool summary" },
+  };
+  const message = {
+    event: "message" as const, sender: { id: "agent", serverId: "remote", title: "Test runner" },
+    text: "Results\n\n  log.txt\n" + "x".repeat(4096),
+  };
+  const project = (item: Parameters<typeof transform>[0]["item"]) => transform({ item, phase: "complete" });
+  assert.equal(project(tool), undefined, "a tool name alone cannot identify a sender");
+  for (const status of ["running", "canceled", "failed"] as const) {
+    assert.equal(project({ ...tool, status, agentMessage: message }), undefined);
+  }
+  for (const event of ["finished", "errored", "permission-required", "closed"] as const) {
+    assert.equal(project({ ...tool, agentMessage: { ...message, event } }), undefined);
+  }
+  for (const sender of [message.sender, { id: "untitled" }]) {
+    const result = project({ ...tool, agentMessage: { ...message, sender } });
+    assert.equal(result?.items.length, 1);
+    const row = result.items[0];
+    assert.equal(row.kind, "inline-review-agent-message");
+    const data = schemas.get(row.kind)?.parse(JSON.parse(JSON.stringify(row.data)));
+    assert.deepEqual(data, { callId: tool.callId, sender, text: message.text });
+  }
+}
+
+test("the compiled plugin registers timeline first and releases partial and complete installations", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { createRequire } = await import("node:module");
+  const { runInNewContext } = await import("node:vm");
+  const { PluginTranslationRuntime } = await import("@getpaseo/plugin/client/host");
+  const require = createRequire(import.meta.url);
+  const compiled = new TextDecoder().decode(await hostCompile("index.client.tsx"));
+  const translations = new PluginTranslationRuntime({ getLocale: () => "es", subscribe: () => () => {} });
+  const fixtures = ["success", "addTimelineTransformer", "addWorkspaceRowBadgeItem", "AppState"];
+  const leaked: string[] = [];
+  for (const failAt of fixtures) {
+    const registered: string[] = [];
+    const live = new Set<string>();
+    const titles: string[] = [];
+    const tools: PluginTimelineTransformerContribution<"tool_call">[] = [];
+    const schemas = new Map<string, { parse(input: unknown): unknown }>();
+    function track(key: string) {
+      if (key === failAt) throw new Error(failAt);
+      registered.push(key);
+      const id = key + "-" + registered.length;
+      live.add(id);
+      return () => { assert.ok(live.delete(id), "double cleanup " + id); };
+    }
+    const host = new Proxy({
+      i18n: translations,
+      subscribe: () => Object.assign(track("subscribe"), { ready: Promise.resolve() }),
+    } as Record<string, unknown>, {
+      get(target, key: string) {
+        if (key in target) return target[key];
+        assert.match(key, /^add/);
+        return (value: { title?: string; query?: { itemType: string }; kind?: string; schema?: { parse(input: unknown): unknown } }) => {
+          if (key === "addTimelineRenderer" && value.kind && value.schema) schemas.set(value.kind, value.schema);
+          if (key === "addTimelineTransformer" && value.query?.itemType === "tool_call") {
+            tools.push(value as PluginTimelineTransformerContribution<"tool_call">);
+          }
+          if (value.title) titles.push(translations.resolve(value.title));
+          return track(key);
+        };
+      },
+    });
+    const module = { exports: {} as { default(host: unknown): () => Promise<void> } };
+    runInNewContext(compiled, {
+      module, exports: module.exports,
+      require(name: string) {
+        if (name === "react-native") return {
+          Platform: { OS: "web" }, StyleSheet: { hairlineWidth: 1 },
+          AppState: { currentState: "active", addEventListener: () => ({ remove: track("AppState") }) },
+        };
+        return require(name);
+      },
+      setTimeout, clearTimeout, console,
+    });
+    if (failAt === "success") {
+      const dispose = module.exports.default(host);
+      assert.equal(tools.length, 1, "register one transformer for incoming agent messages");
+      checkAgentMessages(tools[0], schemas);
+      assert.deepEqual(registered.slice(0, 9), [
+        ...Array(5).fill("addTimelineRenderer"), ...Array(4).fill("addTimelineTransformer"),
+      ]);
+      assert.equal(registered.filter(key => key === "subscribe").length, 1);
+      assert.ok(titles.includes("Resumen de revisión"));
+      assert.ok(titles.includes("Enviar revisión"));
+      await dispose();
+      await dispose();
+    } else {
+      assert.throws(() => module.exports.default(host), new RegExp(failAt));
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    leaked.push(...[...live].map(item => failAt + " " + item));
+  }
+  translations.dispose();
+  assert.deepEqual(leaked, []);
 });

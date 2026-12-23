@@ -9,13 +9,16 @@ import {
   classifyWideFrameMutations,
   pruneDisconnectedNodes,
 } from "../client/wide-frame-mutations.ts";
-import { selectVisibleWideFrameOwner } from "../client/wide-frame-owner.ts";
+import { registerWideFrameOwner, selectVisibleWideFrameOwner } from "../client/wide-frame-owner.ts";
+import { HOST_SENDER } from "../client/user-card-styles.ts";
 import { parseInline } from "../shared/markdown-parse.ts";
 
 const testDirectory = dirname(fileURLToPath(import.meta.url));
 
 function controllerUiFixture(source: string): string {
   return source
+    .replace('"./colors"', JSON.stringify(pathToFileURL(resolve(testDirectory, "../client/colors.ts")).href))
+    .replace(/import \{ useReviewTranslation \}[^;]+;/, "const t = key => key, useReviewTranslation = () => t;")
     .replace(/import \{ useAgent, useRpc \}[^;]+;/, 'const useAgent = () => "codex"; const useRpc = () => () => {};')
     .replace(/import \{ localImagePreviewRpc,[^;]+;/, 'const localImagePreviewRpc = {}, userImagesRpc = {};')
     .replace(/import \{ createDesktopUserImages \}[^;]+;/, 'const createDesktopUserImages = () => ({ setRoot() {}, dispose() {} });')
@@ -171,6 +174,23 @@ test("wide-frame ownership follows the visible timeline across hosts", () => {
   assert.equal(selectVisibleWideFrameOwner(owners, 2), 1);
 });
 
+test("mounting a reply preserves the active chat's gallery until the chat or bundle changes", () => {
+  const root = fakeElement({ width: 390, height: 800 });
+  const chat = { lease: Symbol("bundle"), agentId: "first" };
+  const footer = { id: 1, root, hostId: "host", chat };
+  const reply = { ...footer, id: 2, chat: { ...chat } };
+  assert.equal(selectVisibleWideFrameOwner([footer, reply], 1), 1);
+  assert.equal(selectVisibleWideFrameOwner([reply], 1), 2);
+  for (const change of [
+    { hostId: "other" },
+    { root: fakeElement({ width: 390, height: 800 }) },
+    { chat: { ...chat, lease: Symbol("reload") } },
+    { chat: { ...chat, agentId: "second" } },
+  ]) {
+    assert.equal(selectVisibleWideFrameOwner([footer, { ...reply, ...change }], 1), 2);
+  }
+});
+
 test("a new or replaced workspace can attach its timeline after the owner registers", async () => {
   const sourcePath = resolve(testDirectory, "../client/wide-frame-owner.ts");
   const source = readFileSync(sourcePath, "utf8");
@@ -214,6 +234,29 @@ test("wide-frame ownership prefers the visible route's host on a shared timeline
     1,
     "bundle mount order must not override the host selected by the Paseo route",
   );
+});
+
+test("a reused timeline cannot elect a foreign daemon while the selected host loads", () => {
+  const root = fakeElement({ width: 1200, height: 800 });
+  const host = { location: { href: "paseo://app/h/A/workspace/shared" } };
+  const changes: string[] = [];
+  const mount = (id: string) => registerWideFrameOwner(root, id, active => {
+    changes.push(id + (active ? " selected" : " suspended"));
+  }, host);
+  const first = mount("A");
+  const second = mount("B");
+  host.location.href = "paseo://app/h/C/workspace/shared";
+  second.reconcile();
+  assert.deepEqual(changes, ["A selected", "A suspended"]);
+  const third = mount("C");
+  assert.equal(changes.at(-1), "C selected");
+  third.release();
+  assert.equal(changes.at(-1), "C selected", "no other installation is selected during teardown");
+  host.location.href = "paseo://app/h/A?focus=1";
+  first.reconcile();
+  assert.equal(changes.at(-1), "A selected");
+  first.release();
+  second.release();
 });
 
 test("wide-frame ownership and visibility tracking are shared by independent bundles", async () => {
@@ -361,8 +404,9 @@ test("host-card styling installs before paint and follows a late timeline anchor
       const useRef = (value: unknown) => ({ current: value });
     `)
     .replace(/import \{\s*configureHostCardLease,[^;]+;/, `
-      const configureHostCardLease = (_lease, _hostId) => {
+      const configureHostCardLease = (_lease, _hostId, colors) => {
         globalThis.__wideFrameEnsureCalls += 1;
+        globalThis.__userCardColors = colors;
       };
     `)
     .replace(/import \{\s*registerWideFrameOwner,[\s\S]*?\} from "\.\/wide-frame-owner";/, `
@@ -400,7 +444,7 @@ test("host-card styling installs before paint and follows a late timeline anchor
   };
 
   controller.HostCardController({
-    theme: { colors: { accent: "#123456", foreground: "#ffffff", surface2: "#222222", border: "#333333" } },
+    theme: { colors: { accent: "#20744a", foreground: "#ffffff", surface1: "#1e2120", surface2: "#222222", border: "#333333" } },
     layout: { platform: "web", compact: false },
     host: { id: "M5", label: "M5" },
     hostCardLease: Symbol("test"),
@@ -412,6 +456,11 @@ test("host-card styling installs before paint and follows a late timeline anchor
   assert.equal(typeof globals.__hostCardAnchorListener, "function");
   (globals.__hostCardAnchorListener as (nextAnchor: unknown) => void)(anchor);
   assert.equal(globals.__wideFrameEnsureCalls, 1);
+  const { raised, accent, label } = globals.__userCardColors as Record<string, string>;
+  assert.notEqual(raised, "#222222");
+  assert.notEqual(accent, "#20744a", "do not reuse the assistant's green accent for the sender");
+  assert.equal(label, "you");
+  delete globals.__userCardColors;
   assert.deepEqual(globals.__wideFrameRootUpdates, [timelineRoot]);
 
   delete globals.__wideFrameLayoutEffects;
@@ -509,9 +558,10 @@ test("host-card styling preserves native width, is bounded, and is completely re
   const message = fakeElement({ attributes: { "data-testid": "user-message" } });
   const bubble = fakeElement({ backgroundColor: "rgb(36, 38, 54)" });
   const images = fakeElement({ height: 90 });
-  const imageOne = fakeElement({ attributes: { "aria-label": "Open image attachment" } });
-  const imageTwo = fakeElement({ attributes: { "aria-label": "Open image attachment" } });
+  const imageOne = fakeElement({ attributes: { "data-inline-review-recovered-image": "1" } });
+  const imageTwo = fakeElement({ attributes: { "data-inline-review-recovered-image": "1" } });
   const messageText = fakeElement({
+    attributes: { "data-message-text": "true" },
     text: "tampoco estiramos `Context compacted` y **ancho**.",
   });
   const trail = fakeElement({ attributes: { "data-testid": "user-message-trailing-row" } });
@@ -519,6 +569,16 @@ test("host-card styling preserves native width, is bounded, and is completely re
   append(bubble, images, messageText, trail);
   append(message, bubble);
   append(capped, message);
+  // Paseo 0.22's attachment line contains painted chips inside an already
+  // transparent bubble. A chip is neither the bubble nor a thumbnail rail.
+  const uploaded = fakeElement({ attributes: { "data-testid": "user-message" } });
+  const uploadedBubble = fakeElement();
+  const attachmentLine = fakeElement({ attributes: { "data-testid": "attachment-line" } });
+  const chip = fakeElement({ backgroundColor: "rgb(30, 33, 32)" });
+  append(attachmentLine, chip);
+  append(uploadedBubble, attachmentLine);
+  append(uploaded, uploadedBubble);
+  append(capped, uploaded);
   const reviewCapped = fakeElement({ width: 820, maxWidth: "820px" });
   const sentReview = fakeElement({ attributes: { "data-testid": "inline-review-sent" } });
   append(reviewCapped, sentReview);
@@ -608,8 +668,9 @@ test("host-card styling preserves native width, is bounded, and is completely re
 
   const sourcePath = resolve(testDirectory, "../client/host-cards.ts");
   const source = readFileSync(sourcePath, "utf8")
+    .replace('"./colors"', JSON.stringify(pathToFileURL(resolve(testDirectory, "../client/colors.ts")).href))
     .replace('import { Platform } from "react-native";', "const Platform = globalThis.__wideFramePlatform;")
-    .replace(/import \{ updateUserCardStyles \}[^;]+;/, "const updateUserCardStyles = () => {};")
+    .replace('"./user-card-styles"', JSON.stringify(pathToFileURL(resolve(testDirectory, "../client/user-card-styles.ts")).href))
 
     .replace(/import \{ parseInline[^;]+;/, "const parseInline = globalThis.__wideFrameParseInline;")
     .replace(/import \{\s*acquireWideFrameLease,[\s\S]*?\} from "\.\/wide-frame-lease";/, `
@@ -633,7 +694,7 @@ test("host-card styling preserves native width, is bounded, and is completely re
         return { start() {}, stop() {}, wake() {} };
       };
     `)
-    .replace(/import \{[\s\S]*?classifyWideFrameMutations[\s\S]*?\} from "\.\/wide-frame-mutations";/, `
+    .replace(/import \{\s*classifyWideFrameMutations[\s\S]*?\} from "\.\/wide-frame-mutations";/, `
       const classifyWideFrameMutations = globalThis.__wideFrameClassify;
       const pruneDisconnectedNodes = globalThis.__wideFramePrune;
       const lowestCommonAncestor = (nodes) => {
@@ -672,6 +733,9 @@ test("host-card styling preserves native width, is bounded, and is completely re
   assert.equal(capped.style.maxWidth, undefined, "card styling keeps the host width");
   assert.equal(message.dataset.inlineReviewUser, "1", "the user card is always active");
   assert.equal(message.querySelectorAll('[data-inline-review-user-backdrop="1"]').length, 1);
+  assert.equal(uploaded.style.backgroundColor, "#242636");
+  assert.equal(chip.dataset.inlineReviewUserInner, undefined);
+  assert.deepEqual(chip.style, {}, "keep the native attachment button intact");
   // Clearing the stale inline override exposes Paseo's stylesheet cap.
   staleCapped.computedMaxWidth = "820px";
 
@@ -864,6 +928,19 @@ test("host-card styling preserves native width, is bounded, and is completely re
   assert.equal(liveMessage.style.backgroundColor, "#242636");
   assert.equal(frames.size, 0, "new content is fully decorated before the next paint");
 
+  // During a host switch a recycled native row can gain a sender before the
+  // corresponding plugin has installed its timeline transformer.
+  const nativeMatches = liveMessage.matches.bind(liveMessage);
+  liveMessage.matches = selector => selector === HOST_SENDER || nativeMatches(selector);
+  deliverMutations([{ target: pane, addedNodes: [liveCapped] }]);
+  assert.equal(liveMessage.style.backgroundColor, "");
+  assert.notEqual(liveMessage.dataset.inlineReviewUser, "1");
+  adaptiveRun?.();
+  assert.equal(frames.size, 0, "native senders do not keep the repair sweep active");
+  liveMessage.matches = nativeMatches;
+  deliverMutations([{ target: pane, addedNodes: [liveCapped] }]);
+  assert.equal(liveMessage.style.backgroundColor, "#242636");
+
   const liveReviewCapped = fakeElement({ width: 820, maxWidth: "820px" });
   const liveSentReview = fakeElement({ attributes: { "data-testid": "inline-review-sent" } });
   append(liveReviewCapped, liveSentReview);
@@ -1044,7 +1121,12 @@ test("host-card styling preserves native width, is bounded, and is completely re
     "#242636",
     "a narrow-pane user message still receives the review-card skin",
   );
+  assert.equal(narrowMessage.style.width, "fit-content");
+  assert.equal(narrowMessage.style.marginLeft, "auto");
+  assert.equal(narrowMessage.style.maxWidth, "100%");
   assert.equal(narrowMessage.style.borderLeftWidth, "5px");
+  assert.equal(narrowMessage.style.borderRightWidth, "5px");
+  assert.equal(narrowMessage.style.borderRightColor, narrowMessage.style.borderLeftColor);
 
   // Reapplying card colors never changes the host reading frame.
   secondModule.configureHostCardLease(
@@ -1064,6 +1146,7 @@ test("host-card styling preserves native width, is bounded, and is completely re
     "refreshing card colors preserves the user-card skin",
   );
   assert.equal(narrowMessage.style.borderLeftWidth, "5px");
+  assert.equal(narrowMessage.style.borderRightWidth, "5px");
 
   replacementPane.clientWidth = 1200;
   (globals.__wideFrameWindow as { innerWidth: number }).innerWidth = 1200;

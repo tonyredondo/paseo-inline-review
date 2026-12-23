@@ -98,6 +98,26 @@ test("corrupt stores fail closed instead of looking empty", async () => {
   assert.equal(readFileSync(join(directory, "comments.json"), "utf8"), "{not-json");
 });
 
+test("a misplaced comment on disk cannot appear in another conversation or be overwritten", async () => {
+  const root = tempRoot();
+  const directory = join(root, "plugin-data/inline-review");
+  mkdirSync(directory, { recursive: true });
+  const file = join(directory, "comments.json");
+  const misplaced = reviewCommentSchema.parse({
+    id: "c", agentId: "other", messageId: "m", paragraphIndex: 0, paragraphText: "body",
+    text: "Feedback", status: "pending", createdAt: "2026-10-01T00:00:00.000Z",
+  });
+  const original = JSON.stringify({ agents: { a: [misplaced] } });
+  writeFileSync(file, original);
+  process.env.PASEO_HOME = root;
+  const server = await importServer("misplaced-comment");
+  await assert.rejects(server.loadComments({ agentId: "a" }), /Could not load inline-review comments/);
+  await assert.rejects(server.saveComments({ agentId: "a", comments: [], deleted: ["c"] }));
+  assert.equal(readFileSync(file, "utf8"), original);
+  writeFileSync(file, JSON.stringify({ agents: { other: [misplaced] } }));
+  assert.deepEqual((await server.loadComments({ agentId: "other" })).comments, [misplaced]);
+});
+
 test("preview and download never read more than a 5 MB chunk", async () => {
   const root = tempRoot();
   process.env.PASEO_HOME = root;
@@ -110,24 +130,18 @@ test("preview and download never read more than a 5 MB chunk", async () => {
   assert.equal(preview.truncated, true);
   assert.equal(preview.content?.length, FILE_TRANSFER_CHUNK_BYTES);
 
-  const first = await server.openLocalFile({
-    path: filePath,
-    mode: "download",
-    offset: 0,
-    length: FILE_TRANSFER_CHUNK_BYTES,
-  });
-  assert.equal(first.ok, true);
-  assert.equal(first.done, false);
-  assert.equal(typeof first.fileVersion, "string");
-  assert.equal(Buffer.from(first.base64 ?? "", "base64").byteLength, FILE_TRANSFER_CHUNK_BYTES);
+  const info = await server.downloadInfo({ path: filePath });
+  assert.equal(info.size, FILE_TRANSFER_CHUNK_BYTES + 1024);
+  const request = { path: filePath, fileVersion: info.fileVersion, offset: 0, length: FILE_TRANSFER_CHUNK_BYTES };
+  const first = await server.downloadChunk(request);
+  assert.ok(first instanceof Uint8Array);
+  assert.equal(first.byteLength, FILE_TRANSFER_CHUNK_BYTES);
+  assert.equal(first[0], 97);
+  await assert.rejects(server.downloadChunk({ ...request, length: FILE_TRANSFER_CHUNK_BYTES + 1 }), /range/);
+  await assert.rejects(server.downloadChunk({ ...request, offset: FILE_TRANSFER_CHUNK_BYTES }), /range/);
+  await assert.rejects(server.downloadChunk({ ...request, offset: -1 }), /range/);
+  await assert.rejects(server.downloadInfo({ path: root }), /regular file/);
 
-  const oversized = await server.openLocalFile({
-    path: filePath,
-    mode: "download",
-    offset: 0,
-    length: FILE_TRANSFER_CHUNK_BYTES + 1,
-  } as Parameters<typeof server.openLocalFile>[0]);
-  assert.equal(oversized.ok, false);
 });
 
 test("local image previews return a complete typed data payload", async () => {
@@ -321,25 +335,14 @@ test("download rejects a same-size file replacement between chunks", async () =>
   const filePath = join(root, "changing.txt");
   const size = FILE_TRANSFER_CHUNK_BYTES + 16;
   writeFileSync(filePath, "a".repeat(size));
-  const first = await server.openLocalFile({
-    path: filePath,
-    mode: "download",
-    offset: 0,
-    length: FILE_TRANSFER_CHUNK_BYTES,
-  });
-  assert.equal(first.ok, true);
+  const { fileVersion } = await server.downloadInfo({ path: filePath });
+  await server.downloadChunk({ path: filePath, fileVersion, offset: 0, length: FILE_TRANSFER_CHUNK_BYTES });
   writeFileSync(filePath, "b".repeat(size));
   const changedTime = new Date(Date.now() + 2000);
   utimesSync(filePath, changedTime, changedTime);
-  const second = await server.openLocalFile({
-    path: filePath,
-    mode: "download",
-    offset: FILE_TRANSFER_CHUNK_BYTES,
-    length: FILE_TRANSFER_CHUNK_BYTES,
-    fileVersion: first.fileVersion,
-  });
-  assert.equal(second.ok, false);
-  assert.match(second.error ?? "", /changed during download/);
+  await assert.rejects(server.downloadChunk({
+    path: filePath, offset: FILE_TRANSFER_CHUNK_BYTES, length: 16, fileVersion,
+  }), /changed during download/);
 });
 
 test("stale comment revisions cannot overwrite newer server state", async () => {
@@ -439,4 +442,142 @@ test("server file and store I/O uses asynchronous handles", () => {
   const source = readFileSync(join(process.cwd(), "server/review.ts"), "utf8");
   assert.doesNotMatch(source, /\b(?:open|read|writeFile|readFile|stat|rename|mkdir|close)Sync\b/);
   assert.match(source, /node:fs\/promises/);
+});
+
+test("failed replacement never advances a revision or acknowledges an unwritten retry", async () => {
+  const root = tempRoot();
+  process.env.PASEO_HOME = root;
+  const server = await importServer("durable-retry");
+  const directory = join(root, "plugin-data/inline-review");
+  const store = join(directory, "comments.json");
+  const initial = await server.syncComments({ agents: [{ agentId: "a" }] });
+  mkdirSync(store, { recursive: true });
+  const input = {
+    agentId: "a", deleted: [], upserts: [reviewCommentSchema.parse({
+      id: "c", agentId: "a", messageId: "m", paragraphIndex: 0, paragraphText: "body",
+      text: "feedback", createdAt: "2026-12-01", status: "pending",
+    })],
+  };
+  await assert.rejects(server.saveCommentDelta(input));
+  const unchanged = await server.syncComments({
+    epoch: initial.epoch, agents: [{ agentId: "a", revision: initial.buckets[0].revision }],
+  });
+  assert.deepEqual(unchanged.buckets, []);
+  rmSync(store, { recursive: true });
+  await server.saveCommentDelta(input);
+  assert.deepEqual(JSON.parse(readFileSync(store, "utf8")).agents.a, input.upserts);
+});
+
+test("concurrent saves cannot drop another agent or accept misplaced comments", async () => {
+  const root = tempRoot();
+  process.env.PASEO_HOME = root;
+  const server = await importServer("concurrent-agents");
+  const comment = (agentId: string, id: string) => reviewCommentSchema.parse({
+    id, agentId, messageId: "m", paragraphIndex: 0, paragraphText: "body",
+    text: "feedback", createdAt: "2026-12-01", status: "pending",
+  });
+  const a = comment("a", "1");
+  const b = comment("b", "2");
+  const c = comment("a", "3");
+  await Promise.all([a, b, c].map(item => server.saveCommentDelta({
+    agentId: item.agentId, upserts: [item], deleted: [],
+  })));
+  await assert.rejects(server.saveCommentDelta({ agentId: "a", upserts: [b], deleted: [] }), /agent/i);
+  const reopened = await importServer("concurrent-agents-read");
+  assert.deepEqual(await reopened.getAgentComments("a"), [a, c]);
+  assert.deepEqual(await reopened.getAgentComments("b"), [b]);
+});
+
+test("clearing a large review prevents a stale device from restoring the oldest comment", async () => {
+  process.env.PASEO_HOME = tempRoot();
+  const server = await importServer("large-delete");
+  const comment = reviewCommentSchema.parse({
+    id: "c0", agentId: "a", messageId: "m", paragraphIndex: 0, paragraphText: "body",
+    text: "feedback", createdAt: "2026-12-01", status: "pending",
+  });
+  const deleted = Array.from({ length: 205 }, (_, i) => "c" + i);
+  await server.saveCommentDelta({ agentId: "a", deleted, upserts: [] });
+  await server.saveCommentDelta({ agentId: "a", deleted: [], upserts: [comment] });
+  assert.deepEqual(await server.getAgentComments("a"), []);
+});
+
+test("subscriptions send counts on connect, then publish only committed changes", async () => {
+  process.env.PASEO_HOME = tempRoot();
+  const server = await importServer("push");
+  const events: unknown[] = [];
+  const controller = new AbortController();
+  const context = { signal: controller.signal, async push(value: unknown) { events.push(value); } };
+  const unsubscribe = await server.subscribeComments({}, context);
+  const comment = reviewCommentSchema.parse({
+    id: "c", agentId: "a", messageId: "m", paragraphIndex: 0, paragraphText: "body",
+    text: "feedback", createdAt: "2026-12-01", status: "pending",
+  });
+  const input = { agentId: "a", deleted: [], upserts: [comment] };
+  await server.saveCommentDelta(input);
+  await server.saveCommentDelta(input);
+  unsubscribe();
+  const release = await server.subscribeComments({}, context);
+  await server.saveCommentDelta({ agentId: "a", deleted: ["c"], upserts: [] });
+  release();
+  await server.saveCommentDelta({ agentId: "a", deleted: ["other"], upserts: [] });
+  assert.deepEqual(events, [
+    { type: "snapshot", pending: [] },
+    { type: "changed", agentId: "a", count: 1 },
+    { type: "snapshot", pending: [{ agentId: "a", count: 1 }] },
+    { type: "changed", agentId: "a", count: 0 },
+  ]);
+});
+
+test("a closing subscription cannot turn a committed write into an RPC failure", async () => {
+  process.env.PASEO_HOME = tempRoot();
+  const server = await importServer("push-closed");
+  const signal = new AbortController().signal;
+  const release = await server.subscribeComments({}, {
+    signal,
+    push(event: { type: string }) {
+      if (event.type === "changed") throw new Error("transport closed");
+      return Promise.resolve();
+    },
+  });
+  const changes: unknown[] = [];
+  const releaseSecond = await server.subscribeComments({}, {
+    signal, async push(value: unknown) { changes.push(value); },
+  });
+  const input = { agentId: "a", deleted: ["comment"], upserts: [] };
+  assert.deepEqual(await server.saveCommentDelta(input), { ok: true });
+  assert.deepEqual((await server.loadComments({ agentId: "a" })).deleted, ["comment"]);
+  assert.deepEqual(changes.at(-1), { type: "changed", agentId: "a", count: 0 });
+  release();
+  releaseSecond();
+});
+
+test("file reads and downloads require an absolute path on this daemon", async () => {
+  const server = await importServer("daemon-path");
+  const foreign = process.platform === "win32" ? "/Users/example/notes.md" : "C:/work/notes.md";
+  for (const path of [foreign, "docs/notes.md"]) {
+    for (const mode of ["read", "image"] as const) {
+      const result = await server.openLocalFile({ path, mode });
+      assert.equal(result.ok, false);
+      assert.match(result.error ?? "", /absolute/);
+    }
+    await assert.rejects(server.downloadInfo({ path }), /absolute/);
+  }
+});
+
+test("the polling fallback can request counts without loading unseen agents' text", async () => {
+  process.env.PASEO_HOME = tempRoot();
+  const server = await importServer("counts-without-subscription");
+  const comment = {
+    agentId: "hidden", id: "c", messageId: "m", paragraphText: "body", paragraphIndex: 0,
+    text: "hidden feedback", createdAt: "2026-01-01", status: "pending" as const, revision: 1,
+  };
+  await server.saveCommentDelta({ agentId: "hidden", upserts: [comment], deleted: [] });
+  const initial = await server.syncComments({ agents: [{ agentId: "visible" }] });
+  assert.equal(initial.pending, undefined);
+  const recent = { epoch: initial.epoch, agents: [{ agentId: "visible", revision: initial.buckets[0].revision }] };
+  const polled = await server.syncComments({ ...recent, includePending: true });
+  assert.deepEqual(polled.buckets, []);
+  assert.deepEqual(polled.pending, [{ agentId: "hidden", count: 1 }]);
+  await server.saveCommentDelta({ agentId: "hidden", upserts: [], deleted: [comment.id] });
+  assert.deepEqual((await server.syncComments({ ...recent, includePending: true })).pending, []);
 });

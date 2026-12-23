@@ -1,21 +1,28 @@
+import { outgoingColors, readableInk, withAlpha } from "./colors";
+import { targetLabel, useReviewTranslation } from "./translations";
 import type { PluginClientContext, PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import type { PluginTheme } from "@getpaseo/plugin";
+import type { PluginCleanup, PluginTheme } from "@getpaseo/plugin";
 import {
-  copyText,
   Icon,
-  Modal,
-  TextInput,
-  useRevealedText,
+  Markdown,
+  Shortcut,
   useToast,
-} from "@getpaseo/plugin/client/react-native";
+} from "@getpaseo/plugin/client/ui";
 import { useAgent, usePaseo, useRpc } from "@getpaseo/plugin/client";
-import { classifyLocalFileLink, type LocalFileTarget } from "../shared/markdown-parse";
-import { openFileTab } from "./preview-store";
+import { classifyLocalFileLink, compactQuotedImages, type LocalFileTarget } from "../shared/markdown-parse";
+import { CommentInput } from "./comment-input";
+import { AgentMessageCard, agentMessageSchema } from "./agent-message";
+import { FileRequest } from "./panel";
+import { useCopy } from "./use-copy";
+import { useReviewAgent, useReviewReadStatus } from "./use-review";
+import { readStatus, retryRead } from "./review-sync";
 import {
   getTurnFinalCardPosition,
+  reviewFragmentRole,
   getTurnFinalCardText,
   mountTurnFinalFragment,
   retainTurnIndex,
+  retainTimelineUser,
   subscribeTurnIndex,
   subscribeTurnFinalFragments,
   turnFinalScopeKey,
@@ -24,24 +31,18 @@ import {
   updateTurnAgentStatus,
 } from "./turn-final-store";
 import { z } from "zod";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
-import { Platform, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type ViewStyle } from "react-native";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
+import { Platform, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type TextInputProps, type ViewStyle } from "react-native";
 import {
-  openLocalFileRpc,
-  COMPACT_FILE_TRANSFER_CHUNK_BYTES,
-  DESKTOP_FILE_TRANSFER_CHUNK_BYTES,
   reviewItemSchema,
   sentReviewSchema,
   userMessageCardSchema,
   userImagesRpc,
   type UserImageResult,
   userMessageHasHostAttachments,
-  findReviewCommentParagraphIndex,
-  locateCodeLineAnchor,
-  reviewCommentMatchesParagraph,
+  locateReviewComment,
+  type CommentAnchor,
   sameCodeLineAnchor,
-  locateReviewTarget,
-  reviewTargetLabel,
   sameReviewTarget,
   shortenQuote,
   type ReviewTarget,
@@ -50,29 +51,28 @@ import {
   parseReviewMessage,
   type ReviewComment,
   type CodeLineAnchor,
-  previewLanguage,
   type ReviewItemData,
   type SentReviewData,
   type UserMessageCardData,
 } from "../shared/review";
 import {
   addComment,
+  finishStreamingComments,
   getCommentsForSource,
   relocateComment,
   removeComment,
   subscribeCommentsForSource,
-  updateComment,
+  editConflict,
+  saveCommentEdit,
 } from "./review-store";
-import { FileCodeBlock, MarkdownText } from "./markdown";
-import { FullImage } from "./image-gallery";
+import { completedSourceKey } from "./markdown-compile";
+import { MarkdownText } from "./markdown";
 import { retainUserImages } from "./user-image-store";
+import { subscribeTimelineUsers, timelineUser } from "./timeline-users";
 import { UserImageAttachments } from "./user-image-attachments";
-import type { FullImageLoader } from "./image-preview-store";
-import { downloadLocalFileProgressively, formatFileSize } from "./file-download";
-import { createStableReferenceDefinitions } from "./markdown-stream";
-import { createStableParagraphs } from "./paragraph-stream";
+import { hasTouchInput, useDisclosureHeader } from "./web";
+import { createStableParagraphs, locateDraft } from "./paragraph-stream";
 import { createStreamingTextCoalescer } from "./stream-text";
-import { DownloadCancelledError } from "./web";
 import { HostCardController } from "./host-card-controller";
 import type { HostCardAnchorRef, WideFrameLease } from "./host-cards";
 import { isReviewTargetAtPath } from "../shared/review-target";
@@ -87,79 +87,15 @@ const compactionDividerSchema = z.object({
 
 type CompactionDividerData = z.output<typeof compactionDividerSchema>;
 
-type EditingTarget = {
-  paragraphIndex: number;
-  paragraphText: string;
-  draft: string;
-  /** Set when the target is one markdown list item (per-item comment). */
-  itemIndex?: number | null;
-  /** Set when the target is one source line inside a Markdown code block. */
-  codeAnchor?: CodeLineAnchor | null;
-  target?: ReviewTarget | null;
+type EditingTarget = CommentAnchor & {
   /** When set, the editor updates an existing comment instead of adding one. */
-  commentId?: string;
+  original?: ReviewComment;
 };
-
-/**
- * Anchoring rules. A comment renders under a paragraph only when the message
- * identity and the paragraph identity both match exactly, so a comment can
- * never leak into other paragraphs or messages:
- * - With a known message id: the comment must carry the same id.
- * - Without one (id-less messages): the saved paragraph snapshot must equal
- *   the paragraph exactly, in a message that has no id either.
- */
-/** Converts #rrggbb to rgba() so borders can fade without losing hue. */
-function withAlpha(hex: string, alpha: number): string {
-  const value = hex.replace("#", "");
-  const r = parseInt(value.slice(0, 2), 16);
-  const g = parseInt(value.slice(2, 4), 16);
-  const b = parseInt(value.slice(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-}
-
-function commentAnchorsHere(
-  messageId: string | null,
-  paragraph: string,
-  index: number,
-  comment: ReviewComment,
-): boolean {
-  // Per-list-item comments render inside their item row, never chunk-level.
-  if (comment.itemIndex !== undefined && comment.itemIndex !== null) return false;
-  if (comment.codeAnchor) return false;
-  if (comment.target) return false;
-  if (comment.messageId !== null && comment.messageId !== messageId) return false;
-  if (comment.paragraphIndex !== index) return false;
-  return reviewCommentMatchesParagraph(comment, paragraph);
-}
+type EditorButton = RefObject<View | null>;
+type EditorRequest = EditingTarget & { draft: string; trigger?: EditorButton };
 
 type CodeLineComment = ReviewComment & { codeAnchor: CodeLineAnchor };
-
-function codeLineComments(
-  comments: ReviewComment[],
-  messageId: string | null,
-  paragraph: string,
-  paragraphIndex: number,
-): CodeLineComment[] {
-  return comments.filter((comment): comment is CodeLineComment =>
-    comment.paragraphIndex === paragraphIndex &&
-    comment.codeAnchor !== null && comment.codeAnchor !== undefined &&
-    (comment.messageId === null || comment.messageId === messageId) &&
-    reviewCommentMatchesParagraph(comment, paragraph),
-  );
-}
-
-/** Comments anchored to one list item of the chunk at chunkIndex. */
-function listItemComments(
-  comments: ReviewComment[],
-  chunkIndex: number,
-  itemIndex: number,
-): ReviewComment[] {
-  return comments.filter(
-    (comment) =>
-      comment.paragraphIndex === chunkIndex &&
-      comment.itemIndex === itemIndex,
-  );
-}
+const NO_COMMENTS: ReviewComment[] = [];
 
 function useMessageComments(agentId: string, data: ReviewItemData, sourceKey: string) {
   const subscribeToSource = useCallback(
@@ -203,161 +139,15 @@ function createLiveHostCardAnchorRef(): LiveHostCardAnchorRef {
 function useCoalescedStreamingText(text: string, phase: ReviewItemData["phase"]): string {
   const [coalesced, setCoalesced] = useState(text);
   const coalescer = useRef<ReturnType<typeof createStreamingTextCoalescer> | null>(null);
-  if (!coalescer.current) {
-    coalescer.current = createStreamingTextCoalescer({ publish: setCoalesced });
-  }
+  useEffect(() => {
+    const active = createStreamingTextCoalescer({ publish: setCoalesced });
+    coalescer.current = active;
+    return () => active.dispose();
+  }, []);
   useEffect(() => {
     coalescer.current?.update(text, phase === "complete");
   }, [text, phase]);
-  useEffect(() => () => coalescer.current?.dispose(), []);
   return phase === "complete" ? text : coalesced;
-}
-
-/**
- * Left-ellipsis for long paths: keep the tail (the file name and its
- * nearest parent dirs), cutting at a "/" boundary so no segment breaks
- * mid-word, and prefix with an ellipsis.
- */
-function startEllipsis(path: string, maxChars: number): string {
-  if (path.length <= maxChars) return path;
-  const cut = path.length - maxChars;
-  const slash = path.indexOf("/", cut);
-  const tail = slash === -1 ? path.slice(-maxChars) : path.slice(slash + 1);
-  return `…/${tail}`;
-}
-
-/** Preview state for a tapped local-file link. */
-type FilePreviewBase = {
-  path: string;
-  size: number;
-  lineStart?: number;
-  lineEnd?: number;
-};
-
-type FilePreviewState = FilePreviewBase & (
-  | { kind: "text"; content: string; truncated: boolean }
-  | { kind: "image" }
-);
-
-/**
- * Desktop (web) file preview. The host AdaptiveModalSheet caps its card at
- * 520px wide and the plugin Modal.Content exposes no size props, so on web the
- * plugin draws its own full-viewport overlay with a big, inner-scrolling card.
- */
-function WebFilePreviewOverlay({
-  filePreview,
-  theme,
-  compact,
-  onClose,
-  onOpenLocally,
-  onDownload,
-  openFile,
-}: {
-  filePreview: FilePreviewState;
-  theme: PluginTheme;
-  compact: boolean;
-  onClose(): void;
-  onOpenLocally(): void;
-  onDownload(): void;
-  openFile: FullImageLoader;
-}): ReactNode {
-  // Escape closes the overlay.
-  useEffect(() => {
-    const g = globalThis as unknown as {
-      addEventListener(type: string, listener: (event: { key: string }) => void): void;
-      removeEventListener(type: string, listener: (event: { key: string }) => void): void;
-    };
-    const listener = (event: { key: string }): void => {
-      if (event.key === "Escape") onClose();
-    };
-    g.addEventListener("keydown", listener);
-    return () => g.removeEventListener("keydown", listener);
-  }, [onClose]);
-  return (
-    <View
-      style={{
-        // RN types say "absolute"; RN Web renders "fixed" as-is (viewport overlay).
-        ...( { position: "fixed", top: 0, left: 0, right: 0, bottom: 0 } as object),
-        backgroundColor: "rgba(0,0,0,0.6)",
-        zIndex: 60,
-        justifyContent: "center",
-        alignItems: "center",
-        padding: 24,
-      }}
-      // Backdrop press closes; the card claims the responder first, so
-      // presses inside the card never reach the backdrop.
-      onStartShouldSetResponder={() => true}
-      onResponderRelease={onClose}
-    >
-      <View
-        style={{
-          width: "94%",
-          maxWidth: 1500,
-          height: "92%",
-          backgroundColor: theme.colors.surface1,
-          borderColor: theme.colors.border,
-          borderWidth: 1,
-          borderRadius: 12,
-          overflow: "hidden",
-          padding: 8,
-          gap: 6,
-        }}
-        onStartShouldSetResponder={() => true}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, flex: 1 }} numberOfLines={2}>
-            {`${filePreview.path}${filePreview.kind === "text" && filePreview.truncated ? " (truncated)" : ""}`}
-          </Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Open the file on the agent machine"
-            hitSlop={6}
-            onPress={onOpenLocally}
-          >
-            <Text style={{ color: theme.colors.accent, fontSize: 12 }}>Open locally</Text>
-          </Pressable>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>|</Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Download the file"
-            hitSlop={6}
-            onPress={onDownload}
-          >
-            <Text style={{ color: theme.colors.accent, fontSize: 12 }}>Download</Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Close the file preview"
-            hitSlop={6}
-            onPress={onClose}
-          >
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>✕</Text>
-          </Pressable>
-        </View>
-        <View style={{ flex: 1, padding: 4 }}>
-          {filePreview.kind === "image" ? (
-            <FullImage
-              image={{ type: "image", alt: "", url: filePreview.path }}
-              target={filePreview}
-              theme={theme}
-              compact={compact}
-              openFile={openFile}
-            />
-          ) : (
-            <FileCodeBlock
-              code={filePreview.content}
-              language={previewLanguage(filePreview.path)}
-              theme={theme}
-              compact={compact}
-              virtualized
-              highlightStart={filePreview.lineStart}
-              highlightEnd={filePreview.lineEnd}
-            />
-          )}
-        </View>
-      </View>
-    </View>
-  );
 }
 
 function CommentCard({
@@ -370,15 +160,19 @@ function CommentCard({
   comment: ReviewComment;
   theme: PluginTheme;
   targetLabel?: string;
-  onEdit(comment: ReviewComment): void;
-  onRemove(): void;
+  onEdit(trigger: EditorButton): void;
+  onRemove(comment: ReviewComment): void;
 }) {
+  const t = useReviewTranslation();
+  const editButton = useRef<View>(null);
   const sent = comment.status === "sent";
+  const stale = useReviewReadStatus(sent ? undefined : comment.agentId) !== "ready";
+  const surface = sent ? theme.colors.surface1 : theme.colors.surface2;
   const styles = useMemo(
     () => ({
       card: {
         borderRadius: 8,
-        backgroundColor: sent ? theme.colors.surface1 : theme.colors.surface2,
+        backgroundColor: surface,
         borderColor: theme.colors.border,
         borderWidth: 1,
         // Sent cards keep the guiding border, dimmed via alpha.
@@ -393,26 +187,30 @@ function CommentCard({
         gap: 4,
       } as const,
       header: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" } as const,
-      label: { color: theme.colors.foregroundMuted, fontSize: 11, flex: 1, marginRight: 8 } as const,
-      text: { color: sent ? theme.colors.foregroundMuted : theme.colors.foreground, fontSize: 13 } as const,
-      delete: { color: theme.colors.statusDanger, fontSize: 12 } as const,
+      label: { color: readableInk(theme.colors.foregroundMuted, surface), fontSize: theme.fontSize?.sm ?? 11, flex: 1, marginRight: 8 } as const,
+      text: { color: sent ? readableInk(theme.colors.foregroundMuted, surface) : theme.colors.foreground, fontSize: theme.fontSize?.base ?? 13 } as const,
+      action: { minHeight: 36, minWidth: 40, alignItems: "center", justifyContent: "center" } as const,
+      edit: { color: readableInk(theme.colors.accent, surface), fontSize: theme.fontSize?.sm ?? 12 } as const,
+      delete: { color: readableInk(theme.colors.statusDanger, surface), fontSize: theme.fontSize?.sm ?? 12 } as const,
     }),
-    [theme, sent],
+    [theme, sent, surface],
   );
   return (
     <View style={styles.card}>
       <View style={styles.header}>
         <Text style={styles.label}>
-          {["Your comment", targetLabel, sent ? "sent \u2713" : "pending"].filter(Boolean).join(" \u00b7 ")}
+          {[t("yourComment"), targetLabel, sent ? t("sent") + " ✓" : t("pending")].filter(Boolean).join(" \u00b7 ")}
         </Text>
         <View style={{ flexDirection: "row", gap: 10, flexShrink: 0 }}>
-          <Pressable accessibilityRole="button" accessibilityLabel="Edit comment" onPress={() => onEdit(comment)} hitSlop={6}>
-            <Text style={{ color: theme.colors.accent, fontSize: 12 }}>Edit</Text>
+          <Pressable ref={editButton} accessibilityRole="button" accessibilityLabel={t("editComment")} onPress={() => onEdit(editButton)} style={styles.action} hitSlop={4}>
+            <Text style={styles.edit}>{t("edit")}</Text>
           </Pressable>
           {/* Sent comments are part of the conversation: no delete. */}
           {!sent ? (
-            <Pressable accessibilityRole="button" accessibilityLabel="Delete comment" onPress={onRemove} hitSlop={6}>
-              <Text style={styles.delete}>Delete</Text>
+            <Pressable accessibilityRole="button" accessibilityLabel={t("deleteComment")} disabled={stale}
+              onPress={() => { if (readStatus(comment.agentId) === "ready") onRemove(comment); }}
+              style={[styles.action, stale && { opacity: 0.5 }]} hitSlop={4}>
+              <Text style={styles.delete}>{t("delete")}</Text>
             </Pressable>
           ) : null}
         </View>
@@ -437,9 +235,9 @@ const ReviewParagraph = memo(function ReviewParagraph({
   editing,
   editorNode,
   commentsStyle,
+  onRemove,
   onSetEditing,
-  onChunkTap,
-  onListItemTap,
+  onCommentPress,
   onLocalFilePress,
 }: {
   paragraph: string;
@@ -456,96 +254,73 @@ const ReviewParagraph = memo(function ReviewParagraph({
   editing: EditingTarget | null;
   editorNode: ReactNode;
   commentsStyle: object;
-  onSetEditing(next: EditingTarget | null): void;
-  onChunkTap(chunkIndex: number, itemIndex: number, itemText: string): void;
-  onListItemTap(chunkIndex: number, itemIndex: number, itemText: string, event?: unknown): void;
+  onRemove(comment: ReviewComment): void;
+  onSetEditing(next: EditorRequest): void;
+  onCommentPress(anchor: CommentAnchor, event?: unknown, explicit?: boolean): void;
   onLocalFilePress(target: LocalFileTarget): void;
 }) {
-  const anchored = comments.filter((comment) =>
-    commentAnchorsHere(messageId, paragraph, index, comment),
-  );
+  const t = useReviewTranslation();
+  // The message renderer has already resolved and grouped all anchors.
+  const anchored = comments.filter(comment => comment.itemIndex == null && !comment.codeAnchor && !comment.target);
   const commentsByCodeBlock = useMemo(() => {
     const grouped = new Map<number, CodeLineComment[]>();
-    for (const comment of codeLineComments(comments, messageId, paragraph, index)) {
+    for (const comment of comments) {
+      if (!comment.codeAnchor) continue;
       const bucket = grouped.get(comment.codeAnchor.blockIndex) ?? [];
-      bucket.push(comment);
+      bucket.push(comment as CodeLineComment);
       grouped.set(comment.codeAnchor.blockIndex, bucket);
     }
     return grouped;
-  }, [comments, index, messageId, paragraph]);
+  }, [comments]);
   const itemEditing = editing?.itemIndex !== null && editing?.itemIndex !== undefined;
   const codeEditing = editing?.codeAnchor !== null && editing?.codeAnchor !== undefined;
-  const targetEditing = Boolean(editing?.target);
-  const resolvedTargets = useMemo(() => comments.flatMap(comment => {
-    if (!comment.target || comment.target.kind === "response" || comment.paragraphIndex !== index) return [];
-    const target = locateReviewTarget(paragraph, comment.target, refs);
-    return target ? [{ comment, target }] : [];
-  }), [comments, index, paragraph, refs]);
-  const activeTarget = useMemo(() => editing?.target && editing.target.kind !== "response" ? locateReviewTarget(paragraph, editing.target, refs) : null, [editing?.target, paragraph, refs]);
+  const resolvedTargets = useMemo(() => comments.flatMap(comment =>
+    comment.target ? [{ comment, target: comment.target }] : [],
+  ), [comments]);
+  const activeTarget = editing?.target;
   const targetExtras = (path: number[]): ReactNode => (
     <>
       {activeTarget && isReviewTargetAtPath(activeTarget, path) ? editorNode : null}
       {resolvedTargets.filter(entry => isReviewTargetAtPath(entry.target, path)).map(({ comment, target }) => (
-        <CommentCard key={comment.id} comment={comment} theme={theme} targetLabel={reviewTargetLabel(target)}
-          onEdit={() => onSetEditing({ paragraphIndex: index, paragraphText: paragraph, target, draft: comment.text, commentId: comment.id })}
-          onRemove={() => removeComment(comment.id)} />
+        <CommentCard key={comment.id} comment={comment} theme={theme} targetLabel={targetLabel(target, t)}
+          onEdit={trigger => onSetEditing({ paragraphIndex: index, paragraphText: paragraph, target, draft: comment.text, original: comment, trigger })}
+          onRemove={onRemove} />
       ))}
     </>
   );
-  const lastTargetTap = useRef<{ target: ReviewTarget; at: number } | null>(null);
   const openTargetEditor = (target: ReviewTarget, event?: unknown, explicit = false): void => {
-    const carrier = event as { preventDefault?(): void; stopPropagation?(): void; nativeEvent?: { metaKey?: boolean; ctrlKey?: boolean } } | undefined;
-    const modifier = carrier?.nativeEvent?.metaKey || carrier?.nativeEvent?.ctrlKey;
-    if (!explicit && platform === "web" && !compact && !modifier) return;
-    carrier?.preventDefault?.();
-    carrier?.stopPropagation?.();
-    const now = Date.now();
-    if (explicit || modifier || lastTargetTap.current && sameReviewTarget(lastTargetTap.current.target, target) && now - lastTargetTap.current.at < 350) {
-      lastTargetTap.current = null;
-      onSetEditing({ paragraphIndex: index, paragraphText: paragraph, target, draft: "" });
-    } else lastTargetTap.current = { target, at: now };
+    onCommentPress({ paragraphIndex: index, paragraphText: paragraph, target }, event, explicit);
   };
   const openParagraphEditor = (): void => {
     onSetEditing({ paragraphIndex: index, paragraphText: paragraph, draft: "" });
   };
+  const pressParagraph = (event?: unknown) =>
+    onCommentPress({ paragraphIndex: index, paragraphText: paragraph }, event);
   const listExtras = (itemIndex: number): ReactNode => (
     <>
       {editing?.itemIndex === itemIndex ? editorNode : null}
-      {listItemComments(comments, index, itemIndex).map((comment) => (
+      {comments.filter(comment => comment.itemIndex === itemIndex).map((comment) => (
         <CommentCard
           key={comment.id}
           comment={comment}
           theme={theme}
-          onEdit={() =>
+          onEdit={trigger =>
             onSetEditing({
+              trigger,
               paragraphIndex: index,
               itemIndex,
               paragraphText: comment.paragraphText,
               draft: comment.text,
-              commentId: comment.id,
+              original: comment,
             })
           }
-          onRemove={() => removeComment(comment.id)}
+          onRemove={onRemove}
         />
       ))}
     </>
   );
   const openCodeLineEditor = (anchor: CodeLineAnchor, event?: unknown): void => {
-    const carrier = event as {
-      preventDefault?: () => void;
-      stopPropagation?: () => void;
-      nativeEvent?: { metaKey?: boolean; ctrlKey?: boolean };
-    } | undefined;
-    const native = carrier?.nativeEvent;
-    if (!(native?.metaKey || native?.ctrlKey)) return;
-    carrier?.preventDefault?.();
-    carrier?.stopPropagation?.();
-    onSetEditing({
-      paragraphIndex: index,
-      paragraphText: paragraph,
-      codeAnchor: anchor,
-      draft: "",
-    });
+    onCommentPress({ paragraphIndex: index, paragraphText: paragraph, codeAnchor: anchor }, event);
   };
   const codeExtras = (blockIndex: number): ReactNode => {
     const blockComments = commentsByCodeBlock.get(blockIndex) ?? [];
@@ -559,17 +334,18 @@ const ReviewParagraph = memo(function ReviewParagraph({
             key={comment.id}
             comment={comment}
             theme={theme}
-            targetLabel={`Line ${comment.codeAnchor.lineIndex + 1}`}
-            onEdit={() =>
+            targetLabel={t("line", { line: comment.codeAnchor.lineIndex + 1 })}
+            onEdit={trigger =>
               onSetEditing({
+                trigger,
                 paragraphIndex: index,
                 paragraphText: comment.paragraphText,
                 codeAnchor: comment.codeAnchor,
                 draft: comment.text,
-                commentId: comment.id,
+                original: comment,
               })
             }
-            onRemove={() => removeComment(comment.id)}
+            onRemove={onRemove}
           />
         ))}
       </View>
@@ -591,14 +367,15 @@ const ReviewParagraph = memo(function ReviewParagraph({
       compact={compact}
       refs={refs}
       selectable={platform === "web" ? undefined : platform !== "ios"}
-      onChunkPress={platform === "web" && !compact ? undefined : () => onChunkTap(index, -1, paragraph)}
+      onChunkPress={platform === "web" && !compact ? undefined : pressParagraph}
       onCommentRequest={openParagraphEditor}
-      onCodeLinePress={platform === "web" ? openCodeLineEditor : undefined}
+      onCodeLinePress={openCodeLineEditor}
       codeBlockExtras={codeExtras}
       annotatedCodeLines={annotatedCodeLines}
       localFileResolver={(url) => classifyLocalFileLink(url, { workspaceRoot })}
       onLocalFilePress={onLocalFilePress}
-      onListItemPress={(itemIndex, itemText, event) => onListItemTap(index, itemIndex, itemText, event)}
+      onListItemPress={(itemIndex, itemText, event) =>
+        onCommentPress({ paragraphIndex: index, paragraphText: itemText, itemIndex }, event)}
       listItemExtras={listExtras}
       onTargetPress={openTargetEditor}
       targetExtras={targetExtras}
@@ -611,38 +388,35 @@ const ReviewParagraph = memo(function ReviewParagraph({
       {platform === "web" ? (
         <Pressable
           style={{ cursor: "text", userSelect: "text" } as object}
-          onPress={(event) => {
-            const native = event.nativeEvent as unknown as { metaKey?: boolean; ctrlKey?: boolean };
-            if (native.metaKey || native.ctrlKey) openParagraphEditor();
-          }}
+          onPress={pressParagraph}
         >
           {markdown}
         </Pressable>
       ) : (
         <View>{markdown}</View>
       )}
-      {editing && !itemEditing && !codeEditing && (!targetEditing || !activeTarget) ? editorNode : null}
+      {editing && !itemEditing && !codeEditing && !activeTarget ? editorNode : null}
       {anchored.map((comment) => (
         <CommentCard
           key={comment.id}
           comment={comment}
           theme={theme}
-          onEdit={() =>
+          onEdit={trigger =>
             onSetEditing({
+              trigger,
               paragraphIndex: index,
               paragraphText: comment.paragraphText,
               draft: comment.text,
-              commentId: comment.id,
+              original: comment,
             })
           }
-          onRemove={() => removeComment(comment.id)}
+          onRemove={onRemove}
         />
       ))}
     </View>
   );
 });
 
-/** Compact card replacing the raw review text in the timeline. */
 /** Dotted-line divider for compaction markers (replaces the host hairline). */
 const NATIVE_COMPACTION_DOTS = "● ".repeat(160);
 
@@ -699,12 +473,13 @@ function CompactionDivider({
         gap: 10,
         paddingVertical: 14,
       } as const,
-      label: { color: theme.colors.foregroundMuted, fontSize: 12 } as const,
+      label: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 } as const,
     }),
     [theme],
   );
+  const t = useReviewTranslation();
   const label =
-    item.data.status === "loading" ? "Compacting context…" : "Context compacted";
+    item.data.status === "loading" ? t("compacting") : t("compacted");
   const rulePlatform = layout.platform === "web" ? "web" : "native";
   return (
     <View testID="inline-review-root" style={styles.root}>
@@ -731,6 +506,7 @@ const FinalCardShell = memo(function FinalCardShell({
   theme,
   platform,
   hoverKey,
+  compact,
 }: {
   children: ReactNode;
   rootRef: Ref<View>;
@@ -739,6 +515,7 @@ const FinalCardShell = memo(function FinalCardShell({
   text: string | null;
   theme: PluginTheme;
   platform: string;
+  compact: boolean;
   hoverKey: string | null;
 }) {
   return (
@@ -761,6 +538,7 @@ const FinalCardShell = memo(function FinalCardShell({
           theme={theme}
           platform={platform}
           hoverKey={hoverKey}
+          compact={compact}
         />
       ) : null}
     </View>
@@ -773,13 +551,16 @@ const FinalCardControls = memo(function FinalCardControls({
   theme,
   platform,
   hoverKey,
+  compact,
 }: {
   timestamp: Date;
   text: string;
   theme: PluginTheme;
   platform: string;
+  compact: boolean;
   hoverKey: string;
 }) {
+  const t = useReviewTranslation();
   const subscribeHover = useCallback(
     (listener: () => void) => finalCardHoverStore.subscribe(hoverKey, listener),
     [hoverKey],
@@ -790,24 +571,8 @@ const FinalCardControls = memo(function FinalCardControls({
     () => false,
   );
   const [focused, setFocused] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => {
-    if (copiedTimer.current) clearTimeout(copiedTimer.current);
-  }, []);
-
-  async function copy(): Promise<void> {
-    try {
-      await copyText(text);
-      setCopied(true);
-      if (copiedTimer.current) clearTimeout(copiedTimer.current);
-      copiedTimer.current = setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // Clipboard access can be unavailable in restricted clients.
-    }
-  }
-
-  const controlsVisible = platform !== "web" || hovered || focused || copied;
+  const { copied, copy } = useCopy(text);
+  const controlsVisible = platform !== "web" || compact || hovered || focused || copied;
   return (
     <View
       style={{
@@ -821,12 +586,12 @@ const FinalCardControls = memo(function FinalCardControls({
         opacity: controlsVisible ? 1 : 0,
       }}
     >
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 11 }}>
         {timestampLabel(timestamp)}
       </Text>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel="Copy agent response"
+        accessibilityLabel={t("copyAgent")}
         hitSlop={6}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
@@ -836,7 +601,7 @@ const FinalCardControls = memo(function FinalCardControls({
         <Icon
           name={copied ? "Check" : "Copy"}
           size={14}
-          color={copied ? theme.colors.accent : theme.colors.foregroundMuted}
+          color={copied ? readableInk(theme.colors.accent, theme.colors.surface2) : theme.colors.foregroundMuted}
         />
       </Pressable>
     </View>
@@ -856,79 +621,79 @@ function UserMessageCard({
   host,
   agentId,
 }: PluginTimelineItemProps<UserMessageCardData>) {
-  const toast = useToast();
+  const t = useReviewTranslation();
   const loadImages = useRpc(userImagesRpc);
-  const provider = useAgent(agentId, agent => agent?.provider ?? null);
-  const imageIdentity = JSON.stringify([host.id, agentId, item.data.messageId, item.data.text, timestamp.getTime()]);
-  const [media, setMedia] = useState<{ identity: string; result: UserImageResult } | null>(null);
+  const provider = useAgent(agentId, agent => agent.provider);
+  const paseo = usePaseo();
+  const scope = turnFinalScopeKey(host.id, agentId);
+  const { messageId, clientMessageId, text } = item.data;
+  const time = timestamp.getTime();
+  useLayoutEffect(() => {
+    const timeline = paseo.agents.ref(agentId).timeline;
+    return retainTurnIndex(scope, timeline);
+  }, [paseo, scope, agentId]);
+  useLayoutEffect(() => retainTimelineUser(scope, clientMessageId ?? messageId, time),
+    [scope, clientMessageId, messageId, time]);
+  const subscribe = useCallback((listener: () => void) => subscribeTimelineUsers(scope, listener), [scope]);
+  const read = useCallback(() => timelineUser(scope, clientMessageId ?? messageId, text, time),
+    [scope, clientMessageId, messageId, text, time]);
+  const user = useSyncExternalStore(subscribe, read, read);
+  const [media, setMedia] = useState<{ identity: typeof user; result: UserImageResult } | null>(null);
   useEffect(() => {
-    if (provider !== "codex") return;
-    return retainUserImages(host.id, { agentId, messageId: item.data.messageId, text: item.data.text, timestamp: timestamp.getTime() }, loadImages, result => setMedia({ identity: imageIdentity, result }));
-  }, [provider, host.id, agentId, imageIdentity, item.data.messageId, item.data.text, timestamp, loadImages]);
-  const images = media?.identity === imageIdentity ? media.result.images : [];
-  const [copied, setCopied] = useState(false);
-  const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      if (copiedTimer.current) clearTimeout(copiedTimer.current);
-    };
-  }, []);
-
-  async function copy(): Promise<void> {
-    try {
-      await copyText(item.data.text);
-      if (!mounted.current) return;
-      setCopied(true);
-      if (copiedTimer.current) clearTimeout(copiedTimer.current);
-      copiedTimer.current = setTimeout(() => setCopied(false), 1600);
-    } catch {
-      if (mounted.current) toast.error("Could not copy the message.");
-    }
-  }
-
+    // Only old Codex rows need session recovery. All providers use the public images first.
+    if (provider !== "codex" || !user || user.images?.length) return;
+    return retainUserImages(host.id, { agentId, messageId: user.messageId, text, timestamp: user.timestamp },
+      loadImages, result => setMedia({ identity: user, result }));
+  }, [provider, host.id, agentId, user, text, loadImages]);
+  const images = user?.images?.length ? user.images : media && media.identity === user ? media.result.images : [];
+  const hasText = Boolean(text.trim());
+  const { copied, copy } = useCopy(item.data.text);
+  const { ink, muted, background } = useMemo(() => outgoingColors(theme.colors), [theme.colors]);
   const styles = useMemo(
     () => ({
       root: {
-        // Flex-based Markdown rows need the timeline's width to measure text.
-        alignSelf: "stretch",
+        alignSelf: "flex-end",
         maxWidth: "100%",
-        backgroundColor: theme.colors.surface2,
+        backgroundColor: background,
         borderRadius: 8,
-        borderTopWidth: 1,
-        borderRightWidth: 1,
-        borderBottomWidth: 1,
-        borderTopColor: theme.colors.border,
-        borderRightColor: theme.colors.border,
-        borderBottomColor: theme.colors.border,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
         borderLeftWidth: 5,
-        borderLeftColor: withAlpha(theme.colors.accent, 0.35),
-        paddingHorizontal: 10,
-        paddingTop: 12,
-        paddingBottom: 2,
+        borderRightWidth: 5,
+        borderLeftColor: withAlpha(ink, 0.35),
+        borderRightColor: withAlpha(ink, 0.35),
+        paddingHorizontal: 16,
+        paddingBottom: 4,
         marginVertical: 2,
       } as const,
+      sender: {
+        color: ink, fontSize: theme.fontSize?.sm ?? 12, fontWeight: "600",
+        lineHeight: layout.compact ? 27 : 32, marginLeft: -8,
+      } as const,
       time: {
-        color: theme.colors.foregroundMuted,
-        fontSize: 11,
+        color: muted,
+        fontSize: theme.fontSize?.sm ?? 12,
         textAlign: "right",
       } as const,
-      footer: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 } as const,
+      // Match the reply's 12px right inset and 18px control, keeping a 32px pressable.
+      footer: {
+        flexDirection: "row", alignItems: "center", justifyContent: "flex-end",
+        gap: 8, marginRight: 12 - 16, marginBottom: hasText ? (18 - 32) / 2 : 0,
+      } as const,
       copy: { minHeight: 32, minWidth: 18, alignItems: "center", justifyContent: "center" } as const,
     }),
-    [theme],
+    [theme, ink, muted, background, layout.compact, hasText],
   );
   return (
     <View testID="inline-review-user-message" style={styles.root}>
+      <Text style={styles.sender}>{t("you")}</Text>
       {images.length > 0 ? <UserImageAttachments images={images} theme={theme} compact={layout.compact} /> : null}
-      <MarkdownText text={item.data.text} theme={theme} compact={layout.compact} />
+      {hasText ? <Markdown>{text}</Markdown> : null}
       <View style={styles.footer}>
         <Text style={styles.time}>{timestampLabel(timestamp)}</Text>
-        <Pressable accessibilityRole="button" accessibilityLabel={copied ? "User message copied" : "Copy user message"} accessibilityLiveRegion="polite" hitSlop={13} onPress={() => void copy()} style={styles.copy}>
-          <Icon name={copied ? "Check" : "Copy"} size={14} color={copied ? theme.colors.accent : theme.colors.foregroundMuted} />
-        </Pressable>
+        {hasText ? <Pressable accessibilityRole="button" accessibilityLabel={copied ? t("copiedUser") : t("copyUser")} accessibilityLiveRegion="polite" hitSlop={13} onPress={() => void copy()} style={styles.copy}>
+          <Icon name={copied ? "Check" : "Copy"} size={14} color={copied ? ink : styles.time.color} />
+        </Pressable> : null}
       </View>
     </View>
   );
@@ -938,32 +703,36 @@ function SentReviewCard({
   item,
   theme,
 }: PluginTimelineItemProps<SentReviewData>) {
+  const t = useReviewTranslation();
   const parsed = useMemo(() => parseReviewMessage(item.data.text), [item.data.text]);
   const [open, setOpen] = useState(false);
+  const { header, toggle } = useDisclosureHeader(open, setOpen);
+  const { ink, muted, background } = useMemo(() => outgoingColors(theme.colors), [theme.colors]);
   const styles = useMemo(
     () => ({
       card: {
+        alignSelf: "stretch",
         borderColor: theme.colors.border,
         borderWidth: 1,
         borderRadius: 10,
-        backgroundColor: theme.colors.surface1,
+        backgroundColor: background,
       } as const,
       header: { flexDirection: "row", alignItems: "center", gap: 8, padding: 10 } as const,
-      title: { color: theme.colors.foreground, fontWeight: "600", fontSize: 13, flex: 1 } as const,
-      badge: { color: theme.colors.accent, fontSize: 11, fontWeight: "600" } as const,
+      title: { color: theme.colors.foreground, fontWeight: "600", fontSize: theme.fontSize?.base ?? 13, flex: 1 } as const,
+      badge: { color: ink, fontSize: theme.fontSize?.sm ?? 11, fontWeight: "600" } as const,
       note: {
         color: theme.colors.foreground,
-        fontSize: 14,
-        lineHeight: 21,
+        fontSize: theme.fontSize?.content ?? 14,
+        lineHeight: Math.round((theme.fontSize?.content ?? 14) * 1.5),
         paddingHorizontal: 10,
         paddingBottom: parsed.entries.length > 0 ? 6 : 10,
       } as const,
       entry: { paddingHorizontal: 10, paddingVertical: 8, gap: 3 } as const,
       entryBorder: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.border } as const,
-      quote: { color: theme.colors.foregroundMuted, fontSize: 12, fontStyle: "italic" } as const,
+      quote: { color: muted, fontSize: theme.fontSize?.sm ?? 12, fontStyle: "italic" } as const,
       codeHeader: {
-        color: theme.colors.foregroundMuted,
-        fontSize: 11,
+        color: muted,
+        fontSize: theme.fontSize?.sm ?? 11,
         fontWeight: "600",
         marginBottom: 4,
       } as const,
@@ -983,19 +752,19 @@ function SentReviewCard({
         minHeight: 22,
       } as const,
       codeSelectedRow: {
-        backgroundColor: withAlpha(theme.colors.accent, 0.16),
-        borderLeftColor: theme.colors.accent,
+        backgroundColor: background,
+        borderLeftColor: ink,
       } as const,
       codeLineNumber: {
         color: theme.colors.foregroundMuted,
-        fontSize: 11,
-        lineHeight: 22,
+        fontSize: theme.fontSize?.sm ?? 11,
+        lineHeight: Math.max(22, (theme.fontSize?.code ?? 11) + 6),
         width: 34,
         paddingRight: 8,
         textAlign: "right",
         userSelect: "none",
       } as const,
-      codeSelectedLineNumber: { color: theme.colors.accent } as const,
+      codeSelectedLineNumber: { color: ink } as const,
       codeLineText: {
         color: theme.colors.foreground,
         fontFamily: Platform.OS === "ios"
@@ -1003,22 +772,22 @@ function SentReviewCard({
           : Platform.OS === "android"
             ? "monospace"
             : "ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace",
-        fontSize: 11,
-        lineHeight: 22,
+        fontSize: theme.fontSize?.sm ?? 11,
+        lineHeight: Math.max(22, (theme.fontSize?.code ?? 11) + 6),
         paddingRight: 10,
       } as const,
-      comment: { color: theme.colors.foreground, fontSize: 14, lineHeight: 21 } as const,
+      comment: { color: theme.colors.foreground, fontSize: theme.fontSize?.content ?? 14, lineHeight: Math.round((theme.fontSize?.content ?? 14) * 1.5) } as const,
     }),
-    [theme, parsed.entries.length],
+    [theme, parsed.entries.length, ink, muted, background],
   );
   const count = parsed.entries.length;
   return (
     <View testID="inline-review-sent" style={styles.card}>
-      <Pressable accessibilityRole="button" onPress={() => setOpen((value) => !value)} style={styles.header}>
-        <Icon name="MessageSquareQuote" size={14} color={theme.colors.accent} />
-        <Text style={styles.title}>{`Review sent`}</Text>
-        <Text style={styles.badge}>{count === 1 ? "1 comment" : `${count} comments`}</Text>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{open ? "▼" : "▶"}</Text>
+      <Pressable ref={header} accessibilityRole="button" aria-expanded={open} onPress={toggle} style={styles.header}>
+        <Icon name="MessageSquareQuote" size={14} color={styles.badge.color} />
+        <Text style={styles.title}>{t("sentCard")}</Text>
+        <Text style={styles.badge}>{t("commentCount", { count })}</Text>
+        <Text style={{ color: muted, fontSize: theme.fontSize?.sm ?? 11 }}>{open ? "▼" : "▶"}</Text>
       </Pressable>
       {open || count === 0 ? (
         <View>
@@ -1030,7 +799,7 @@ function SentReviewCard({
                 {codeQuote ? (
                   <View>
                     <Text style={styles.codeHeader}>
-                      {`Code block ${codeQuote.blockNumber} · Line ${codeQuote.lineNumber}`}
+                      {t("codeLine", { block: codeQuote.blockNumber, line: codeQuote.lineNumber })}
                     </Text>
                     <View style={styles.codeFrame}>
                       <ScrollView horizontal showsHorizontalScrollIndicator={false}>
@@ -1058,7 +827,7 @@ function SentReviewCard({
                     </View>
                   </View>
                 ) : (
-                  <Text style={styles.quote} numberOfLines={2}>{`"${entry.quote}"`}</Text>
+                  <Text style={styles.quote}>{`"${compactQuotedImages(entry.quote)}"`}</Text>
                 )}
                 <Text style={styles.comment}>{entry.comment}</Text>
               </View>
@@ -1079,14 +848,13 @@ function ReviewAssistantMessage({
   layout,
   hostCardLease,
 }: PluginTimelineItemProps<ReviewItemData> & { hostCardLease: WideFrameLease }) {
+  const t = useReviewTranslation();
   const data = item.data;
   const turnScopeId = turnFinalScopeKey(host.id, agentId);
   const sourceKeyRef = useRef<string | null>(null);
-  if (sourceKeyRef.current === null) sourceKeyRef.current = `stream-${nextMessageSourceKey++}`;
+  if (sourceKeyRef.current === null) sourceKeyRef.current = `stream-${timestamp.getTime()}-${nextMessageSourceKey++}`;
   const sourceKey = sourceKeyRef.current;
-  const openLocalFile = useRpc(openLocalFileRpc);
-
-  const toast = useToast();
+  useReviewAgent(agentId);
   const paseo = usePaseo();
   const subscribeToTurnIndex = useCallback(
     (listener: () => void) => subscribeTurnIndex(turnScopeId, listener),
@@ -1134,13 +902,7 @@ function ReviewAssistantMessage({
       return;
     }
   }, [paseo, agentId, turnScopeId]);
-  const [filePreview, setFilePreview] = useState<FilePreviewState | null>(null);
-  const filePreviewRequest = useRef(0);
-  useEffect(() => () => { filePreviewRequest.current += 1; }, []);
-  const closeFilePreview = useCallback(() => {
-    filePreviewRequest.current += 1;
-    setFilePreview(null);
-  }, []);
+  const [filePreview, setFilePreview] = useState<LocalFileTarget | null>(null);
   const hostCardAnchorRef = useRef<LiveHostCardAnchorRef | null>(null);
   if (!hostCardAnchorRef.current) {
     hostCardAnchorRef.current = createLiveHostCardAnchorRef();
@@ -1157,16 +919,7 @@ function ReviewAssistantMessage({
   useLayoutEffect(() => {
     updateTurnAgentStatus(turnScopeId, agentSnapshot?.status);
   }, [turnScopeId, agentSnapshot?.status]);
-  const revealedRaw = useRevealedText(data.text, data.phase);
-  const revealed = useCoalescedStreamingText(revealedRaw, data.phase);
-  const referenceDefinitions = useRef<ReturnType<typeof createStableReferenceDefinitions> | null>(null);
-  if (!referenceDefinitions.current) {
-    referenceDefinitions.current = createStableReferenceDefinitions();
-  }
-  const refs = useMemo(
-    () => referenceDefinitions.current!.update(revealed),
-    [revealed],
-  );
+  const revealed = useCoalescedStreamingText(data.text, data.phase);
   const paragraphStream = useRef<ReturnType<typeof createStableParagraphs> | null>(null);
   if (!paragraphStream.current) paragraphStream.current = createStableParagraphs();
   const finalFragmentHandle = useRef<ReturnType<typeof mountTurnFinalFragment> | null>(null);
@@ -1197,62 +950,96 @@ function ReviewAssistantMessage({
     () => paragraphStream.current!.update(revealed),
     [revealed],
   );
-  const comments = useMessageComments(agentId, data, sourceKey);
-  const responseComments = useMemo(() => comments.filter(comment => comment.target?.kind === "response"), [comments]);
-  const unattachedComments = useMemo(() => comments.filter(comment =>
-    comment.target && comment.target.kind !== "response" && findReviewCommentParagraphIndex(comment, paragraphs, refs) === -1,
-  ), [comments, paragraphs, refs]);
-  const reanchoredVersions = useRef(new Map<string, { revision: number; messageId: string; paragraphs: readonly string[]; refs: Map<string, string> }>());
-  // Re-anchor streaming-time comments once the complete message exists: bind
-  // id-less comments to this message and heal paragraph-index drift caused by
-  // re-chunking between the streaming and complete snapshots.
-  useEffect(() => {
-    if (data.messageId === null) return;
-    const candidates = comments.filter((comment) =>
-      (
-        comment.messageId === data.messageId ||
-        (
-          comment.messageId === null &&
-          (comment.sourceKey === sourceKey || comment.sourceKey === null || comment.sourceKey === undefined)
-        )
-      ),
-    );
-    for (const comment of candidates) {
-      const previous = reanchoredVersions.current.get(comment.id);
-      if (previous?.revision === comment.revision && previous.messageId === data.messageId && previous.paragraphs === paragraphs && previous.refs === refs) continue;
-      const index = findReviewCommentParagraphIndex(comment, paragraphs, refs);
-      const codeAnchor = comment.codeAnchor && index !== -1
-        ? locateCodeLineAnchor(paragraphs[index], comment.codeAnchor)
-        : undefined;
-      const target = comment.target?.kind === "response" ? comment.target : comment.target && index !== -1 ? locateReviewTarget(paragraphs[index], comment.target, refs) : undefined;
-      if ((index !== -1 || comment.target?.kind === "response") && (
-        comment.messageId !== data.messageId ||
-        comment.paragraphIndex !== index ||
-        (codeAnchor !== undefined && !sameCodeLineAnchor(comment.codeAnchor, codeAnchor)) ||
-        (target !== undefined && !sameReviewTarget(comment.target, target)) ||
-        comment.sourceKey !== null
-      )) {
-        relocateComment(comment.id, data.messageId, index, codeAnchor, target);
+  const refs = paragraphStream.current.refs;
+  // Live fragments can share a timestamp. Preserve their per-mount identity
+  // until the host publishes the final text, then use a reproducible key.
+  const commentKey = useMemo(() => data.phase === "complete"
+    ? completedSourceKey(timestampValue, data.text)
+    : sourceKey, [data.phase, data.text, timestampValue, sourceKey]);
+  useLayoutEffect(() => {
+    if (commentKey !== sourceKey) finishStreamingComments(agentId, sourceKey, commentKey, data.messageId);
+  }, [agentId, sourceKey, commentKey, data.messageId]);
+  const sourceComments = useMessageComments(agentId, data, commentKey);
+  // The rendered anchor can be relative to a fragment. A delete must compare
+  // the stored version from this render, before projecting it onto that fragment.
+  const removeSourceComment = useCallback((displayed: ReviewComment) => {
+    const source = sourceComments.find(comment => comment.id === displayed.id);
+    if (source) removeComment(source);
+  }, [sourceComments]);
+  const fragmentRole = reviewFragmentRole(turnScopeId, sourceKey);
+  const { byParagraph, responseComments, unattachedComments } = useMemo(() => {
+    const byParagraph = new Map<number, ReviewComment[]>();
+    const responseComments: ReviewComment[] = [];
+    const unattachedComments: ReviewComment[] = [];
+    for (const comment of sourceComments) {
+      if (fragmentRole === "hidden") break;
+      if (comment.target?.kind === "response") {
+        if (fragmentRole !== "part") responseComments.push(comment);
+        continue;
       }
-      reanchoredVersions.current.set(comment.id, { revision: comment.revision, messageId: data.messageId, paragraphs, refs });
+      if (fragmentRole !== "only" && comment.sourceKey && comment.sourceKey !== commentKey) continue;
+      const resolved = locateReviewComment(comment, paragraphs, refs);
+      if (!resolved) {
+        // Another fragment of the same message may own this passage.
+        if (fragmentRole === "only") unattachedComments.push(comment);
+        continue;
+      }
+      const bucket = byParagraph.get(resolved.paragraphIndex) ?? [];
+      bucket.push(resolved);
+      byParagraph.set(resolved.paragraphIndex, bucket);
     }
-  }, [comments, paragraphs, data.messageId, sourceKey, refs]);
-  const [editing, setEditing] = useState<EditingTarget | null>(null);
-  // Web: scroll the open editor into the viewport (DOM scrollIntoView). On
-  // native the timeline ScrollView is host-owned and the SDK exposes no scroll
-  // API, so this is web-only.
-  const editorRef = useRef<View>(null);
-  const editingOpen = editing !== null;
+    return { byParagraph, responseComments, unattachedComments };
+  }, [sourceComments, paragraphs, refs, fragmentRole, commentKey]);
+
+  // A fragment's local paragraph numbers cannot replace positions in the
+  // completed message. Wait until the consolidated row owns the anchors.
   useEffect(() => {
-    if (!editingOpen || layout.platform !== "web") return;
-    const timer = setTimeout(() => {
-      const node = editorRef.current as unknown as { scrollIntoView?: (options?: { block?: string; behavior?: string }) => void };
-      node?.scrollIntoView?.({ block: "center", behavior: "smooth" });
-    }, 120);
-    return () => clearTimeout(timer);
-  }, [editingOpen, layout.platform]);
-  // Double-tap detection for touch devices (web uses modifier-click).
-  const lastTapRef = useRef<{ index: number; itemIndex: number; at: number } | null>(null);
+    if (data.messageId === null || data.phase !== "complete" || fragmentRole !== "only") return;
+    for (const group of [...byParagraph.values(), responseComments, unattachedComments]) {
+      for (const comment of group) {
+        relocateComment(comment, data.messageId, comment.paragraphIndex,
+          comment.codeAnchor, comment.target, comment.itemIndex ?? undefined);
+      }
+    }
+  }, [byParagraph, responseComments, unattachedComments, data.messageId, data.phase, fragmentRole]);
+  const responseButton = useRef<View>(null);
+  const [editor, setEditor] = useState<{ anchor: EditingTarget; atOpen: string; draft: string; trigger?: EditorButton } | null>(null);
+  // Moving the draft can remount its input while the user is typing elsewhere.
+  const [focusEditor, setFocusEditor] = useState(true);
+  const editorSelection = useRef<TextInputProps["selection"]>(undefined);
+  const { anchor, atOpen, draft = "" } = editor ?? {};
+  const resolved = useMemo(() => anchor && atOpen !== undefined
+    ? locateDraft(anchor, anchor.original ? null : atOpen, revealed, paragraphs, refs)
+    : null, [anchor, atOpen, revealed, paragraphs, refs]);
+  // If the passage vanishes, keep one editable copy below the answer. Save
+  // still quotes the original passage, never the text now occupying its slot.
+  const editing = resolved ?? anchor;
+  const toast = useToast();
+  const conflict = editing?.original ? editConflict(editing.original) : false;
+  const unsaved = conflict || draft !== (editing?.original?.text ?? "");
+  const lastTap = useRef<{ anchor: CommentAnchor; time: number; source: string } | null>(null);
+  const openEditor = useCallback(({ draft, trigger, ...anchor }: EditorRequest) => {
+    lastTap.current = null;
+    if (unsaved) {
+      toast.show(t("finishComment"));
+      return;
+    }
+    editorSelection.current = undefined;
+    setFocusEditor(true);
+    setEditor({ anchor, atOpen: paragraphStream.current!.text, draft, trigger });
+  }, [unsaved, toast, t]);
+  function closeEditor() {
+    // Paragraph gestures have no button, and a moved or deleted card can unmount its own.
+    if (layout.platform === "web") editor?.trigger?.current?.focus();
+    setEditor(null);
+  }
+  // Reveal the mounted editor before the next paint. A delayed scroll can
+  // move Save under a user's finger and steal focus from a different target.
+  const editorRef = useCallback((view: View | null) => {
+    if (!view || layout.platform !== "web") return;
+    const node = view as unknown as { scrollIntoView?(options: { block: string; behavior: string }): void };
+    node.scrollIntoView?.({ block: "center", behavior: "instant" });
+  }, [layout.platform]);
 
   const styles = useMemo(
     () => {
@@ -1310,7 +1097,7 @@ function ReviewAssistantMessage({
         padding: 10,
         gap: 8,
         } as const,
-        actions: { flexDirection: "row", gap: 8 } as const,
+        actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 } as const,
         input: {
         color: theme.colors.foreground,
         backgroundColor: theme.colors.surface2,
@@ -1318,6 +1105,7 @@ function ReviewAssistantMessage({
         borderWidth: 1,
         borderRadius: 8,
         padding: 10,
+        fontSize: theme.fontSize?.content ?? 14,
         minHeight: 64,
         textAlignVertical: "top",
         } as const,
@@ -1327,166 +1115,67 @@ function ReviewAssistantMessage({
         padding: 10,
         alignItems: "center" as const,
         } as const,
-        saveText: { color: theme.colors.accentForeground, fontSize: 14 } as const,
+        saveText: { color: theme.colors.accentForeground, fontSize: theme.fontSize?.content ?? 14 } as const,
         cancel: { padding: 10, alignItems: "center" as const } as const,
-        cancelText: { color: theme.colors.foregroundMuted, fontSize: 14 } as const,
+        cancelText: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.content ?? 14 } as const,
       };
     },
     [theme, layout.compact, finalCardPosition],
   );
 
-  const handleChunkTap = useCallback((chunkIndex: number, itemIndex: number, itemText: string): void => {
-    // Touch: a double-tap on the same chunk (or list item) opens the editor, so
-    // single taps and long-presses stay free for scroll and native selection.
-    const now = Date.now();
-    const last = lastTapRef.current;
-    if (last && last.index === chunkIndex && last.itemIndex === itemIndex && now - last.at < 350) {
-      lastTapRef.current = null;
-      setEditing({
-        paragraphIndex: chunkIndex,
-        itemIndex: itemIndex >= 0 ? itemIndex : null,
-        paragraphText: itemText,
-        draft: "",
-      });
-      return;
-    }
-    lastTapRef.current = { index: chunkIndex, itemIndex, at: now };
-  }, []);
-
-  /** List item taps: web opens per-item with Cmd/Ctrl; native uses double-tap. */
-  const handleListItemTap = useCallback((
-    chunkIndex: number,
-    itemIndex: number,
-    itemText: string,
-    event?: unknown,
-  ): void => {
+  // All passages in this reply share one gesture. Two events can arrive
+  // together after a busy frame, so measure the taps on the input clock.
+  const handleCommentPress = useCallback((anchor: CommentAnchor, event?: unknown, explicit = false) => {
     const carrier = event as {
-      preventDefault?: () => void;
-      stopPropagation?: () => void;
-      nativeEvent?: { metaKey?: boolean; ctrlKey?: boolean };
+      preventDefault?(): void;
+      stopPropagation?(): void;
+      timeStamp?: number;
+      nativeEvent?: {
+        metaKey?: boolean; ctrlKey?: boolean; timeStamp?: number; timestamp?: number;
+        pointerType?: string; sourceCapabilities?: { firesTouchEvents?: boolean };
+      };
     } | undefined;
-    const native = event === undefined || event === null ? undefined : carrier?.nativeEvent;
-    if (layout.platform === "web") {
-      if (native?.metaKey || native?.ctrlKey) {
-        carrier?.preventDefault?.();
-        carrier?.stopPropagation?.();
-        setEditing({
-          paragraphIndex: chunkIndex,
-          itemIndex,
-          paragraphText: itemText,
-          draft: "",
-        });
-      } else if (layout.compact) handleChunkTap(chunkIndex, itemIndex, itemText);
-      return;
-    }
-    handleChunkTap(chunkIndex, itemIndex, itemText);
-  }, [handleChunkTap, layout.platform, layout.compact]);
-
-  const handleLocalFilePress = useCallback((target: LocalFileTarget): void => {
-    const requestId = ++filePreviewRequest.current;
-    setFilePreview(null);
-    // Desktop and tablets (iPad): open the review panel tab with the file
-    // preview — the panel is the large surface (the host sheet caps at
-    // 520px with no size escape). Phones get the host bottom sheet.
-    if (layout.platform === "web" || !layout.compact) {
-      // The client handle from agents.ref() reads null until a snapshot
-      // arrives; useAgent() reads the host-maintained state instead.
-      const workspaceId = agentWorkspaceId;
-      if (workspaceId) {
-        openFileTab(target.path, target.lineStart, target.lineEnd, workspaceId, agentId);
+    const native = carrier?.nativeEvent;
+    const direct = explicit || native?.metaKey || native?.ctrlKey;
+    if (!direct && layout.platform === "web") {
+      // Tablets can have a wide layout and a mouse can select words in a narrow pane.
+      const touch = native?.pointerType
+        ? native.pointerType === "touch" || native.pointerType === "pen"
+        : native?.sourceCapabilities?.firesTouchEvents ?? hasTouchInput(layout);
+      if (!touch) {
+        lastTap.current = null;
         return;
       }
     }
-    // Mobile: content preview in the host bottom sheet, which offers the
-    // explicit "open on the agent machine" action.
-    void openLocalFile({
-      path: target.path,
-      lineStart: target.lineStart,
-      lineEnd: target.lineEnd,
-      mode: "read",
-      imageMetadataOnly: true,
-    }).then((result) => {
-      if (filePreviewRequest.current !== requestId) return;
-      if (!result.ok) {
-        toast.error(result.error ?? "Could not open the file.");
-        return;
-      }
-      if (result.mimeType) {
-        setFilePreview({
-          kind: "image",
-          path: target.path,
-          size: result.size ?? 0,
-          lineStart: target.lineStart,
-          lineEnd: target.lineEnd,
-        });
-        return;
-      }
-      if (result.binary) {
-        toast.show(`Binary file${result.size ? ` (${result.size} bytes)` : ""} — nothing to preview. Use "Open locally" instead.`);
-        return;
-      }
-      setFilePreview({
-        kind: "text",
-        path: target.path,
-        content: result.content ?? "",
-        truncated: result.truncated ?? false,
-        size: result.size ?? 0,
-        lineStart: target.lineStart,
-        lineEnd: target.lineEnd,
-      });
-    }).catch(() => {
-      if (filePreviewRequest.current === requestId) toast.error("Could not open the file.");
-    });
-  }, [agentId, agentWorkspaceId, layout.compact, layout.platform, openLocalFile, toast]);
-
-  function openFileOnAgentMachine(): void {
-    if (!filePreview) return;
-    void openLocalFile({ path: filePreview.path, mode: "open" }).then((result) => {
-      if (result.ok) {
-        toast.show("Opened on the agent machine.", { variant: "success" });
-      } else {
-        toast.error(result.error ?? "Could not open the file.");
-      }
-    }).catch(() => {
-      toast.error("Could not open the file.");
-    });
-  }
-
-  /** Streams the previewed file to a user-selected destination, 5 MB at a time. */
-  function downloadPreviewedFile(): void {
-    if (!filePreview) return;
-    void downloadLocalFileProgressively({
-      path: filePreview.path,
-      openFile: openLocalFile,
-      chunkBytes: layout.compact ? COMPACT_FILE_TRANSFER_CHUNK_BYTES : DESKTOP_FILE_TRANSFER_CHUNK_BYTES,
-    }).then((size) => {
-      toast.show(`Downloaded ${formatFileSize(size)}.`);
-    }).catch((error) => {
-      if (!(error instanceof DownloadCancelledError)) {
-        toast.error(error instanceof Error ? error.message : "Could not download the file.");
-      }
-    });
-  }
-
-  /** Moves the sheet preview into its own file tab (leaves it open). */
-  function openFileInPanel(): void {
-    if (!filePreview) return;
-    const workspaceId = agentWorkspaceId;
-    if (!workspaceId) {
-      toast.error("The panel is not available right now.");
-      return;
+    if (direct || anchor.target || anchor.codeAnchor) {
+      carrier?.preventDefault?.();
+      carrier?.stopPropagation?.();
     }
-    openFileTab(filePreview.path, filePreview.lineStart, filePreview.lineEnd, workspaceId, agentId);
-    closeFilePreview();
-  }
+    if (!direct) {
+      const time = native?.timeStamp ?? native?.timestamp ?? carrier?.timeStamp ?? Date.now();
+      const source = paragraphStream.current!.text;
+      const last = lastTap.current;
+      const previous = last?.anchor;
+      const repeat = last && previous && time >= last.time && time - last.time < 350 &&
+        previous.paragraphIndex === anchor.paragraphIndex && previous.itemIndex === anchor.itemIndex &&
+        sameReviewTarget(previous.target, anchor.target) && sameCodeLineAnchor(previous.codeAnchor, anchor.codeAnchor) &&
+        (anchor.target || anchor.codeAnchor || previous.paragraphText === anchor.paragraphText ||
+          (anchor.paragraphText.startsWith(previous.paragraphText) && source.startsWith(last.source)));
+      if (!repeat) {
+        lastTap.current = { anchor, time, source };
+        return;
+      }
+    }
+    openEditor({ ...anchor, draft: "" });
+  }, [layout.platform, layout.compact, openEditor]);
 
+  const editStatus = useReviewReadStatus(editing?.original?.agentId);
+  const canSave = Boolean(draft.trim()) && editStatus === "ready";
   function save() {
-    if (!editing || editing.draft.trim().length === 0) {
-      setEditing(null);
-      return;
-    }
-    if (editing.commentId) {
-      updateComment(editing.commentId, editing.draft);
+    if (!editing || !canSave) return;
+    if (editing.original) {
+      if (readStatus(agentId) !== "ready") return;
+      if (!saveCommentEdit(editing.original, draft, conflict)) return;
     } else {
       addComment({
         agentId,
@@ -1496,53 +1185,51 @@ function ReviewAssistantMessage({
         codeAnchor: editing.codeAnchor ?? null,
         target: editing.target ?? null,
         paragraphText: editing.paragraphText,
-        text: editing.draft.trim(),
-        sourceKey: data.messageId === null ? sourceKey : null,
+        text: draft.trim(),
+        sourceKey: data.messageId === null || (fragmentRole !== "only" && data.phase === "complete") ? commentKey : null,
       });
     }
-    setEditing(null);
+    closeEditor();
   }
 
   // The inline editor renders either at chunk level (paragraph comments) or
   // inside the tapped list item (per-item comments).
-  const editorNode = editing ? (
-    <View ref={editorRef} style={styles.editor}>
-      {editing.target ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{reviewTargetLabel(editing.target)}</Text> : null}
+  const editorNode = editor && editing ? (
+    <View ref={focusEditor ? editorRef : undefined} style={styles.editor}>
+      {!resolved && <Text style={styles.cancelText} numberOfLines={3}>
+        {t("sourceChanged")} · {shortenQuote(editing.codeAnchor?.lineText ?? editing.paragraphText)}
+      </Text>}
+      {editing.target ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 11 }}>{targetLabel(editing.target, t)}</Text> : null}
       {editing.codeAnchor ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-          {`Code block ${editing.codeAnchor.blockIndex + 1} \u00b7 line ${editing.codeAnchor.lineIndex + 1}`}
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 11 }}>
+          {t("codeLine", { block: editing.codeAnchor.blockIndex + 1, line: editing.codeAnchor.lineIndex + 1 })}
         </Text>
       ) : null}
-      <TextInput
-        value={editing.draft}
-        onChangeText={(draft) => setEditing({ ...editing, draft })}
-        placeholder={editing.target?.kind === "response" ? "Write your general comment about this response..." : "Write your comment about this passage..."}
-        multiline
-        autoFocus
-        onKeyPress={(event) => {
-          // Platform+Return saves; plain Return inserts a newline.
-          const native = event.nativeEvent as unknown as {
-            key?: string;
-            metaKey?: boolean;
-            ctrlKey?: boolean;
-          };
-          if (native.key === "Enter" && (native.metaKey || native.ctrlKey)) {
-            event.preventDefault?.();
-            save();
-          }
-          if (native.key === "Escape") {
-            event.preventDefault?.();
-            setEditing(null);
-          }
-        }}
+      {conflict && <Text accessibilityRole="alert" style={styles.cancelText}>{t("editConflict")}</Text>}
+      {editStatus === "failed" && (
+        <Pressable accessibilityRole="button" onPress={() => void retryRead()} style={styles.cancel}>
+          <Text style={styles.cancelText}>{t("readFailed")} {t("retry")}</Text>
+        </Pressable>
+      )}
+      <CommentInput
+        autoFocus={focusEditor}
+        onFocusChange={setFocusEditor}
+        selectionRef={editorSelection}
+        save={save}
+        cancel={closeEditor}
+        value={draft}
+        onChangeText={(draft) => setEditor({ ...editor, draft })}
+        placeholder={t(editing.target?.kind === "response" ? "responseHint" : "commentHint")}
         style={styles.input}
       />
       <View style={styles.actions}>
-        <Pressable accessibilityRole="button" accessibilityLabel="Save comment" style={styles.save} onPress={save}>
-          <Text style={styles.saveText}>{editing.commentId ? "Update" : "Save"}</Text>
+        <Shortcut action="save-comment" />
+        <Pressable accessibilityRole="button" accessibilityLabel={t(conflict ? "saveAsNew" : "saveComment")} disabled={!canSave}
+          style={[styles.save, !canSave && { opacity: 0.5 }]} onPress={save}>
+          <Text style={styles.saveText}>{t(conflict ? "saveAsNew" : editing.original ? "update" : "save")}</Text>
         </Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel="Cancel comment" style={styles.cancel} onPress={() => setEditing(null)}>
-          <Text style={styles.cancelText}>Cancel</Text>
+        <Pressable accessibilityRole="button" accessibilityLabel={t("cancelComment")} style={styles.cancel} onPress={closeEditor}>
+          <Text style={styles.cancelText}>{t("cancel")}</Text>
         </Pressable>
       </View>
     </View>
@@ -1558,19 +1245,20 @@ function ReviewAssistantMessage({
         theme={theme}
         platform={layout.platform}
         hoverKey={finalCardHoverKey}
+        compact={layout.compact}
       >
-        {finalCardPosition === "single" || finalCardPosition === "start" ? <Pressable accessibilityRole="button" accessibilityLabel="Comment on entire response"
-          onPress={() => setEditing({ paragraphIndex: -1, paragraphText: shortenQuote(data.text), target: { kind: "response" }, draft: "" })}
+        {finalCardPosition === "single" || finalCardPosition === "start" ? <Pressable ref={responseButton} accessibilityRole="button" accessibilityLabel={t("commentResponse")}
+          onPress={() => openEditor({ paragraphIndex: -1, paragraphText: shortenQuote(data.text), target: { kind: "response" }, draft: "", trigger: responseButton })}
           style={{ position: "absolute", top: 0, left: 4, minHeight: layout.compact ? 27 : 32, paddingTop: layout.compact ? 5 : 0, paddingHorizontal: 4, flexDirection: "row", alignItems: "center", gap: 6 }}>
           <Icon name="MessageSquare" size={14} color={theme.colors.foregroundMuted} />
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>Comment on response</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>{t("onResponse")}</Text>
         </Pressable> : null}
       {editing?.target?.kind === "response" || responseComments.length > 0 ? <View style={{ gap: 4 }}>
         {editing?.target?.kind === "response" ? editorNode : null}
         {responseComments.map(comment => (
-          <CommentCard key={comment.id} comment={comment} theme={theme} targetLabel="Entire response"
-            onEdit={() => setEditing({ paragraphIndex: -1, paragraphText: comment.paragraphText, target: comment.target, draft: comment.text, commentId: comment.id })}
-            onRemove={() => removeComment(comment.id)} />
+          <CommentCard key={comment.id} comment={comment} theme={theme} targetLabel={t("entireResponse")}
+            onEdit={trigger => openEditor({ paragraphIndex: -1, paragraphText: comment.paragraphText, target: comment.target, draft: comment.text, original: comment, trigger })}
+            onRemove={removeComment} />
         ))}
       </View> : null}
       {paragraphs.map((paragraph, index) => (
@@ -1580,105 +1268,34 @@ function ReviewAssistantMessage({
           index={index}
           messageId={data.messageId}
           phase={data.phase}
-          sourceKey={sourceKey}
+          sourceKey={commentKey}
           theme={theme}
           compact={layout.compact}
           platform={layout.platform}
           refs={refs}
           workspaceRoot={workspaceRoot}
-          comments={comments}
-          editing={editing?.paragraphIndex === index ? editing : null}
-          editorNode={editing?.paragraphIndex === index ? editorNode : null}
+          comments={byParagraph.get(index) ?? NO_COMMENTS}
+          editing={resolved?.paragraphIndex === index ? resolved : null}
+          editorNode={resolved?.paragraphIndex === index ? editorNode : null}
           commentsStyle={styles.comments}
-          onSetEditing={setEditing}
-          onChunkTap={handleChunkTap}
-          onListItemTap={handleListItemTap}
-          onLocalFilePress={handleLocalFilePress}
+          onRemove={removeSourceComment}
+          onSetEditing={openEditor}
+          onCommentPress={handleCommentPress}
+          onLocalFilePress={setFilePreview}
         />
       ))}
-      {editing?.paragraphIndex === -2 ? editorNode : null}
+      {!resolved ? editorNode : null}
       {unattachedComments.map(comment => (
         <CommentCard key={comment.id} comment={comment} theme={theme}
-          targetLabel={`${reviewTargetLabel(comment.target!)} · source changed`}
-          onEdit={() => setEditing({ paragraphIndex: -2, paragraphText: comment.paragraphText, target: comment.target, draft: comment.text, commentId: comment.id })}
-          onRemove={() => removeComment(comment.id)} />
+          targetLabel={comment.target ? `${targetLabel(comment.target, t)} · ${t("sourceChanged")}` : t("sourceChanged")}
+          onEdit={trigger => openEditor({ ...comment, draft: comment.text, original: comment, trigger })}
+          onRemove={removeComment} />
       ))}
       {finalCardPosition === "start" || finalCardPosition === "middle" ? (
         <View pointerEvents="none" style={styles.cardBridge} />
       ) : null}
-      {layout.platform === "web" ? (
-        filePreview ? (
-          <WebFilePreviewOverlay
-            filePreview={filePreview}
-            theme={theme}
-            compact={layout.compact}
-            onClose={closeFilePreview}
-            onOpenLocally={openFileOnAgentMachine}
-            onDownload={downloadPreviewedFile}
-            openFile={openLocalFile}
-          />
-        ) : null
-      ) : (
-        <Modal
-          title="File preview"
-          icon={<Icon name="FileText" size={14} color={theme.colors.accent} />}
-          open={filePreview !== null}
-          onOpenChange={(open) => {
-            if (!open) closeFilePreview();
-          }}
-        >
-          <Modal.Content
-            scrollable={false}
-            style={{ flex: 1, padding: 4, gap: 4 }}
-            contentContainerStyle={{ flex: 1, padding: 4, gap: 4 }}
-          >
-            {filePreview ? (
-              <View style={{ flex: 1, gap: 8 }}>
-                <View style={{ gap: 6 }}>
-                  {/* Mobile: the full path gets its own line, ellipsized at
-                      the start (the tail matters); links sit on their own
-                      right-aligned row below. */}
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }} numberOfLines={1}>
-                    {`${startEllipsis(filePreview.path, 78)}${filePreview.kind === "text" && filePreview.truncated ? " (truncated)" : ""}`}
-                  </Text>
-                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 8 }}>
-                  {/* Mobile: the file lives on the agent machine, so no
-                      "open locally" or download here — move to the tab. */}
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="Open the file in the review panel"
-                    hitSlop={6}
-                    onPress={openFileInPanel}
-                  >
-                    <Text style={{ color: theme.colors.accent, fontSize: 12 }}>Open in tab</Text>
-                  </Pressable>
-                  </View>
-                </View>
-                {filePreview.kind === "image" ? (
-                  <FullImage
-                    key={filePreview.path}
-                    image={{ type: "image", alt: "", url: filePreview.path }}
-                    target={filePreview}
-                    theme={theme}
-                    compact={layout.compact}
-                    openFile={openLocalFile}
-                  />
-                ) : (
-                  <FileCodeBlock
-                    code={filePreview.content}
-                    language={previewLanguage(filePreview.path)}
-                    theme={theme}
-                    compact={layout.compact}
-                    virtualized
-                    highlightStart={filePreview.lineStart}
-                    highlightEnd={filePreview.lineEnd}
-                  />
-                )}
-              </View>
-            ) : null}
-          </Modal.Content>
-        </Modal>
-      )}
+      {filePreview && <FileRequest target={filePreview} workspaceId={agentWorkspaceId}
+        {...{ agentId, theme, layout }} close={() => setFilePreview(null)} />}
       </FinalCardShell>
       <HostCardController
         theme={theme}
@@ -1696,8 +1313,8 @@ function ReviewAssistantMessage({
 export function registerTimeline(
   client: PluginClientContext,
   hostCardLease: WideFrameLease,
-): () => void {
-  const cleanups: Array<() => void> = [];
+  cleanups: PluginCleanup[],
+): void {
   // Make every renderer available before a transformer can replace a native
   // row. Hosts that publish registrations incrementally never observe a plugin
   // item without the component that draws it.
@@ -1705,21 +1322,43 @@ export function registerTimeline(
     kind: "inline-review",
     version: 1,
     schema: reviewItemSchema,
-    Component: (props) => (
-      <ReviewAssistantMessage {...props} hostCardLease={hostCardLease} />
-    ),
+    Component(props) {
+      // Reusing a host cell must not rebind an editor to another reply.
+      // Assigning a provider ID to the same live row is not a replacement.
+      const id = props.item.data.messageId;
+      const time = props.timestamp.getTime();
+      const [row, setRow] = useState({ id, time, generation: 0 });
+      if (row.id !== id || (id === null && row.time !== time)) {
+        const assigned = row.id === null && id !== null && row.time === time;
+        setRow({ id, time, generation: assigned ? row.generation : row.generation + 1 });
+      }
+      const key = JSON.stringify([props.host.id, props.agentId, row.generation]);
+      return <ReviewAssistantMessage key={key} {...props} hostCardLease={hostCardLease} />;
+    },
   }));
   cleanups.push(client.addTimelineRenderer({
     kind: "inline-review-sent",
     version: 1,
     schema: sentReviewSchema,
-    Component: SentReviewCard,
+    Component: props => (
+      <SentReviewCard key={JSON.stringify([props.host.id, props.agentId, props.item.data.messageId ?? props.timestamp.getTime()])} {...props} />
+    ),
+  }));
+  cleanups.push(client.addTimelineRenderer({
+    kind: "inline-review-agent-message",
+    version: 1,
+    schema: agentMessageSchema,
+    Component: props => (
+      <AgentMessageCard key={JSON.stringify([props.host.id, props.agentId, props.item.data.callId])} {...props} />
+    ),
   }));
   cleanups.push(client.addTimelineRenderer({
     kind: "user-message-card",
     version: 1,
     schema: userMessageCardSchema,
-    Component: UserMessageCard,
+    Component: props => (
+      <UserMessageCard key={JSON.stringify([props.host.id, props.agentId, props.item.data.clientMessageId ?? props.item.data.messageId ?? props.timestamp.getTime()])} {...props} />
+    ),
   }));
   cleanups.push(client.addTimelineRenderer({
     kind: "compaction-divider",
@@ -1754,12 +1393,31 @@ export function registerTimeline(
       };
     },
   }));
+  // Paseo delivers peer messages as tool calls. Lifecycle notifications
+  // can carry the same tool name, so only claim an actual message event.
+  cleanups.push(client.addTimelineTransformer({
+    id: "inline-review-agent-message",
+    query: { itemType: "tool_call" },
+    transform({ item }) {
+      const message = item.agentMessage;
+      if (message?.event !== "message" || item.status !== "completed") return undefined;
+      return {
+        items: [{
+          type: "plugin",
+          kind: "inline-review-agent-message",
+          version: 1,
+          data: { callId: item.callId, sender: message.sender, text: message.text },
+        }],
+      };
+    },
+  }));
   // Reviews sent through the panel become a compact review card. Plain user
   // messages keep the host row on web and use the native card below on mobile.
   cleanups.push(client.addTimelineTransformer({
     id: "inline-review-sent",
     query: { itemType: "user_message" },
     transform({ item }) {
+      if (userMessageHasHostAttachments(item)) return undefined;
       if (looksLikeSentReview(item.text)) {
         return {
           items: [
@@ -1775,7 +1433,7 @@ export function registerTimeline(
       // Web owns the attachment rail, lightbox, timestamp and actions. Native
       // has no DOM pass, so use the cross-platform card unless the client has
       // supplied host-owned attachment metadata that must stay native.
-      if (Platform.OS === "web" || userMessageHasHostAttachments(item)) return undefined;
+      if (Platform.OS === "web") return undefined;
       return {
         items: [
           {
@@ -1788,8 +1446,7 @@ export function registerTimeline(
       };
     },
   }));
-  // Compaction divider: same "Context compacted" marker but with dotted
-  // side lines instead of the host's continuous hairline.
+  // Keep the host compaction label between the dotted rules.
   cleanups.push(client.addTimelineTransformer({
     id: "inline-review-compaction",
     query: { itemType: "compaction" },
@@ -1810,7 +1467,4 @@ export function registerTimeline(
       };
     },
   }));
-  return () => {
-    for (const cleanup of cleanups.reverse()) cleanup();
-  };
 }

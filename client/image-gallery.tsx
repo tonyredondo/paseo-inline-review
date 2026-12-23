@@ -1,27 +1,31 @@
+import { readableInk } from "./colors";
+import { useReviewTranslation } from "./translations";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useRpc } from "@getpaseo/plugin/client";
-import { FlatList, Icon, useToast } from "@getpaseo/plugin/client/react-native";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { usePaseo, useRpc } from "@getpaseo/plugin/client";
+import { FlatList, Icon } from "@getpaseo/plugin/client/ui";
+import { useEffect, useMemo, useRef, useState, type Ref } from "react";
 import {
-  ActivityIndicator, Image, Modal, PanResponder, Platform, Pressable, SafeAreaView, Text, View,
+  ActivityIndicator, Image, Modal, PanResponder, Platform, Pressable, SafeAreaView, ScrollView, Text, View,
   type FlatList as NativeFlatList, type ImageStyle, type StyleProp,
 } from "react-native";
-import type { InlineToken, LocalFileTarget } from "../shared/markdown-parse";
-import { COMPACT_FILE_TRANSFER_CHUNK_BYTES, COMPACT_IMAGE_VIEWER_MAX_BYTES, DESKTOP_FILE_TRANSFER_CHUNK_BYTES, FILE_TRANSFER_CHUNK_BYTES, localImagePreviewRpc, openLocalFileRpc } from "../shared/review";
+import { decodeMarkdownPath, type InlineToken, type LocalFileTarget } from "../shared/markdown-parse";
+import { COMPACT_IMAGE_VIEWER_MAX_BYTES, FILE_TRANSFER_CHUNK_BYTES, localImagePreviewRpc, openLocalFileRpc } from "../shared/review";
 import { retainFullImage, retainImagePreview, retryFullImage, retryImagePreview, type FullImageLoader, type ThumbnailState } from "./image-preview-store";
-import { DownloadCancelledError, listenImageViewerKeys } from "./web";
-import { downloadLocalFileProgressively, formatFileSize } from "./file-download";
+import { listenImageViewerKeys, useStepFocus } from "./web";
+import { useDownload } from "./use-download";
 import { ZoomableImage } from "./image-zoom";
 
 export type GalleryImage = Extract<InlineToken, { type: "image" }>;
-const THUMBNAIL_STRIDE = 84;
+const THUMBNAIL_WIDTH = 76;
+const THUMBNAIL_HEIGHT = 58;
 const GENERATED_IMAGE_NAME = /^(?:[a-f0-9]{24,}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})(?:\.[a-z0-9]+)?$/i;
 
-function imageLabel(image: GalleryImage): string {
+function imageLabel(image: GalleryImage, t: ReturnType<typeof useReviewTranslation>): string {
   const alt = image.alt.trim();
-  const name = image.url.split(/[?#]/)[0].split(/[\\/]/).pop() || "Image";
-  const label = alt && !/^image$/i.test(alt) ? alt : name;
-  return GENERATED_IMAGE_NAME.test(label) ? "Image" : label;
+  const label = alt && !/^image$/i.test(alt) ? alt
+    : /^data:/i.test(image.url) ? ""
+    : decodeMarkdownPath(image.url.split(/[?#]/)[0].split(/[\\/]/).pop() || "");
+  return !label || GENERATED_IMAGE_NAME.test(label) ? t("unnamedImage") : label;
 }
 
 function ImageCaption({ image, theme, fontSize = 12 }: {
@@ -29,7 +33,7 @@ function ImageCaption({ image, theme, fontSize = 12 }: {
   theme: PluginTheme;
   fontSize?: number;
 }) {
-  const label = imageLabel(image);
+  const label = imageLabel(image, useReviewTranslation());
   const extension = /\.[a-z0-9]{1,10}$/i.exec(label)?.[0] ?? "";
   const name = extension ? label.slice(0, -extension.length) : label;
   const textStyle = { color: theme.colors.foreground, fontSize, fontWeight: "500" as const };
@@ -41,7 +45,7 @@ function ImageCaption({ image, theme, fontSize = 12 }: {
   );
 }
 
-function ImagePreview({ image, target, theme, compact, enabled, thumbnail, onLoad, onOpen }: {
+function ImagePreview({ image, target, theme, compact, enabled, thumbnail, onLoad, onOpen, buttonRef }: {
   image: GalleryImage;
   target: LocalFileTarget | null;
   theme: PluginTheme;
@@ -50,7 +54,12 @@ function ImagePreview({ image, target, theme, compact, enabled, thumbnail, onLoa
   thumbnail?: boolean;
   onLoad(): void;
   onOpen(): void;
+  buttonRef?: Ref<View>;
 }) {
+  const t = useReviewTranslation();
+  // The installation API is shared by the main preview and its thumbnail
+  // strip, while identical paths on other daemons have a different owner.
+  const scope = usePaseo();
   const loadThumbnail = useRpc(localImagePreviewRpc);
   const [state, setState] = useState<ThumbnailState>({ status: "idle" });
   const [remoteError, setRemoteError] = useState(false);
@@ -60,11 +69,11 @@ function ImagePreview({ image, target, theme, compact, enabled, thumbnail, onLoa
   useEffect(() => {
     if (!target) return;
     return retainImagePreview(target.path, loadThumbnail, setState, {
-      autoLoad: enabled, maxEdge, quality,
+      autoLoad: enabled, maxEdge, quality, scope,
     });
-  }, [enabled, loadThumbnail, maxEdge, quality, target?.path]);
+  }, [enabled, loadThumbnail, maxEdge, quality, scope, target?.path]);
 
-  const label = imageLabel(image);
+  const label = imageLabel(image, t);
   const uri = remoteError ? null : target
     ? (state.status === "ready" ? state.dataUri : null)
     : (enabled ? image.url : null);
@@ -74,7 +83,8 @@ function ImagePreview({ image, target, theme, compact, enabled, thumbnail, onLoa
   if (uri) {
     const preview = <Image key={attempt} source={{ uri }} style={imageStyle} resizeMode="contain" accessibilityLabel={label} onError={() => setRemoteError(true)} />;
     return thumbnail ? preview : (
-      <Pressable accessibilityRole="imagebutton" accessibilityLabel={`Enlarge image ${label}`} onPress={onOpen} style={{ flex: 1, width: "100%" }}>
+      <Pressable ref={buttonRef} accessibilityRole={Platform.OS === "web" ? "button" : "imagebutton"}
+        accessibilityLabel={t("enlargeNamed", { label })} onPress={onOpen} style={{ flex: 1, width: "100%" }}>
         {preview}
       </Pressable>
     );
@@ -85,17 +95,17 @@ function ImagePreview({ image, target, theme, compact, enabled, thumbnail, onLoa
   return (
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 10, padding: 16 }}>
       {loading ? <ActivityIndicator color={theme.colors.foregroundMuted} /> : <Icon name={error ? "ImageOff" : "Image"} size={28} color={theme.colors.foregroundMuted} />}
-      <Text style={{ color: error ? theme.colors.statusDanger : theme.colors.foregroundMuted, fontSize: 13, textAlign: "center" }}>
-        {error ? "Could not load the image preview." : loading ? "Loading preview…" : "Load image previews"}
+      <Text style={{ color: readableInk(error ? theme.colors.statusDanger : theme.colors.foregroundMuted, theme.colors.surface0), fontSize: 13, textAlign: "center" }}>
+        {error ? t("imageError") : loading ? t("loadingPreview") : t("loadImages")}
       </Text>
       {!loading ? (
-        <Pressable accessibilityRole="button" accessibilityLabel={error ? "Retry image preview" : "Load image previews"} onPress={() => {
+        <Pressable accessibilityRole="button" accessibilityLabel={error ? t("retryImage") : t("loadImages")} onPress={() => {
           onLoad();
           setRemoteError(false);
           setAttempt((value) => value + 1);
-          if (target) retryImagePreview(target.path, { maxEdge, quality });
-        }} style={{ paddingVertical: 8, paddingHorizontal: 14, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
-          <Text style={{ color: theme.colors.accent, fontSize: 13 }}>{error ? "Retry" : "Load previews"}</Text>
+          if (target) retryImagePreview(target.path, { maxEdge, quality, scope });
+        }} style={{ minHeight: compact ? 44 : 32, justifyContent: "center", paddingVertical: 8, paddingHorizontal: 14, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
+          <Text style={{ color: readableInk(theme.colors.accent, theme.colors.surface2), fontSize: 13 }}>{t(error ? "retry" : "loadPreviews")}</Text>
         </Pressable>
       ) : null}
     </View>
@@ -103,7 +113,7 @@ function ImagePreview({ image, target, theme, compact, enabled, thumbnail, onLoa
 }
 
 /** Shared detailed image preview for galleries, file tabs and linked-file sheets. */
-export function FullImage({ image, target, theme, compact, openFile, onOpenFile, onNavigate }: {
+export function FullImage({ image, target, theme, compact, openFile, onOpenFile, onNavigate, sideControlWidth }: {
   image: GalleryImage;
   target: LocalFileTarget | null;
   theme: PluginTheme;
@@ -111,8 +121,10 @@ export function FullImage({ image, target, theme, compact, openFile, onOpenFile,
   openFile: FullImageLoader;
   onOpenFile?: () => void;
   onNavigate?(direction: -1 | 1): void;
+  sideControlWidth?: number;
 }) {
   const [attempt, setAttempt] = useState(0);
+  const t = useReviewTranslation();
   const [state, setState] = useState<{ uri?: string; error?: string }>({});
   const imageMaxBytes = compact || Platform.OS === "ios" || Platform.OS === "android" ? COMPACT_IMAGE_VIEWER_MAX_BYTES : FILE_TRANSFER_CHUNK_BYTES;
   useEffect(() => {
@@ -131,18 +143,27 @@ export function FullImage({ image, target, theme, compact, openFile, onOpenFile,
     }
   }, [attempt, image.url, imageMaxBytes, openFile, target?.path]);
   if (state.uri) {
-    return <ZoomableImage key={attempt} uri={state.uri} label={imageLabel(image)} theme={theme} onNavigate={onNavigate} onError={() => setState({ error: "Could not display the full image." })} />;
+    return <ZoomableImage key={attempt} uri={state.uri} label={imageLabel(image, t)} theme={theme} sideControlWidth={sideControlWidth} onNavigate={onNavigate} onError={() => setState({ error: t("fullImageError") })} />;
   }
+  // Filesystem errors can include the daemon's absolute path. Keep specific
+  // viewer guidance such as size limits, but don't print system diagnostics.
+  const message = state.error ?? t("loadingImage");
+  const detail = /^(ENOENT|ENOTDIR):/.test(message) ? t("imageMissing")
+    : /^E[A-Z0-9_]+:/.test(message) ? t("fullImageError") : message;
+  const action = { minHeight: compact || sideControlWidth ? 44 : 36, paddingHorizontal: 8, justifyContent: "center" } as const;
+  const link = { color: readableInk(theme.colors.accent, theme.colors.surface0), textAlign: "center" } as const;
   return (
-    <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 16, padding: 20 }}>
-      {state.error ? <Icon name="ImageOff" size={32} color={theme.colors.foregroundMuted} /> : <ActivityIndicator color={theme.colors.foregroundMuted} />}
-      <Text style={{ color: state.error ? theme.colors.statusDanger : theme.colors.foregroundMuted, textAlign: "center" }}>{state.error ?? "Loading image…"}</Text>
-      {state.error ? <Pressable accessibilityRole="button" accessibilityLabel="Retry full image" onPress={() => {
+    <ScrollView contentContainerStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", gap: sideControlWidth ? 2 : 8, padding: sideControlWidth ? 4 : 20 }}>
+      {state.error
+        ? !sideControlWidth && <Icon name="ImageOff" size={32} color={theme.colors.foregroundMuted} />
+        : <ActivityIndicator color={theme.colors.foregroundMuted} />}
+      <Text accessibilityRole={state.error ? "alert" : undefined} style={{ color: readableInk(state.error ? theme.colors.statusDanger : theme.colors.foregroundMuted, theme.colors.surface0), textAlign: "center" }}>{detail}</Text>
+      {state.error ? <Pressable accessibilityRole="button" accessibilityLabel={t("retryFull")} style={action} onPress={() => {
         if (target) retryFullImage(target.path, openFile, imageMaxBytes);
         setAttempt((value) => value + 1);
-      }}><Text style={{ color: theme.colors.accent }}>Retry</Text></Pressable> : null}
-      {state.error && onOpenFile ? <Pressable accessibilityRole="button" accessibilityLabel="Open image in file preview" onPress={onOpenFile}><Text style={{ color: theme.colors.accent }}>Open in file preview</Text></Pressable> : null}
-    </View>
+      }}><Text style={link}>{t("retry")}</Text></Pressable> : null}
+      {state.error && onOpenFile ? <Pressable accessibilityRole="button" accessibilityLabel={t("openImageFile")} style={action} onPress={onOpenFile}><Text style={link}>{t("inPreview")}</Text></Pressable> : null}
+    </ScrollView>
   );
 }
 
@@ -160,80 +181,98 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   initialIndex?: number;
   onViewerClose?: () => void;
 }) {
+  const t = useReviewTranslation();
   const openFile = useRpc(openLocalFileRpc);
-  const toast = useToast();
-  const [selected, setSelected] = useState(initialIndex);
-  const [expanded, setExpanded] = useState(viewerOnly);
+  const { progress: downloadProgress, download, supported } = useDownload(compact);
+  const [selected, setSelected] = useState({ index: initialIndex, image: images[initialIndex] });
+  const [expanded, setExpanded] = useState<"preview" | "controls" | false>(viewerOnly ? "controls" : false);
   const [enabled, setEnabled] = useState(!compact || viewerOnly);
-  const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
-  const downloading = useRef(false);
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
-  const index = Math.max(0, Math.min(selected, images.length - 1));
+  // A desktop split pane can be narrower than the phone layout. Leave room
+  // for the filename next to the comment and enlarge buttons.
+  const [narrowPane, setNarrowPane] = useState(false);
+  const stackPreview = compact || narrowPane;
+  // The host can report desktop width for a phone turned sideways. Measure
+  // the modal itself and keep both toolbars off the image on short screens.
+  const [sideWidth, setSideWidth] = useState<number>();
+  const sideControls = expanded && sideWidth !== undefined;
+  const thumbnailWidth = sideControls ? sideWidth : THUMBNAIL_WIDTH;
+  const stackCaption = sideControls && thumbnailWidth < THUMBNAIL_WIDTH && images.length > 1;
+  const stride = (sideControls ? THUMBNAIL_HEIGHT : THUMBNAIL_WIDTH) + 8;
+  // Late references can insert images ahead of the one being viewed.
+  // Check its existing position first so ordinary appends stay constant-time.
+  const matches = (item?: GalleryImage) => item?.url === selected.image?.url && item?.alt === selected.image?.alt;
+  const moved = selected.image && !matches(images[selected.index]) ? images.findIndex(matches) : -1;
+  const index = moved >= 0 ? moved : Math.max(0, Math.min(selected.index, images.length - 1));
   const image = images[index];
   const target = image ? resolveFile?.(image.url) ?? null : null;
-  const canDownload = Platform.OS === "web" && target !== null;
+  const canDownload = supported && target !== null;
   const closeRef = useRef<View>(null);
+  const previewRef = useRef<View>(null);
+  const enlargeRef = useRef<View>(null);
+  const afterClose = useRef<(() => void) | undefined>(undefined);
   const thumbnails = useRef<NativeFlatList<GalleryImage>>(null);
-  const select = (next: number): void => { setSelected(Math.max(0, Math.min(next, images.length - 1))); };
-  const close = (): void => { setExpanded(false); onViewerClose?.(); };
+  const previewFocus = useStepFocus(index, 0, images.length - 1);
+  const viewerFocus = useStepFocus(index, 0, images.length - 1);
+  const select = (next: number): void => {
+    if (!images[next] || next === index) return;
+    (expanded ? viewerFocus : previewFocus).remember();
+    setSelected({ index: next, image: images[next] });
+  };
+  const dismiss = (next?: () => void): void => {
+    afterClose.current = next;
+    setExpanded(false);
+  };
+  const close = (): void => {
+    dismiss(expanded === "preview" && Platform.OS === "web"
+      ? () => (previewRef.current ?? enlargeRef.current)?.focus() : undefined);
+    onViewerClose?.();
+  };
+  // Wait for the modal to release focus before opening an editor or file.
+  // Navigation can also replace the preview the modal would refocus.
   useEffect(() => {
-    if (selected !== index) setSelected(index);
+    if (expanded) return;
+    const next = afterClose.current;
+    afterClose.current = undefined;
+    next?.();
+  }, [expanded]);
+  // A newly mounted strip can still have zero measured width. Keep its
+  // first item at the start and recenter later selections after layout.
+  const revealThumbnail = (): void => {
+    if (images.length > 1) thumbnails.current?.scrollToIndex({ index, viewPosition: index === 0 ? 0 : 0.5, animated: false });
+  };
+  useEffect(() => {
+    if (selected.index !== index || !matches(image)) setSelected({ index, image });
     if (images.length === 0) setExpanded(false);
-    if (images.length > 1) thumbnails.current?.scrollToIndex({ index, viewPosition: 0.5, animated: false });
-  }, [index, images.length, selected, expanded]);
+    revealThumbnail();
+  }, [index, image?.url, image?.alt, images.length, selected, expanded, sideControls]);
   useEffect(() => {
     if (!expanded || images.length === 0) return;
     return listenImageViewerKeys((key) => {
       if (key === "Escape") close();
       else select(index + (key === "ArrowRight" ? 1 : -1));
     });
-  }, [expanded, index, images.length]);
+  }, [expanded, index, images]);
   const swipe = useMemo(() => PanResponder.create({
     onMoveShouldSetPanResponder: (_event, gesture) => gesture.numberActiveTouches === 1 && Math.abs(gesture.dx) > 12 && Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.5,
     onPanResponderRelease: (_event, gesture) => {
       if (Math.abs(gesture.dx) >= 40 && Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.5) select(index + (gesture.dx < 0 ? 1 : -1));
     },
     onPanResponderTerminationRequest: () => true,
-  }), [index, images.length]);
+  }), [index, images]);
   if (!image) return null;
-  const open = (): void => { setEnabled(true); setExpanded(true); };
-  const download = (): void => {
-    if (!target || downloading.current) return;
-    // Capture the selected original before navigation; full-viewer compression
-    // and its cache never become the download source. Lock before the picker.
-    downloading.current = true;
-    setDownloadProgress(0);
-    void downloadLocalFileProgressively({
-      path: target.path,
-      openFile,
-      chunkBytes: compact ? COMPACT_FILE_TRANSFER_CHUNK_BYTES : DESKTOP_FILE_TRANSFER_CHUNK_BYTES,
-      onProgress: (progress) => { if (mounted.current) setDownloadProgress(progress ?? 1); },
-    }).then((size) => {
-      if (mounted.current) toast.show(`Downloaded ${imageLabel(image)} (${formatFileSize(size)}).`);
-    }).catch((error) => {
-      if (mounted.current && !(error instanceof DownloadCancelledError)) {
-        toast.error(error instanceof Error ? error.message : "Could not download the image.");
-      }
-    }).finally(() => {
-      downloading.current = false;
-      if (mounted.current) setDownloadProgress(null);
-    });
-  };
+  const open = (source: "preview" | "controls"): void => { setEnabled(true); setExpanded(source); };
   const controlSize = compact ? 44 : 36;
-  const arrow = (direction: -1 | 1) => {
+  const arrow = (direction: -1 | 1, size: number, focus: typeof previewFocus) => {
     const disabled = direction < 0 ? index === 0 : index === images.length - 1;
     return (
       <Pressable
+        ref={direction < 0 ? focus.previous : focus.next}
         accessibilityRole="button"
-        accessibilityLabel={direction < 0 ? "Previous image" : "Next image"}
+        accessibilityLabel={direction < 0 ? t("previousImage") : t("nextImage")}
         accessibilityState={{ disabled }}
         disabled={disabled}
         onPress={() => select(index + direction)}
-        style={{ width: controlSize, height: controlSize, borderRadius: 8, alignItems: "center", justifyContent: "center", opacity: disabled ? 0.3 : 1, backgroundColor: theme.colors.surface2 }}
+        style={{ width: size, height: size, borderRadius: 8, alignItems: "center", justifyContent: "center", opacity: disabled ? 0.3 : 1, backgroundColor: theme.colors.surface2 }}
       >
         <Icon name={direction < 0 ? "ChevronLeft" : "ChevronRight"} size={18} color={theme.colors.foreground} />
       </Pressable>
@@ -241,82 +280,108 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   };
   const strip = images.length > 1 ? (
     <FlatList
+      key={sideControls ? "vertical" : "horizontal"}
       ref={thumbnails}
-      horizontal
+      onLayout={revealThumbnail}
+      horizontal={!sideControls}
       data={images}
       showsHorizontalScrollIndicator={false}
+      showsVerticalScrollIndicator={false}
       initialNumToRender={6}
       maxToRenderPerBatch={6}
       windowSize={3}
-      style={{ flexGrow: 0, height: 60 }}
-      contentContainerStyle={{ paddingHorizontal: 12 }}
+      style={sideControls ? { width: thumbnailWidth, flexGrow: 0 } : { flexGrow: 0, height: 60 }}
+      contentContainerStyle={sideControls ? undefined : { paddingHorizontal: 12 }}
       keyExtractor={(item, itemIndex) => `${itemIndex}:${item.url}`}
-      getItemLayout={(_data, itemIndex) => ({ length: THUMBNAIL_STRIDE, offset: THUMBNAIL_STRIDE * itemIndex, index: itemIndex })}
+      getItemLayout={(_data, itemIndex) => ({ length: stride, offset: stride * itemIndex, index: itemIndex })}
       renderItem={({ item, index: itemIndex }) => (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`Show image ${itemIndex + 1} of ${images.length}: ${imageLabel(item)}`}
+          accessibilityLabel={t("showImage", { index: itemIndex + 1, total: images.length, label: imageLabel(item, t) })}
           accessibilityState={{ selected: itemIndex === index }}
           onPress={() => { select(itemIndex); setEnabled(true); }}
-          style={{ width: 76, height: 58, marginRight: 8, padding: 3, borderRadius: 8, borderWidth: 2, borderColor: itemIndex === index ? theme.colors.accent : theme.colors.border, backgroundColor: theme.colors.surface0, overflow: "hidden" }}
+          style={{ width: thumbnailWidth, height: THUMBNAIL_HEIGHT, marginRight: sideControls ? 0 : 8, marginBottom: sideControls ? 8 : 0, padding: 3, borderRadius: 8, borderWidth: 2, borderColor: itemIndex === index ? theme.colors.accent : theme.colors.border, backgroundColor: theme.colors.surface0, overflow: "hidden" }}
         >
-          <ImagePreview image={item} target={resolveFile?.(item.url) ?? null} theme={theme} compact={compact} enabled={enabled} thumbnail onLoad={() => setEnabled(true)} onOpen={open} />
+          <ImagePreview image={item} target={resolveFile?.(item.url) ?? null} theme={theme} compact={compact} enabled={enabled} thumbnail onLoad={() => setEnabled(true)} onOpen={() => open("controls")} />
         </Pressable>
       )}
     />
   ) : null;
-  const controls = images.length > 1 ? (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-      {arrow(-1)}
+  const controls = (focus: typeof previewFocus, size = controlSize, spread = false) => images.length > 1 ? (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginRight: spread ? "auto" : undefined }}>
+      {arrow(-1, size, focus)}
       <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foregroundMuted, fontSize: 12, minWidth: 38, textAlign: "center" }}>{`${index + 1} / ${images.length}`}</Text>
-      {arrow(1)}
+      {arrow(1, size, focus)}
     </View>
   ) : null;
+  // Keep the 44-point navigation targets out of the caption row on narrow screens.
+  const navigationRow = (focus: typeof previewFocus) => <View style={{ alignItems: "center" }}>{controls(focus)}</View>;
+  const caption = <ImageCaption image={image} theme={theme} fontSize={14} />;
   return (
-    <View accessibilityLabel="Image gallery" style={viewerOnly ? { position: "absolute", width: 0, height: 0 } : { alignSelf: "center", width: "100%", maxWidth: compact ? 380 : 560, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 12, backgroundColor: theme.colors.surface1, overflow: "hidden" }}>
+    <View ref={previewFocus.group} accessibilityLabel={t("gallery")}
+      onLayout={viewerOnly ? undefined : event => setNarrowPane(event.nativeEvent.layout.width < 352)}
+      style={viewerOnly ? { position: "absolute", width: 0, height: 0 } : { alignSelf: "center", width: "100%", maxWidth: compact ? 380 : 560, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 12, backgroundColor: theme.colors.surface1, overflow: "hidden" }}>
       {!viewerOnly ? <>
-      <View {...swipe.panHandlers} style={{ height: compact ? 210 : 300, padding: 8, backgroundColor: theme.colors.surface0 }}>
-        <ImagePreview key={`${index}:${target?.path ?? image.url}`} image={image} target={target} theme={theme} compact={compact} enabled={enabled} onLoad={() => setEnabled(true)} onOpen={open} />
+      <View {...swipe.panHandlers} style={{ height: stackPreview ? 210 : 300, padding: 8, backgroundColor: theme.colors.surface0 }}>
+        <ImagePreview key={target?.path ?? image.url} buttonRef={previewRef} image={image} target={target} theme={theme} compact={compact} enabled={enabled} onLoad={() => setEnabled(true)} onOpen={() => open("preview")} />
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 10, padding: 12 }}>
         <ImageCaption image={image} theme={theme} />
-        {controls}
-        {onImageComment ? <Pressable accessibilityRole="button" accessibilityLabel="Comment on image" onPress={() => onImageComment(image, index)} style={{ width: controlSize, height: controlSize, alignItems: "center", justifyContent: "center", borderRadius: 8, backgroundColor: theme.colors.surface2 }}><Icon name="MessageSquare" size={17} color={theme.colors.foreground} /></Pressable> : null}
-        <Pressable accessibilityRole="button" accessibilityLabel="Enlarge image" onPress={open} style={{ width: controlSize, height: controlSize, borderRadius: 8, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.surface2 }}><Icon name="Maximize2" size={17} color={theme.colors.foreground} /></Pressable>
+        {stackPreview ? null : controls(previewFocus)}
+        {onImageComment ? <Pressable accessibilityRole="button" accessibilityLabel={t("commentImage")} onPress={() => onImageComment(image, index)} style={{ width: controlSize, height: controlSize, alignItems: "center", justifyContent: "center", borderRadius: 8, backgroundColor: theme.colors.surface2 }}><Icon name="MessageSquare" size={17} color={theme.colors.foreground} /></Pressable> : null}
+        <Pressable ref={enlargeRef} accessibilityRole="button" accessibilityLabel={t("enlarge")} onPress={() => open("controls")} style={{ width: controlSize, height: controlSize, borderRadius: 8, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.surface2 }}><Icon name="Maximize2" size={17} color={theme.colors.foreground} /></Pressable>
       </View>
-      {image.linkUrl && onLinkPress ? <Pressable accessibilityRole="link" accessibilityLabel="Open image link" onPress={() => onLinkPress(image.linkUrl!)} style={{ paddingHorizontal: 12, paddingBottom: 10 }}><Text style={{ color: theme.colors.accent, fontSize: 12 }}>Open link</Text></Pressable> : null}
+      {stackPreview && images.length > 1 ? <View style={{ paddingBottom: 8 }}>{navigationRow(previewFocus)}</View> : null}
+      {image.linkUrl && onLinkPress ? <Pressable accessibilityRole="link" accessibilityLabel={t("imageLink")} onPress={() => onLinkPress(image.linkUrl!)} style={{ minHeight: compact ? 44 : 32, justifyContent: "center", paddingHorizontal: 12 }}><Text style={{ color: readableInk(theme.colors.accent, theme.colors.surface1), fontSize: 12 }}>{t("openLink")}</Text></Pressable> : null}
       {!expanded && strip ? <View style={{ paddingBottom: 12 }}>{strip}</View> : null}
       </> : null}
       {expanded ? (
         <Modal
           visible
           transparent
-          accessibilityLabel="Image viewer"
+          accessibilityLabel={t("viewer")}
           animationType="none"
           presentationStyle="overFullScreen"
           supportedOrientations={["portrait", "landscape"]}
           onRequestClose={close}
           onShow={() => closeRef.current?.focus()}
         >
-          <SafeAreaView accessibilityLabel="Image viewer content" style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
-            <View style={{ padding: compact ? 12 : 20, gap: 8 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? 8 : 12 }}>
-                <ImageCaption image={image} theme={theme} fontSize={14} />
-                {compact && canDownload ? null : controls}
-                {canDownload ? <Pressable accessibilityRole="button" accessibilityLabel="Download original image" accessibilityState={{ disabled: downloadProgress !== null }}
-                  disabled={downloadProgress !== null} onPress={download}
+          <SafeAreaView ref={viewerFocus.group} accessibilityLabel={t("viewerContent")} style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
+            onLayout={({ nativeEvent: { layout: { width, height } } }) => {
+              // Stacked controls use up to 260 points, even in a square split pane.
+              const short = height <= 420 || (height <= 500 && width > height);
+              setSideWidth(short ? (width < 380 ? THUMBNAIL_HEIGHT : THUMBNAIL_WIDTH) : undefined);
+            }}>
+            <View style={{ padding: sideControls ? 8 : compact ? 12 : 20, gap: stackCaption ? 4 : 8 }}>
+              {stackCaption && <View style={{ flexDirection: "row" }}>{caption}</View>}
+              <View style={{ flexDirection: "row", alignItems: "center", gap: stackCaption ? 6 : compact || sideControls ? 8 : 12 }}>
+                {!stackCaption && caption}
+                {sideControls ? controls(viewerFocus, 44, stackCaption) : compact ? null : controls(viewerFocus)}
+                {canDownload ? <Pressable accessibilityRole="button" accessibilityLabel={t("original")} accessibilityState={{ disabled: downloadProgress !== null }}
+                  disabled={downloadProgress !== null} onPress={() => download(target.path, imageLabel(image, t))}
                   style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
                   {downloadProgress === null ? <Icon name="Download" size={18} color={theme.colors.foreground} /> : <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{`${Math.round(downloadProgress * 100)}%`}</Text>}
                 </Pressable> : null}
-                {onImageComment ? <Pressable accessibilityRole="button" accessibilityLabel="Comment on image" onPress={() => { setExpanded(false); onImageComment(image, index); }} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 8, backgroundColor: theme.colors.surface2 }}><Icon name="MessageSquare" size={17} color={theme.colors.foreground} /></Pressable> : null}
-                <Pressable ref={closeRef} accessibilityRole="button" accessibilityLabel="Close image viewer" onPress={close} style={{ width: 44, height: 44, borderRadius: 8, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.surface2 }}><Icon name="X" size={20} color={theme.colors.foreground} /></Pressable>
+                {onImageComment ? <Pressable accessibilityRole="button" accessibilityLabel={t("commentImage")} onPress={() => dismiss(() => onImageComment(image, index))} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 8, backgroundColor: theme.colors.surface2 }}><Icon name="MessageSquare" size={17} color={theme.colors.foreground} /></Pressable> : null}
+                <Pressable ref={closeRef} accessibilityRole="button" accessibilityLabel={t("closeViewer")} onPress={close} style={{ width: 44, height: 44, borderRadius: 8, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.surface2 }}><Icon name="X" size={20} color={theme.colors.foreground} /></Pressable>
               </View>
-              {compact && canDownload && controls ? <View style={{ alignItems: "center" }}>{controls}</View> : null}
+              {!sideControls && compact && images.length > 1 ? navigationRow(viewerFocus) : null}
             </View>
-            <View style={{ flex: 1, minHeight: 0, paddingHorizontal: compact ? 8 : 24, paddingBottom: 16 }}>
-              <FullImage key={`${index}:${target?.path ?? image.url}`} image={image} target={target} theme={theme} compact={compact} openFile={openFile} onNavigate={(direction) => select(index + direction)} onOpenFile={target && onLocalFilePress ? () => { setExpanded(false); onLocalFilePress(target); } : undefined} />
+            <View style={[{ flex: 1, minHeight: 0 }, sideControls
+              ? { flexDirection: "row", paddingHorizontal: 8, paddingBottom: 8, gap: 8 }
+              : { paddingBottom: strip ? 12 : 16, gap: 16 }]}>
+              <View style={{
+                flex: 1, minHeight: 0, minWidth: 0, paddingHorizontal: sideControls ? 0 : compact ? 8 : 24,
+                // Balance the zoom controls even when there is no thumbnail strip.
+                marginRight: sideControls && !strip ? thumbnailWidth + 8 : 0,
+              }}>
+                <FullImage key={target?.path ?? image.url} image={image} target={target} theme={theme} compact={compact} openFile={openFile}
+                  sideControlWidth={sideWidth}
+                  onNavigate={(direction) => select(index + direction)}
+                  onOpenFile={target && onLocalFilePress ? () => dismiss(() => onLocalFilePress(target)) : undefined} />
+              </View>
+              {strip}
             </View>
-            {strip ? <View style={{ paddingBottom: 12 }}>{strip}</View> : null}
           </SafeAreaView>
         </Modal>
       ) : null}

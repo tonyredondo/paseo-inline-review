@@ -18,6 +18,7 @@ import {
 import { FILE_TRANSFER_CHUNK_BYTES } from "../shared/review.ts";
 import {
   disposeTurnIndexes,
+  isTurnFinalText,
   mountTurnFinalFragment,
   retainTurnIndex,
   subscribeTurnFinalFragments,
@@ -206,7 +207,9 @@ function downloadTransfer(sourceBytes: number, chunkBytes: number): Measurement 
     sourceBytes,
     chunkBytes,
     chunks: Math.ceil(sourceBytes / chunkBytes),
-    maximumFrameBase64Bytes: Math.ceil(chunkBytes / 3) * 4,
+    maximumFrameBytes: Math.min(sourceBytes, chunkBytes),
+    binaryPayloadBytes: sourceBytes,
+    avoidedBase64Bytes: Math.ceil(sourceBytes / 3) * 4 - sourceBytes,
   };
 }
 
@@ -409,6 +412,8 @@ async function measureIncrementalTimelineBurst(
     event: { type: "turn_completed", provider: "codex", turnId: "turn-1" },
   });
   const elapsedMs = performance.now() - started;
+  const expected = mode === "fragment" ? "x".repeat(events) : `stream ${events - 1}`;
+  if (!isTurnFinalText(agentId, expected)) throw new Error("Incomplete final response after timeline burst");
   unsubscribe();
   release();
   disposeTurnIndexes();

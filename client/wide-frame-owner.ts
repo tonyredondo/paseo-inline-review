@@ -2,6 +2,7 @@ export type WideFrameOwnerCandidate = {
   id: number | symbol;
   root: { clientWidth: number; clientHeight: number } | null;
   hostId?: string | null;
+  chat?: { lease: symbol; agentId: string };
 };
 
 type RegisteredWideFrameOwner = WideFrameOwnerCandidate & {
@@ -51,29 +52,27 @@ function ownerRegistry(host: WideFrameOwnerHost): WideFrameOwnerRegistry {
  * reuse one timeline root while switching hosts, leaving the previous bundle's
  * candidate connected and measurable. Keeping that candidate merely because
  * its shared root is still visible prevents the newly selected host from ever
- * configuring the runtime.
+ * configuring the runtime. Within one mounted chat, keep its existing
+ * controller so a new reply doesn't replace focused attachment controls.
  */
 export function selectVisibleWideFrameOwner(
   owners: readonly WideFrameOwnerCandidate[],
-  _currentOwnerId: number | symbol | null,
+  currentOwnerId: number | symbol | null,
   selectedHostId?: string | null,
 ): number | symbol | null {
-  if (selectedHostId) {
-    for (let index = owners.length - 1; index >= 0; index -= 1) {
-      const owner = owners[index];
-      if (
-        owner.hostId === selectedHostId
-        && owner.root
-        && owner.root.clientWidth > 0
-        && owner.root.clientHeight > 0
-      ) {
-        return owner.id;
-      }
-    }
-  }
   for (let index = owners.length - 1; index >= 0; index -= 1) {
     const owner = owners[index];
+    // A connected root may have been reused before this daemon's plugin
+    // mounted. Leave it unclaimed until the selected installation is ready.
+    if (selectedHostId && owner.hostId !== selectedHostId) continue;
     if (owner.root && owner.root.clientWidth > 0 && owner.root.clientHeight > 0) {
+      if (owner.chat && currentOwnerId !== null && currentOwnerId !== owner.id) {
+        const current = owners.find(candidate => candidate.id === currentOwnerId);
+        if (current?.root === owner.root && current.hostId === owner.hostId &&
+            current.chat?.lease === owner.chat.lease && current.chat.agentId === owner.chat.agentId) {
+          return currentOwnerId;
+        }
+      }
       return owner.id;
     }
   }
@@ -81,8 +80,10 @@ export function selectVisibleWideFrameOwner(
 }
 
 function selectedHostId(host: WideFrameOwnerHost): string | null {
-  const match = host.location?.href?.match(/\/h\/([^/]+)(?:\/|$)/);
-  return match?.[1] ?? null;
+  const match = host.location?.href?.match(/^[^?#]*?\/h\/([^/?#]+)/);
+  if (!match) return null;
+  try { return decodeURIComponent(match[1]); }
+  catch { return match[1]; }
 }
 
 function reconcileWideFrameOwners(
@@ -144,6 +145,7 @@ export function registerWideFrameOwner(
   hostId: string,
   setActive: (active: boolean) => void,
   host = globalThis as unknown as WideFrameOwnerHost,
+  chat?: WideFrameOwnerCandidate["chat"],
 ): {
   id: symbol;
   setRoot(root: WideFrameOwnerCandidate["root"]): void;
@@ -155,6 +157,7 @@ export function registerWideFrameOwner(
     id: Symbol("inline-review-wide-frame-candidate"),
     root,
     hostId,
+    chat,
     setActive,
   };
   state.owners.push(owner);

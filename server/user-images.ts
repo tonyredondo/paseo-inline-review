@@ -22,20 +22,25 @@ function imageRecord(line: string, offset: number, bytes: number): Row | null {
   const message = event.payload;
   if (event.type !== "response_item" || message?.role !== "user" || !Array.isArray(message.content)) return null;
   const images: ImageRef[] = [];
-  const paths: string[] = [];
   const text: string[] = [];
-  for (const part of message.content) {
+  let taggedPath: string | null = null;
+  for (const [index, part] of message.content.entries()) {
     if (part.type === "input_text" && typeof part.text === "string") {
       const imageTag = /^<image\b[^>]*path="([^"]+)"[^>]*>\s*$/.exec(part.text);
-      if (imageTag) paths.push(imageTag[1]);
-      else if (part.text.trim() !== "</image>") text.push(part.text);
+      if (imageTag) {
+        taggedPath = imageTag[1];
+        continue;
+      }
+      if (part.text.trim() !== "</image>") text.push(part.text);
     } else if (part.type === "input_image" && typeof part.image_url === "string") {
       const mime = /^data:(image\/[\w.+-]+);base64,/.exec(part.image_url)?.[1];
-      if (mime && extensions[mime]) images.push({ path: null, mime, index: images.length, hash: hash(part.image_url) });
+      // Use the original content position. Unsupported or untagged images
+      // must never shift another attachment's path or embedded bytes.
+      if (mime && extensions[mime]) images.push({ path: taggedPath, mime, index, hash: hash(part.image_url) });
     }
+    taggedPath = null;
   }
   if (images.length > 20) throw new Error("A user message has too many image attachments.");
-  images.forEach((image, index) => { image.path = paths[index] ?? null; });
   return { id: typeof message.id === "string" ? message.id : "", textHash: hash(text.join("\n")), timestamp: Date.parse(event.timestamp), offset, bytes, images };
 }
 
@@ -171,9 +176,11 @@ export function createUserImageService({ codexHome = process.env.CODEX_HOME ?? p
     let line: Buffer;
     try { line = Buffer.alloc(ref.row.bytes); const read = await handle.read(line, 0, line.length, ref.row.offset); if (read.bytesRead !== line.length) throw new Error("The Codex session was truncated."); } finally { await handle.close(); }
     const event = JSON.parse(line.toString("utf8"));
-    if (event.payload?.id !== ref.row.id) throw new Error("The Codex session changed while loading the image.");
-    const images = event.payload.content.filter((part: { type: string }) => part.type === "input_image");
-    const data = images[ref.image.index]?.image_url;
+    if (event.type !== "response_item" || event.payload?.role !== "user" || (event.payload.id ?? "") !== ref.row.id) {
+      throw new Error("The Codex session changed while loading the image.");
+    }
+    const part = event.payload.content?.[ref.image.index];
+    const data = part?.type === "input_image" ? part.image_url : undefined;
     if (typeof data !== "string" || !data.startsWith(`data:${ref.image.mime};base64,`) || hash(data) !== ref.image.hash) throw new Error("The stored image changed.");
     const buffer = Buffer.from(data.slice(data.indexOf(",") + 1), "base64");
     if (!buffer.length || buffer.length > Math.min(20 * 1024 * 1024, maxBackupBytes)) throw new Error("The stored attachment exceeds the recovery limit.");
