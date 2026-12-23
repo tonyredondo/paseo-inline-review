@@ -1,8 +1,114 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { createStableParagraphs } from "../client/paragraph-stream.ts";
-import { locateReviewComment, splitParagraphs } from "../shared/review.ts";
+import { createStableParagraphs, locateDraft } from "../client/paragraph-stream.ts";
+import { createCodeLineAnchor, locateReviewComment, splitParagraphs } from "../shared/review.ts";
+import { extractRefDefs } from "../shared/markdown-parse.ts";
+
+test("late photo definitions join a gallery without consuming unresolved or fenced captions", () => {
+  const a = "![A [v1]]( /a.jpg 'Photo' )";
+  const b = "![B][second]";
+  const c = "![Third][]";
+  const defs = "[second]: </My photos/b.jpg>\n[Third]: /c.jpg";
+  const text = [a, b, c, defs].join("\n\n");
+  const stream = createStableParagraphs();
+  for (let i = 1; i <= text.length; i++) {
+    const current = text.slice(0, i);
+    assert.deepEqual(stream.update(current), splitParagraphs(current));
+  }
+  assert.deepEqual(stream.update(text), [[a, b, c].join("\n")]);
+  assert.deepEqual(stream.refs, extractRefDefs(defs));
+  const target = { kind: "image" as const, path: [0], imageIndex: 0, url: "/My photos/b.jpg", alt: "B" };
+  const found = locateReviewComment({ paragraphIndex: 1, paragraphText: b, target }, stream.update(text), extractRefDefs(text));
+  assert.equal(found?.paragraphIndex, 0);
+  assert.equal(found?.target.imageIndex, 1);
+  const fenced = "```md\n" + defs + "\n```";
+  assert.deepEqual(stream.update([a, b, c, fenced].join("\n\n")), [a, b, c, fenced]);
+  assert.deepEqual(stream.update([a, b, c].join("\n\n")), [a, b, c]);
+});
+
+test("hidden definitions between or beside images do not insert empty review rows", () => {
+  const first = "![North](north.jpg)";
+  const second = "[![South][s]][source]";
+  const labels = "[s]: south.jpg\n[source]: south.md";
+  const caption = "The next day";
+  for (const text of [
+    [first, labels, second, caption].join("\n\n"),
+    [first, second + "\n" + labels, caption].join("\n\n"),
+    [first, labels + "\n" + second, caption].join("\n\n"),
+  ]) {
+    const stream = createStableParagraphs();
+    for (let i = 1; i < text.length; i++) {
+      assert.deepEqual(stream.update(text.slice(0, i)), splitParagraphs(text.slice(0, i)));
+    }
+    assert.deepEqual(stream.update(text), [first + "\n" + second, caption]);
+  }
+  for (const visible of ["[^s]: Footnote", "```\n" + labels + "\n```", "Some prose\n" + labels]) {
+    assert.deepEqual(splitParagraphs([first, visible, second].join("\n\n")), [first, visible, second]);
+  }
+});
+
+test("partial blank lines never reveal hidden definitions or hide footnotes", () => {
+  for (const gap of ["\r\n\r", "\n ", "\r\n\t "]) {
+    const stream = createStableParagraphs();
+    const source = "![Pic][p]\n\n[p]: </photo 1.jpg>" + gap;
+    assert.deepEqual(stream.update(source), ["![Pic][p]"]);
+    assert.deepEqual(stream.update(source + "\n[^f]: Note" + gap), ["![Pic][p]", "[^f]: Note"]);
+  }
+});
+
+test("resolving a sequence of late photo references never rescans completed lines", () => {
+  const stream = createStableParagraphs();
+  const photos = Array.from({ length: 60 }, (_, i) => `![Photo ${i}][p${i}]`);
+  let text = photos.join("\n\n") + "\n\n";
+  stream.update(text);
+  for (let i = 0; i < photos.length; i++) {
+    text += `[p${i}]: /photo-${i}.jpg\n`;
+    assert.equal(stream.update(text)[0], photos.slice(0, i + 1).join("\n"));
+  }
+  assert.equal(stream.diagnostics().fullRebuilds, 1);
+  assert.equal(stream.diagnostics().inspectedCharacters, text.length);
+});
+
+test("active drafts follow moved passages, leave missing targets unattached and can return", () => {
+  const source = "First.\n\nSecond.";
+  const anchor = { paragraphIndex: 1, paragraphText: "Second." };
+  const resolve = (text: string) => locateDraft(anchor, source, text, splitParagraphs(text));
+  assert.equal(resolve("Second.\n\nOther.")?.paragraphIndex, 0);
+  assert.equal(resolve("Other."), null);
+  assert.equal(resolve("Second.\n\nOther.\n\nSecond."), null);
+  assert.deepEqual(resolve(source), anchor);
+  const response = { paragraphIndex: -1, paragraphText: source, target: { kind: "response" as const } };
+  assert.equal(locateDraft(response, source, "Other.", ["Other."]), response);
+});
+
+test("a draft on a short live paragraph quotes the appended text only on a continuous stream", () => {
+  const source = "Intro\n\nPlan";
+  const anchor = { paragraphIndex: 1, paragraphText: "Plan" };
+  const next = source + " the rollout.\n\nPlan";
+  const resolved = locateDraft(anchor, source, next, splitParagraphs(next));
+  assert.deepEqual(resolved, { paragraphIndex: 1, paragraphText: "Plan the rollout." });
+  const rewrite = "Changed\n\nPlanet";
+  assert.equal(locateDraft(anchor, source, rewrite, splitParagraphs(rewrite)), null);
+  const unrelated = "Intro\n\nPlanet";
+  const appended = unrelated + " Earth";
+  assert.equal(locateDraft(anchor, unrelated, appended, splitParagraphs(appended)), null);
+  assert.equal(locateDraft(anchor, null, appended, splitParagraphs(appended)), null);
+  assert.equal(locateReviewComment(anchor, ["Intro", "Planet"]), null);
+});
+
+test("a draft stays with its list item or line when Markdown shifts underneath it", () => {
+  const source = "- First\n- Second";
+  const item = { paragraphIndex: 0, paragraphText: "Second", itemIndex: 1 };
+  assert.equal(locateDraft(item, source, "- Second", ["- Second"])?.itemIndex, 0);
+  assert.equal(locateDraft(item, source, "- First", ["- First"]), null);
+  const code = "one\ntwo";
+  const fenced = "```txt\n" + code + "\n```";
+  const line = { paragraphIndex: 0, paragraphText: fenced, codeAnchor: createCodeLineAnchor(code, 0, 1) };
+  const moved = fenced.replace("one", "zero\none");
+  assert.equal(locateDraft(line, fenced, moved, [moved])?.codeAnchor.lineIndex, 2);
+  assert.equal(locateDraft(line, fenced, "Plain.", ["Plain."]), null);
+});
 
 test("an image with an escaped name stays in the gallery and keeps its comment target", () => {
   const first = '![A](</My photos/Blue (1).png> "After")';

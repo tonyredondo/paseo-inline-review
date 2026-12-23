@@ -160,9 +160,16 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
   const styles = useMemo(
     () => ({
       root: { flex: 1, padding: layout.compact ? 12 : 20, gap: 8, backgroundColor: theme.colors.surface0 } as const,
-      header: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 } as const,
-      path: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, flexGrow: 1, flexShrink: 1, flexBasis: 180 } as const,
-      action: { minHeight: layout.compact ? 40 : 28, justifyContent: "center" } as const,
+      header: layout.compact ? { gap: 2 } : { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 } as const,
+      path: {
+        color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12,
+        ...(!layout.compact && { flexGrow: 1, flexShrink: 1, flexBasis: 180 }),
+      },
+      actions: {
+        flexDirection: "row", alignItems: "center", gap: 12, flexShrink: 1,
+        justifyContent: layout.compact ? "space-between" : "flex-start",
+      } as const,
+      action: { minHeight: layout.compact ? 44 : 28, justifyContent: "center" } as const,
       link: { color: readableInk(theme.colors.accent, theme.colors.surface0), fontSize: theme.fontSize?.base ?? 14 } as const,
       muted: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.base ?? 14 } as const,
       error: { color: theme.colors.statusDanger, fontSize: theme.fontSize?.base ?? 14 } as const,
@@ -194,8 +201,8 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
         <Text style={styles.path} numberOfLines={2}>
           {`${target.path}${state.kind === "text" && state.truncated ? ` (${t("truncated")})` : ""}`}
         </Text>
-        {canPreviewMarkdown ? (
-          <>
+        <View style={styles.actions}>
+          {canPreviewMarkdown ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={textView === "preview" ? t("markdownSource") : t("markdownPreview")}
@@ -204,19 +211,17 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
             >
               <Text style={styles.link}>{t(textView === "preview" ? "source" : "rendered")}</Text>
             </Pressable>
-          </>
-        ) : null}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("openFile")}
-          style={styles.action} hitSlop={6}
-          onPress={openLocally}
-        >
-          <Text style={styles.link}>{t("openOnHost")}</Text>
-        </Pressable>
-        {canDownload && state.kind !== "binary" ? (
-          <>
-            {downloadProgress === null ? (
+          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("openFile")}
+            style={{ ...styles.action, flexShrink: 1 }} hitSlop={6}
+            onPress={openLocally}
+          >
+            <Text style={{ ...styles.link, textAlign: "center" }}>{t("openOnHost")}</Text>
+          </Pressable>
+          {canDownload && state.kind !== "binary" ? (
+            downloadProgress === null ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={t("downloadFile")}
@@ -227,9 +232,9 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
               </Pressable>
             ) : (
               <Text style={styles.muted}>{`${Math.round(downloadProgress * 100)}%`}</Text>
-            )}
-          </>
-        ) : null}
+            )
+          ) : null}
+        </View>
       </View>
       {state.kind === "loading" ? (
         <Text style={styles.muted}>{t("loading")}</Text>

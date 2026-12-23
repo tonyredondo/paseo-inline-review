@@ -81,7 +81,7 @@ class HookScope {
   cursor = 0;
   changed = false;
   state(initial: unknown): [unknown, (value: unknown) => void] {
-    const slot = this.slots[this.cursor++] ??= { value: initial };
+    const slot = this.slots[this.cursor++] ??= { value: typeof initial === "function" ? initial() : initial };
     return [slot.value, value => {
       const next = typeof value === "function" ? value(slot.value) : value;
       if (!Object.is(slot.value, next)) { slot.value = next; this.changed = true; }
@@ -266,7 +266,7 @@ test("recycled rows isolate drafts, galleries and disclosures while a stream can
   }
 });
 
-test("a second comment gesture preserves unsaved text at its original paragraph", () => {
+function draftFixture() {
   const scope = new HookScope();
   const render = registeredCards().get("inline-review")!;
   const props = {
@@ -285,9 +285,61 @@ test("a second comment gesture preserves unsaved text at its original paragraph"
     const paragraph = paragraphs()[index];
     (paragraph.onSetEditing as (next: object) => void)({ paragraphIndex: index, paragraphText: paragraph.paragraph, draft: "" });
   }
-  function input() {
-    return descendants(paragraphs()[0].editorNode).find(node => node.props.onChangeText)?.props;
+  function editor(index: number) {
+    return descendants(paragraphs()[index].editorNode).find(node => node.props.onChangeText);
   }
+  return {
+    paragraphs, start,
+    input: (index = 0) => editor(index)?.props,
+    mount(index: number) {
+      const field = editor(index)!;
+      const childScope = new HookScope();
+      return () => childScope.run(() => (field.type as Card)(field.props)).props;
+    },
+    update(text: string) { props.item.data.text = text; },
+    dispose() { scope.dispose(); module.exports.disposeTurnIndexes(); },
+  };
+}
+
+test("the selected range moves with its draft once and resets for the next comment", () => {
+  const { start, input, mount, update, dispose } = draftFixture();
+  try {
+    start(1);
+    (input(1)!.onChangeText as (text: string) => void)("Which hosts?");
+    const selection = { start: 2, end: 5 };
+    const change = mount(1)().onSelectionChange as (event: unknown) => void;
+    change({ nativeEvent: { selection } });
+    update("Second");
+    const moved = mount(0);
+    assert.deepEqual(moved().selection, selection);
+    (moved().onFocus as () => void)();
+    assert.equal(moved().selection, undefined, "normal typing owns the caret after focus");
+    (input()!.cancel as () => void)();
+    start(0);
+    assert.equal(mount(0)().selection, undefined);
+  } finally { dispose(); }
+});
+
+test("a moved draft only reclaims the keyboard while the comment still has focus", () => {
+  const { start, input, update, dispose } = draftFixture();
+  try {
+    start(1);
+    assert.equal(input(1)?.autoFocus, true);
+    (input(1)!.onChangeText as (text: string) => void)("Keep me");
+    update("Second");
+    assert.equal(input()?.autoFocus, true);
+    (input()!.onFocusChange as (focused: boolean) => void)(false);
+    update("First\n\nSecond");
+    assert.equal(input(1)?.value, "Keep me");
+    assert.equal(input(1)?.autoFocus, false);
+    (input(1)!.cancel as () => void)();
+    start(0);
+    assert.equal(input()?.autoFocus, true);
+  } finally { dispose(); }
+});
+
+test("a second comment gesture preserves unsaved text at its original paragraph", () => {
+  const { paragraphs, start, input, dispose } = draftFixture();
   bridge.notices = [];
   try {
     start(1);
@@ -300,7 +352,7 @@ test("a second comment gesture preserves unsaved text at its original paragraph"
     (input()!.cancel as () => void)();
     start(1);
     assert.ok(paragraphs()[1].editorNode);
-  } finally { scope.dispose(); module.exports.disposeTurnIndexes(); }
+  } finally { dispose(); }
 });
 
 test("a photo-only message has no empty copy action", () => {

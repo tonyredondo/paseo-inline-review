@@ -39,7 +39,7 @@ export function createDesktopUserImages({ hostId, agentId, load, loadPreview, op
   loadPreview: (input: RpcInput<typeof localImagePreviewRpc>) => Promise<RpcOutput<typeof localImagePreviewRpc>>;
   open(images: UserImageResult["images"], index: number): void;
   border: string; surface: string;
-  labels: { open: string; alt: string; gallery: string };
+  labels: { open: string; openAt(index: number): string; alt: string; gallery: string };
 }) {
   let root: Node | null = null, timer: ReturnType<typeof setTimeout> | null = null;
   let unsubscribe: (() => void) | undefined;
@@ -114,7 +114,11 @@ export function createDesktopUserImages({ hostId, agentId, load, loadPreview, op
         Object.assign(rail.style, { display: "flex", gap: "8px", maxWidth: "100%", overflowX: "auto", marginBottom: "8px" });
         entry.element = rail;
         for (const [index, image] of result.images.entries()) {
-          const button = node.ownerDocument.createElement("button"); button.setAttribute("aria-label", labels.open); button.setAttribute("type", "button"); button.dataset.inlineReviewRecoveredImage = "1";
+          const button = node.ownerDocument.createElement("button");
+          button.setAttribute("aria-label", result.images.length > 1 ? labels.openAt(index + 1) : labels.open);
+          button.setAttribute("aria-haspopup", "dialog");
+          button.setAttribute("type", "button");
+          button.dataset.inlineReviewRecoveredImage = "1";
           Object.assign(button.style, { width: "80px", height: "80px", padding: "0", borderRadius: "8px", border: `1px solid ${border}`, background: surface, overflow: "hidden", flexShrink: "0", cursor: "pointer" });
           const preview = node.ownerDocument.createElement("img"); preview.setAttribute("alt", labels.alt);
           Object.assign(preview.style, { width: "100%", height: "100%", objectFit: "cover" }); button.appendChild(preview); rail.appendChild(button);

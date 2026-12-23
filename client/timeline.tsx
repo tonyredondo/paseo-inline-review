@@ -32,7 +32,7 @@ import {
 } from "./turn-final-store";
 import { z } from "zod";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
-import { Platform, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type ViewStyle } from "react-native";
+import { Platform, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type TextInputProps, type ViewStyle } from "react-native";
 import {
   reviewItemSchema,
   sentReviewSchema,
@@ -41,7 +41,7 @@ import {
   type UserImageResult,
   userMessageHasHostAttachments,
   locateReviewComment,
-  locateReviewTarget,
+  type CommentAnchor,
   sameCodeLineAnchor,
   sameReviewTarget,
   shortenQuote,
@@ -71,8 +71,7 @@ import { retainUserImages } from "./user-image-store";
 import { subscribeTimelineUsers, timelineUser } from "./timeline-users";
 import { UserImageAttachments } from "./user-image-attachments";
 import { revealExpandedHeader } from "./web";
-import { createStableReferenceDefinitions } from "./markdown-stream";
-import { createStableParagraphs } from "./paragraph-stream";
+import { createStableParagraphs, locateDraft } from "./paragraph-stream";
 import { createStreamingTextCoalescer } from "./stream-text";
 import { HostCardController } from "./host-card-controller";
 import type { HostCardAnchorRef, WideFrameLease } from "./host-cards";
@@ -88,18 +87,11 @@ const compactionDividerSchema = z.object({
 
 type CompactionDividerData = z.output<typeof compactionDividerSchema>;
 
-type EditingTarget = {
-  paragraphIndex: number;
-  paragraphText: string;
-  draft: string;
-  /** Set when the target is one markdown list item (per-item comment). */
-  itemIndex?: number | null;
-  /** Set when the target is one source line inside a Markdown code block. */
-  codeAnchor?: CodeLineAnchor | null;
-  target?: ReviewTarget | null;
+type EditingTarget = CommentAnchor & {
   /** When set, the editor updates an existing comment instead of adding one. */
   original?: ReviewComment;
 };
+type EditorRequest = EditingTarget & { draft: string };
 
 type CodeLineComment = ReviewComment & { codeAnchor: CodeLineAnchor };
 const NO_COMMENTS: ReviewComment[] = [];
@@ -262,7 +254,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
   editorNode: ReactNode;
   commentsStyle: object;
   onRemove(comment: ReviewComment): void;
-  onSetEditing(next: EditingTarget): void;
+  onSetEditing(next: EditorRequest): void;
   onChunkTap(chunkIndex: number, itemIndex: number, itemText: string): void;
   onListItemTap(chunkIndex: number, itemIndex: number, itemText: string, event?: unknown): void;
   onLocalFilePress(target: LocalFileTarget): void;
@@ -282,11 +274,10 @@ const ReviewParagraph = memo(function ReviewParagraph({
   }, [comments]);
   const itemEditing = editing?.itemIndex !== null && editing?.itemIndex !== undefined;
   const codeEditing = editing?.codeAnchor !== null && editing?.codeAnchor !== undefined;
-  const targetEditing = Boolean(editing?.target);
   const resolvedTargets = useMemo(() => comments.flatMap(comment =>
     comment.target ? [{ comment, target: comment.target }] : [],
   ), [comments]);
-  const activeTarget = useMemo(() => editing?.target && editing.target.kind !== "response" ? locateReviewTarget(paragraph, editing.target, refs) : null, [editing?.target, paragraph, refs]);
+  const activeTarget = editing?.target;
   const targetExtras = (path: number[]): ReactNode => (
     <>
       {activeTarget && isReviewTargetAtPath(activeTarget, path) ? editorNode : null}
@@ -426,7 +417,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
       ) : (
         <View>{markdown}</View>
       )}
-      {editing && !itemEditing && !codeEditing && (!targetEditing || !activeTarget) ? editorNode : null}
+      {editing && !itemEditing && !codeEditing && !activeTarget ? editorNode : null}
       {anchored.map((comment) => (
         <CommentCard
           key={comment.id}
@@ -953,14 +944,6 @@ function ReviewAssistantMessage({
     updateTurnAgentStatus(turnScopeId, agentSnapshot?.status);
   }, [turnScopeId, agentSnapshot?.status]);
   const revealed = useCoalescedStreamingText(data.text, data.phase);
-  const referenceDefinitions = useRef<ReturnType<typeof createStableReferenceDefinitions> | null>(null);
-  if (!referenceDefinitions.current) {
-    referenceDefinitions.current = createStableReferenceDefinitions();
-  }
-  const refs = useMemo(
-    () => referenceDefinitions.current!.update(revealed),
-    [revealed],
-  );
   const paragraphStream = useRef<ReturnType<typeof createStableParagraphs> | null>(null);
   if (!paragraphStream.current) paragraphStream.current = createStableParagraphs();
   const finalFragmentHandle = useRef<ReturnType<typeof mountTurnFinalFragment> | null>(null);
@@ -991,6 +974,7 @@ function ReviewAssistantMessage({
     () => paragraphStream.current!.update(revealed),
     [revealed],
   );
+  const refs = paragraphStream.current.refs;
   // Live fragments can share a timestamp. Preserve their per-mount identity
   // until the host publishes the final text, then use a reproducible key.
   const commentKey = useMemo(() => data.phase === "complete"
@@ -1042,16 +1026,28 @@ function ReviewAssistantMessage({
       }
     }
   }, [byParagraph, responseComments, unattachedComments, data.messageId, data.phase, fragmentRole]);
-  const [editing, setEditing] = useState<EditingTarget | null>(null);
+  const [editor, setEditor] = useState<{ anchor: EditingTarget; atOpen: string; draft: string } | null>(null);
+  // Moving the draft can remount its input while the user is typing elsewhere.
+  const [focusEditor, setFocusEditor] = useState(true);
+  const editorSelection = useRef<TextInputProps["selection"]>(undefined);
+  const { anchor, atOpen, draft = "" } = editor ?? {};
+  const resolved = useMemo(() => anchor && atOpen !== undefined
+    ? locateDraft(anchor, anchor.original ? null : atOpen, revealed, paragraphs, refs)
+    : null, [anchor, atOpen, revealed, paragraphs, refs]);
+  // If the passage vanishes, keep one editable copy below the answer. Save
+  // still quotes the original passage, never the text now occupying its slot.
+  const editing = resolved ?? anchor;
   const toast = useToast();
   const conflict = editing?.original ? editConflict(editing.original) : false;
-  const unsaved = conflict || (editing !== null && editing.draft !== (editing.original?.text ?? ""));
-  const openEditor = useCallback((next: EditingTarget) => {
+  const unsaved = conflict || draft !== (editing?.original?.text ?? "");
+  const openEditor = useCallback(({ draft, ...anchor }: EditorRequest) => {
     if (unsaved) {
       toast.show(t("finishComment"));
       return;
     }
-    setEditing(next);
+    editorSelection.current = undefined;
+    setFocusEditor(true);
+    setEditor({ anchor, atOpen: paragraphStream.current!.text, draft });
   }, [unsaved, toast, t]);
   // Reveal the mounted editor before the next paint. A delayed scroll can
   // move Save under a user's finger and steal focus from a different target.
@@ -1193,12 +1189,12 @@ function ReviewAssistantMessage({
   }, [handleChunkTap, layout.platform, layout.compact, openEditor]);
 
   const editStatus = useReviewReadStatus(editing?.original?.agentId);
-  const canSave = Boolean(editing?.draft.trim()) && editStatus === "ready";
+  const canSave = Boolean(draft.trim()) && editStatus === "ready";
   function save() {
     if (!editing || !canSave) return;
     if (editing.original) {
       if (readStatus(agentId) !== "ready") return;
-      if (!saveCommentEdit(editing.original, editing.draft, conflict)) return;
+      if (!saveCommentEdit(editing.original, draft, conflict)) return;
     } else {
       addComment({
         agentId,
@@ -1208,17 +1204,20 @@ function ReviewAssistantMessage({
         codeAnchor: editing.codeAnchor ?? null,
         target: editing.target ?? null,
         paragraphText: editing.paragraphText,
-        text: editing.draft.trim(),
+        text: draft.trim(),
         sourceKey: data.messageId === null || (fragmentRole !== "only" && data.phase === "complete") ? commentKey : null,
       });
     }
-    setEditing(null);
+    setEditor(null);
   }
 
   // The inline editor renders either at chunk level (paragraph comments) or
   // inside the tapped list item (per-item comments).
-  const editorNode = editing ? (
-    <View ref={editorRef} style={styles.editor}>
+  const editorNode = editor && editing ? (
+    <View ref={focusEditor ? editorRef : undefined} style={styles.editor}>
+      {!resolved && <Text style={styles.cancelText} numberOfLines={3}>
+        {t("sourceChanged")} · {shortenQuote(editing.codeAnchor?.lineText ?? editing.paragraphText)}
+      </Text>}
       {editing.target ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 11 }}>{targetLabel(editing.target, t)}</Text> : null}
       {editing.codeAnchor ? (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 11 }}>
@@ -1232,10 +1231,13 @@ function ReviewAssistantMessage({
         </Pressable>
       )}
       <CommentInput
+        autoFocus={focusEditor}
+        onFocusChange={setFocusEditor}
+        selectionRef={editorSelection}
         save={save}
-        cancel={() => setEditing(null)}
-        value={editing.draft}
-        onChangeText={(draft) => setEditing({ ...editing, draft })}
+        cancel={() => setEditor(null)}
+        value={draft}
+        onChangeText={(draft) => setEditor({ ...editor, draft })}
         placeholder={t(editing.target?.kind === "response" ? "responseHint" : "commentHint")}
         style={styles.input}
       />
@@ -1245,7 +1247,7 @@ function ReviewAssistantMessage({
           style={[styles.save, !canSave && { opacity: 0.5 }]} onPress={save}>
           <Text style={styles.saveText}>{t(conflict ? "saveAsNew" : editing.original ? "update" : "save")}</Text>
         </Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel={t("cancelComment")} style={styles.cancel} onPress={() => setEditing(null)}>
+        <Pressable accessibilityRole="button" accessibilityLabel={t("cancelComment")} style={styles.cancel} onPress={() => setEditor(null)}>
           <Text style={styles.cancelText}>{t("cancel")}</Text>
         </Pressable>
       </View>
@@ -1292,8 +1294,8 @@ function ReviewAssistantMessage({
           refs={refs}
           workspaceRoot={workspaceRoot}
           comments={byParagraph.get(index) ?? NO_COMMENTS}
-          editing={editing?.paragraphIndex === index ? editing : null}
-          editorNode={editing?.paragraphIndex === index ? editorNode : null}
+          editing={resolved?.paragraphIndex === index ? resolved : null}
+          editorNode={resolved?.paragraphIndex === index ? editorNode : null}
           commentsStyle={styles.comments}
           onRemove={removeSourceComment}
           onSetEditing={openEditor}
@@ -1302,11 +1304,11 @@ function ReviewAssistantMessage({
           onLocalFilePress={setFilePreview}
         />
       ))}
-      {editing?.paragraphIndex === -2 ? editorNode : null}
+      {!resolved ? editorNode : null}
       {unattachedComments.map(comment => (
         <CommentCard key={comment.id} comment={comment} theme={theme}
           targetLabel={comment.target ? `${targetLabel(comment.target, t)} · ${t("sourceChanged")}` : t("sourceChanged")}
-          onEdit={() => openEditor({ paragraphIndex: -2, paragraphText: comment.paragraphText, target: comment.target, draft: comment.text, original: comment })}
+          onEdit={() => openEditor({ ...comment, draft: comment.text, original: comment })}
           onRemove={removeComment} />
       ))}
       {finalCardPosition === "start" || finalCardPosition === "middle" ? (

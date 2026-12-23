@@ -168,6 +168,13 @@ test("compact grouped remote images keep explicit loading controls", () => {
   assert.equal(output.elements.filter((element) => element.type === "Pressable" && /^Show image /.test(String(element.props.accessibilityLabel))).length, 3);
 });
 
+test("compact preview and image link actions have full touch targets", () => {
+  const { elements } = render(`[${markdown[0]}](https://example.com/gallery)`, { compact: true });
+  const targets = elements.filter(element => element.type === "Pressable" &&
+    ["Load image previews", "Open image link"].includes(String(element.props.accessibilityLabel)));
+  assert.deepEqual(targets.map(element => (element.props.style as { minHeight?: number }).minHeight), [44, 44]);
+});
+
 test("single images and reference links surrounding images still render", () => {
   assert.deepEqual(render(markdown[0]).images, [urls[0]]);
   const output = render(`${markdown[0]}[reference][two]${markdown[1]}`, {
@@ -175,6 +182,12 @@ test("single images and reference links surrounding images still render", () => 
   });
   assert.deepEqual(output.images, urls.slice(0, 2));
   assert.match(output.text, /reference/);
+});
+
+test("standalone Markdown previews resolve image and link references from the file", () => {
+  const output = render("![One][photo]\n\nRead [guide].\n\n[photo]: </demo/One photo.jpg>\n[guide]: /demo/guide.md");
+  assert.deepEqual(output.images, ["/demo/One photo.jpg"]);
+  assert.match(output.text, /Read guide/);
 });
 
 test("table cells and structured text expose precise comment targets on native and web", () => {
@@ -542,14 +555,17 @@ test("gallery downloads match file-preview support and require a local target", 
   hooks.platform.OS = "web";
 });
 
-test("the viewer moves its controls to the sides on short landscape screens without losing the selection", async () => {
+test("the viewer moves its controls to the sides on short screens without losing the selection", async () => {
   const fixture = new GalleryFixture(true);
   try {
     fixture.press("Next image");
     fixture.press("Enlarge image");
     fixture.requests[0].resolve({ ok: true, mimeType: "image/png", base64: "PHOTO" });
     await fixture.settle();
-    for (const [width, height, side] of [[320, 568, false], [380, 300, true], [568, 320, true], [844, 390, true], [390, 844, false]] as const) {
+    for (const [width, height, side] of [
+      [320, 568, false], [320, 300, true], [360, 280, true], [360, 360, true],
+      [379, 300, true], [380, 300, true], [568, 320, true], [844, 390, true], [390, 844, false],
+    ] as const) {
       const screen = descendants(fixture.tree).find(element => element.type === "SafeAreaView")!;
       assert.equal(typeof screen.props.onLayout, "function");
       (screen.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width, height } } });
@@ -560,7 +576,8 @@ test("the viewer moves its controls to the sides on short landscape screens with
       assert.equal(layout.length, side ? 66 : 84);
       assert.equal(layout.offset, layout.length * 2);
       const photo = descendants(fixture.fullTree).find(element => element.type === module.exports.ZoomableImage)!;
-      assert.equal(photo.props.sideControlWidth, side ? 76 : undefined);
+      assert.equal(photo.props.sideControlWidth, side ? (width < 380 ? 58 : 76) : undefined);
+      if (side) assert.equal((strip.props.style as { width: number }).width, photo.props.sideControlWidth);
       assert.match(visibleText(fixture.tree), /2 \/ 3/);
       assert.equal(fixture.requests.length, 1, "rotation must not re-download the photo");
     }
@@ -640,6 +657,78 @@ test("carousel selection, thumbnails and shrinking streamed groups retain a vali
     fixture.props.images = [];
     fixture.render();
     assert.equal(fixture.tree, null);
+  } finally { fixture.dispose(); }
+});
+
+test("inserting and reordering photos keeps the viewer and comments on the selected file", () => {
+  const fixture = new GalleryFixture();
+  try {
+    const [one, two, three] = fixture.props.images as { url: string; alt: string }[];
+    let comment: unknown;
+    fixture.props.onImageComment = (image: unknown, index: number) => { comment = { image, index }; };
+    fixture.props.images = [one, two];
+    fixture.render();
+    fixture.press("Next image");
+    fixture.press("Enlarge image");
+    const original = fixture.fullKey;
+    assert.equal(fixture.requests[0].path, two.url);
+    fixture.props.images = [three, one, { ...two }];
+    fixture.render();
+    assert.match(visibleText(fixture.tree), /3 \/ 3/);
+    assert.equal(fixture.fullKey, original, "preserve zoom by keeping the full image mounted");
+    fixture.props.images = [two, three, one];
+    fixture.render();
+    assert.match(visibleText(fixture.tree), /1 \/ 3/);
+    assert.equal(fixture.requests.length, 1);
+    fixture.key("ArrowRight");
+    assert.equal(fixture.requests[1].path, three.url);
+    fixture.props.images = [three, one, two];
+    fixture.render();
+    fixture.press("Comment on image", descendants(fixture.tree).find(node => node.type === "Modal"));
+    assert.deepEqual(comment, { image: three, index: 0 });
+  } finally { fixture.dispose(); }
+});
+
+test("a web preview is a keyboard button and Escape returns focus to the current photo", () => {
+  const fixture = new GalleryFixture();
+  const scope = new HookScope();
+  try {
+    fixture.props.resolveFile = () => null;
+    fixture.render();
+    const preview = () => {
+      const el = descendants(fixture.tree).find(node => typeof node.type === "function" && node.type.name === "ImagePreview")!;
+      return descendants(scope.render(el.type as Component, el.props))[0];
+    };
+    const first = preview();
+    assert.equal(first.props.accessibilityRole, "button");
+    fixture.press("Enlarge image one", first);
+    fixture.key("ArrowRight");
+    const second = preview();
+    assert.equal(second.props.accessibilityLabel, "Enlarge image two");
+    let focused = 0;
+    (second.props.ref as { current: unknown }).current = { focus() { focused++; } };
+    fixture.key("Escape");
+    assert.equal(focused, 1);
+    fixture.press("Enlarge image");
+    fixture.key("Escape");
+    assert.equal(focused, 1, "the toolbar keeps its own focus target");
+  } finally { scope.dispose(); fixture.dispose(); }
+});
+
+test("the viewer closes before the selected image opens its comment editor", () => {
+  const fixture = new GalleryFixture();
+  try {
+    let selected: number | undefined;
+    fixture.props.onImageComment = (_image: unknown, index: number) => { selected = index; };
+    fixture.press("Enlarge image");
+    fixture.key("ArrowRight");
+    const modal = descendants(fixture.tree).find(node => node.type === "Modal")!;
+    const comment = descendants(modal).find(node => node.props.accessibilityLabel === "Comment on image")!;
+    (comment.props.onPress as () => void)();
+    assert.equal(selected, undefined, "a live modal will steal the editor's initial focus");
+    fixture.render();
+    assert.equal(selected, 1);
+    assert.equal(descendants(fixture.tree).some(node => node.type === "Modal"), false);
   } finally { fixture.dispose(); }
 });
 
@@ -742,6 +831,23 @@ test("the viewer explains missing images without rendering the daemon's filesyst
   }
 });
 
+test("full-image recovery actions keep their touch targets when rotated", async () => {
+  const fixture = new GalleryFixture(true);
+  try {
+    fixture.press("Enlarge image");
+    fixture.requests[0].resolve({ ok: false, error: "ENOENT: missing file" });
+    await fixture.settle();
+    for (const [width, height] of [[390, 844], [320, 240]]) {
+      const screen = descendants(fixture.tree).find(element => element.type === "SafeAreaView")!;
+      (screen.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width, height } } });
+      fixture.render();
+      const actions = descendants(fixture.fullTree).filter(element => element.type === "Pressable");
+      assert.deepEqual(actions.map(action => action.props.accessibilityLabel), ["Retry full image", "Open image in file preview"]);
+      assert.deepEqual(actions.map(action => (action.props.style as { minHeight?: number } | undefined)?.minHeight), [44, 44]);
+    }
+  } finally { fixture.dispose(); }
+});
+
 test("full-image errors support retry, decode errors, and the existing file-preview fallback", async () => {
   const fixture = new GalleryFixture();
   try {
@@ -834,6 +940,24 @@ test("binary and text previews offer exactly one download action on supported de
       hooks.platform.OS = "web";
     }
   }
+});
+
+test("compact preview actions stay together below the path with full touch targets", async () => {
+  const fixture = new FilePreviewFixture(true, "/demo/a long directory name/README.md");
+  try {
+    fixture.requests[0].resolve({ ok: true, content: "# Project" });
+    await fixture.settle();
+    const toolbar = descendants(fixture.tree).find(node => node.type === "View" &&
+      (node.props.style as { flexDirection?: string })?.flexDirection === "row" &&
+      descendants(node.props.children).some(child => child.props.accessibilityLabel === "Preview rendered Markdown"));
+    assert.ok(toolbar);
+    const controls = descendants(toolbar.props.children);
+    assert.ok(!controls.some(child => child.props.children === "/demo/a long directory name/README.md"));
+    const buttons = controls.filter(child => child.type === "Pressable");
+    assert.deepEqual(Array.from(buttons, child => child.props.accessibilityLabel),
+      ["Preview rendered Markdown", "Open the file on the agent machine", "Download the file"]);
+    for (const button of buttons) assert.ok((button.props.style as { minHeight: number }).minHeight >= 44);
+  } finally { fixture.dispose(); }
 });
 
 test("file previews can retry a read and toggle localized Markdown controls without another read", async () => {
@@ -944,6 +1068,23 @@ class ZoomFixture {
   }
 }
 const touch = (...points: [number, number][]) => ({ nativeEvent: { touches: points.map(([locationX, locationY]) => ({ locationX, locationY })) } });
+
+test("zoom buttons follow visual order by keyboard and fit inside narrow side controls", () => {
+  const fixture = new ZoomFixture();
+  try {
+    for (const width of [undefined, 76, 58]) {
+      fixture.props.sideControlWidth = width;
+      fixture.render();
+      const buttons = descendants(fixture.tree).filter(el => el.type === "Pressable");
+      assert.deepEqual(buttons.map(b => b.props.accessibilityLabel), width
+        ? ["Zoom in", "Reset zoom", "Zoom out"] : ["Zoom out", "Reset zoom", "Zoom in"]);
+      if (width) {
+        const styles = buttons[1].props.style as Array<{ width: number }>;
+        assert.ok(Object.assign({}, ...styles).width <= width);
+      }
+    }
+  } finally { fixture.scope.dispose(); }
+});
 
 test("single-image file previews zoom and pan without a carousel navigation callback", () => {
   const fixture = new ZoomFixture();

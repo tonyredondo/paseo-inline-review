@@ -1,6 +1,6 @@
 import { defineRpc, defineSubscription, type SubscriptionEvent } from "@getpaseo/plugin";
 import { z } from "zod";
-import { parseBlocks, parseInline, type InlineToken } from "./markdown-parse.ts";
+import { extractRefDefs, parseBlocks, parseInline, reviewParagraphSource, type InlineToken } from "./markdown-parse.ts";
 import { locateReviewTarget, reviewTargetQuote, reviewTargetSchema, sameReviewTarget } from "./review-target.ts";
 export { blockReviewTarget, imageReviewTarget, locateReviewTarget, reviewTargetLabel, sameReviewTarget, tableCellReviewTarget } from "./review-target.ts";
 export type { ReviewTarget } from "./review-target.ts";
@@ -66,7 +66,7 @@ export function createCodeLineAnchor(
   lineIndex: number,
   contextRadius = CODE_CONTEXT_RADIUS,
 ): CodeLineAnchor {
-  const lines = code.split("\n");
+  const lines = code.split(/\r?\n/);
   if (lineIndex < 0 || lineIndex >= lines.length) {
     throw new RangeError(`Code line ${lineIndex} is outside the ${lines.length}-line block.`);
   }
@@ -98,14 +98,19 @@ export function sameCodeLineAnchor(
   );
 }
 
+// Older snapshots retained the carriage return in each line of a CRLF block.
+function codeLineText(line: string): string {
+  return line.endsWith("\r") ? line.slice(0, -1) : line;
+}
+
 function codeAnchorContextScore(lines: string[], lineIndex: number, anchor: CodeLineAnchor): number {
   let score = 0;
   for (let index = 0; index < anchor.contextBefore.length; index += 1) {
     const offset = anchor.contextBefore.length - index;
-    if (lines[lineIndex - offset] === anchor.contextBefore[index]) score += 1;
+    if (lines[lineIndex - offset] === codeLineText(anchor.contextBefore[index])) score += 1;
   }
   for (let index = 0; index < anchor.contextAfter.length; index += 1) {
-    if (lines[lineIndex + index + 1] === anchor.contextAfter[index]) score += 1;
+    if (lines[lineIndex + index + 1] === codeLineText(anchor.contextAfter[index])) score += 1;
   }
   return score;
 }
@@ -121,11 +126,12 @@ export function locateCodeLineAnchor(paragraph: string, anchor: CodeLineAnchor):
     distance: number;
   }> = [];
   let codeBlockIndex = 0;
+  const selected = codeLineText(anchor.lineText);
   for (const block of parseBlocks(paragraph)) {
     if (block.kind !== "code") continue;
     const lines = block.text.split("\n");
     for (const [lineIndex, line] of lines.entries()) {
-      if (line !== anchor.lineText) continue;
+      if (line !== selected) continue;
       candidates.push({
         code: block.text,
         blockIndex: codeBlockIndex,
@@ -231,7 +237,7 @@ export function locateListItem(paragraph: string, preferred: number, text: strin
   return found >= 0 && items.lastIndexOf(text) === found ? found : -1;
 }
 
-type CommentAnchor = Pick<ReviewComment, "codeAnchor" | "itemIndex" | "paragraphIndex" | "paragraphText" | "target">;
+export type CommentAnchor = Pick<ReviewComment, "codeAnchor" | "itemIndex" | "paragraphIndex" | "paragraphText" | "target">;
 
 /** Resolve the paragraph and its precise inline anchor together, including after edits. */
 export function locateReviewComment<T extends CommentAnchor>(
@@ -489,13 +495,17 @@ export function looksLikeSentReview(text: string): boolean {
   return text.includes("Review:") && parseReviewMessage(text).entries.length > 0;
 }
 
-/** Adjacent image-only paragraphs share one gallery and one set of image
- * indices. Inspect only the new chunk, never the growing gallery prefix. */
-export function appendReviewParagraph(chunks: string[], chunk: string, previousImages: boolean): boolean {
-  const images = (chunk.startsWith("![") || chunk.startsWith("[![")) && chunk.endsWith(")") &&
-    chunk.split("\n").every(line => parseInline(line).every(token =>
+/** Inspect one chunk, never the growing gallery prefix. Track reference
+ * labels so the stream can revisit a chunk when a definition arrives. */
+export function isImageParagraph(chunk: string, refs?: Map<string, string>, imageRefs?: Set<string>): boolean {
+  return (chunk.startsWith("![") || chunk.startsWith("[![")) && (chunk.endsWith(")") || chunk.endsWith("]")) &&
+    chunk.split("\n").every(line => parseInline(line, refs, imageRefs).every(token =>
       token.type === "image" || (token.type === "text" && !token.text.trim()),
     ));
+}
+
+/** Adjacent image-only paragraphs share one gallery and one set of image indices. */
+export function appendReviewParagraph(chunks: string[], chunk: string, previousImages: boolean, images: boolean): boolean {
   if (images && previousImages) chunks[chunks.length - 1] += "\n" + chunk;
   else chunks.push(chunk);
   return images;
@@ -505,6 +515,7 @@ export function appendReviewParagraph(chunks: string[], chunk: string, previousI
  * including their internal blank lines and nested Markdown. */
 export function splitParagraphs(text: string): string[] {
   const chunks: string[] = [];
+  const refs = text.includes("![") ? extractRefDefs(text) : undefined;
   let current: string[] = [];
   let previousImages = false;
   let inFence = false;
@@ -528,8 +539,8 @@ export function splitParagraphs(text: string): string[] {
     }
     if (!inFence && !inDetails && line.trim().length === 0) {
       if (current.length > 0) {
-        const chunk = current.join("\n").trim();
-        if (chunk.length > 0) previousImages = appendReviewParagraph(chunks, chunk, previousImages);
+        const chunk = reviewParagraphSource(current.join("\n"));
+        if (chunk.length > 0) previousImages = appendReviewParagraph(chunks, chunk, previousImages, isImageParagraph(chunk, refs));
         current = [];
       }
       continue;
@@ -537,8 +548,8 @@ export function splitParagraphs(text: string): string[] {
     current.push(line);
   }
   if (current.length > 0) {
-    const chunk = current.join("\n").trim();
-    if (chunk.length > 0) appendReviewParagraph(chunks, chunk, previousImages);
+    const chunk = reviewParagraphSource(current.join("\n"));
+    if (chunk.length > 0) appendReviewParagraph(chunks, chunk, previousImages, isImageParagraph(chunk, refs));
   }
   return chunks;
 }
@@ -598,7 +609,7 @@ export type ParsedCodeReviewQuote = {
 
 /** Turns the stable code-line quote format into rows suitable for a compact preview. */
 export function parseCodeReviewQuote(quote: string): ParsedCodeReviewQuote | null {
-  const match = /^Code block (\d+), line (\d+):\n([\s\S]*)$/.exec(quote);
+  const match = /^Code block (\d+), line (\d+):\r?\n([\s\S]*)$/.exec(quote);
   if (!match) return null;
 
   const blockNumber = Number(match[1]);
@@ -606,8 +617,12 @@ export function parseCodeReviewQuote(quote: string): ParsedCodeReviewQuote | nul
   if (!Number.isSafeInteger(blockNumber) || blockNumber < 1 ||
       !Number.isSafeInteger(lineNumber) || lineNumber < 1) return null;
 
-  const rawLines = match[3].split("\n");
-  const selectedIndex = rawLines.findIndex((line) => line.startsWith(">>> "));
+  const rawLines = match[3].split("\n").map(codeLineText);
+  // Console prompts can look like the marker. Prefer the position captured
+  // by createCodeLineAnchor, retaining support for older, shorter excerpts.
+  const expected = Math.min(CODE_CONTEXT_RADIUS, lineNumber - 1);
+  const selectedIndex = rawLines[expected]?.startsWith(">>> ")
+    ? expected : rawLines.findIndex((line) => line.startsWith(">>> "));
   if (selectedIndex < 0) return null;
 
   const lines = rawLines.map((line, index) => ({

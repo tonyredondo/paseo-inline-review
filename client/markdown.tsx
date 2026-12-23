@@ -1,6 +1,6 @@
 import { readableInk, withAlpha } from "./colors";
 import { useReviewTranslation } from "./translations";
-import type { InlineToken } from "../shared/markdown-parse";
+import { extractRefDefs, type Block, type InlineToken, type LocalFileTarget } from "../shared/markdown-parse";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Fragment, useMemo, useState, type ReactNode } from "react";
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
@@ -15,10 +15,6 @@ import {
   isValidHttpUrl,
   type CodeLineAnchor,
 } from "../shared/review";
-import type { LocalFileTarget } from "../shared/markdown-parse";
-import {
-  type Block,
-} from "../shared/markdown-parse";
 import { highlightCode, type CodeToken } from "../shared/syntax";
 import { FlatList, Icon } from "@getpaseo/plugin/client/ui";
 import { useCopy } from "./use-copy";
@@ -953,7 +949,7 @@ export function MarkdownText({
   text,
   theme,
   compact,
-  refs,
+  refs: suppliedRefs,
   selectable,
   onChunkPress,
   onCommentRequest,
@@ -1003,6 +999,7 @@ export function MarkdownText({
   annotatedTargets?: MarkdownReviewProps["annotatedTargets"];
 }) {
   const t = useReviewTranslation();
+  const refs = useMemo(() => suppliedRefs ?? extractRefDefs(text), [suppliedRefs, text]);
   const compiled = useMemo(() => compileMarkdown(text, refs, cacheKey), [text, refs, cacheKey]);
   const blocks = compiled.blocks;
   const codeBlockIndexes = useMemo(() => {

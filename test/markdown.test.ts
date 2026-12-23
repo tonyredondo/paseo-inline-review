@@ -17,6 +17,14 @@ function inlineTypes(tokens: InlineToken[]): string[] {
   return tokens.map((token) => token.type);
 }
 
+test("Windows Markdown keeps the same headings, lists, quotes, code and footnotes as LF", () => {
+  const text = "## Heading\n\n- One\n- Two\n\n> Details\n\n```ts\nfirst\nsecond\n```\n\n[^f]: Footnote\n";
+  const windows = text.replaceAll("\n", "\r\n");
+  assert.deepEqual(parseBlocks(windows), parseBlocks(text));
+  assert.deepEqual(kinds(parseBlocks(windows)), ["heading", "bullet", "quote", "code", "footnote"]);
+  assert.equal(extractRefDefs(windows).has("^f"), false);
+});
+
 test("headings levels 1-6", () => {
   const blocks = parseBlocks("# Title\n## Sub\n### Sub sub\n#### Deep\n##### Deeper\n###### Deepest");
   assert.deepEqual(kinds(blocks), ["heading", "heading", "heading", "heading", "heading", "heading"]);
@@ -332,12 +340,45 @@ test("reference definitions are extracted and skipped from blocks", () => {
   assert.ok(!JSON.stringify(blocks).includes("github.com/getpaseo"));
 });
 
+test("resolved definitions following text or images do not expose the path as a second line", () => {
+  for (const caption of ["See [notes]", "![Page][notes]"]) {
+    const text = caption + "\n[notes]: </docs/meeting notes.jpg>\nAfter.";
+    assert.equal(extractRefDefs(text).get("notes"), "/docs/meeting notes.jpg");
+    assert.deepEqual(parseBlocks(text), [{ kind: "p", lines: [caption] }, { kind: "p", lines: ["After."] }]);
+  }
+});
+
 test("parseInline resolves reference links when refs are provided", () => {
   const refs = new Map([["repo", "https://github.com/getpaseo"]]);
   const tokens = parseInline("see [repo] and [the repo][repo]", refs);
   const links = tokens.filter((token) => token.type === "link");
   assert.equal(links.length, 2);
   assert.ok(links.every((token) => token.type === "link" && token.url === "https://github.com/getpaseo"));
+});
+
+test("reference images retain their captions and resolve the complete file name", () => {
+  const refs = extractRefDefs('[Shot]: <file:///My Files/shot (1).png> "Title"\n[detail]: /detail.jpg');
+  assert.deepEqual(parseInline("![Mobile [v2]][SHOT]![detail][]![Shot]", refs), [
+    { type: "image", alt: "Mobile [v2]", url: "file:///My Files/shot (1).png" },
+    { type: "image", alt: "detail", url: "/detail.jpg" },
+    { type: "image", alt: "Shot", url: "file:///My Files/shot (1).png" },
+  ]);
+  for (const raw of ["![Shot][missing]", "![Shot](partial", "![missing]", "![Shot][partial"]) {
+    const tokens = parseInline(raw, refs);
+    assert.ok(tokens.every(token => token.type === "text"));
+    assert.equal(tokens.map(token => "text" in token ? token.text : "").join(""), raw);
+  }
+  assert.ok(!parseInline("\\![Shot]", refs).some(token => token.type === "image"));
+});
+
+test("linked photo references distinguish the thumbnail file from its destination", () => {
+  const refs = extractRefDefs("[pic]: <thumb 1.jpg>\n[destination]: page.md");
+  for (const text of ["[![Pic][pic]](page.md)", "[![Pic][]][destination]", "[![Pic]][destination]", "[![Pic](<thumb 1.jpg>)][destination]"]) {
+    assert.deepEqual(parseInline(text, refs), [{ type: "image", alt: "Pic", url: "thumb 1.jpg", linkUrl: "page.md" }]);
+  }
+  for (const text of ["[![Pic][missing]][destination]", "[![Pic][pic]][unresolved]"]) {
+    assert.deepEqual(parseInline(text, refs), [{ type: "text", text }]);
+  }
 });
 
 test("parseInline without refs leaves shortcut brackets as text", () => {
@@ -788,6 +829,16 @@ test("images and links preserve whole destinations, optional titles and escaped 
   const [link] = parseInline("[code](src/module(1)/main.ts#L11)");
   assert.ok(link.type === "link" && link.url === "src/module(1)/main.ts#L11");
   assert.ok(!parseInline("![A](file:///Blue(1)").some(token => token.type === "image"));
+});
+
+test("captions can contain brackets and whitespace around destinations does not hide a photo", () => {
+  const expected = { type: "image", alt: "Build [iOS]", url: "/one.jpg" };
+  for (const title of ["", " 'First'", ' "First"', " (First)"]) {
+    assert.deepEqual(parseInline("![Build [iOS]]( /one.jpg" + title + " )"), [expected]);
+  }
+  assert.deepEqual(parseInline("[![Build [iOS]](/one.jpg)]( </Full size/one.jpg> 'Open' )"),
+    [{ ...expected, linkUrl: "/Full size/one.jpg" }]);
+  assert.deepEqual(parseInline("![A](/a.jpg)![B](/b.jpg)").map(token => token.type), ["image", "image"]);
 });
 
 test("escaped local destinations are decoded once, independently of the line fragment", () => {

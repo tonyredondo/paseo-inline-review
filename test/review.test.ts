@@ -15,6 +15,7 @@ import {
   parseCodeReviewQuote,
   parseReviewMessage,
   reviewCommentSchema,
+  reviewCommentQuote,
   sameCodeLineAnchor,
   shortenQuote,
   splitParagraphs,
@@ -151,6 +152,20 @@ test("code-line anchors persist surrounding context without breaking legacy comm
   assert.equal(sameCodeLineAnchor(undefined, null), true);
 });
 
+test("old Windows code anchors resolve through line ending changes and still check context", () => {
+  const legacy = { blockIndex: 0, lineIndex: 1, lineText: "repeat()\r", contextBefore: ["one()\r"], contextAfter: ["two()\r"] };
+  const code = "one()\nrepeat()\ntwo()";
+  const expected = createCodeLineAnchor(code, 0, 1);
+  for (const newline of ["\n", "\r\n"]) {
+    const paragraph = ("```\n" + code + "\n```").replaceAll("\n", newline);
+    assert.deepEqual(locateCodeLineAnchor(paragraph, legacy), expected);
+    assert.deepEqual(locateCodeLineAnchor(paragraph, expected), expected);
+    assert.equal(locateCodeLineAnchor(paragraph.replace("one", "other").replace("two", "last"), legacy), null);
+  }
+  const review = parseCodeReviewQuote("Code block 1, line 2:\r\none()\r\n>>> repeat()\r\ntwo()\r");
+  assert.deepEqual(review?.lines.map(line => line.text), code.split("\n"));
+});
+
 test("code-line anchors use both previous and next context to disambiguate repeated lines", () => {
   const original = [
     "beforeFirst()",
@@ -272,6 +287,19 @@ test("code review quotes become numbered context rows with one selected line", (
     },
   );
   assert.equal(parseCodeReviewQuote("A normal paragraph quote"), null);
+});
+
+test("console prompts in code review context do not select a different source line", () => {
+  const code = ">>> total = 2\n>>> print(total)\n2\n>>> total + 1\n3";
+  const source = code.split("\n");
+  for (const [index, text] of source.entries()) {
+    const codeAnchor = createCodeLineAnchor(code, 1, index);
+    const quote = reviewCommentQuote({ codeAnchor, paragraphText: code });
+    const parsed = parseCodeReviewQuote(quote);
+    assert.ok(parsed);
+    assert.deepEqual(parsed.lines.filter(line => line.selected), [{ lineNumber: index + 1, text, selected: true }]);
+    for (const line of parsed.lines) assert.equal(line.text, source[line.lineNumber - 1]);
+  }
 });
 
 test("file RPC carries source identity and caps each transfer at 5 MB", () => {

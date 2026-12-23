@@ -1,4 +1,26 @@
-import { appendReviewParagraph } from "../shared/review.ts";
+import { appendReviewParagraph, isImageParagraph, locateReviewComment, type CommentAnchor } from "../shared/review.ts";
+import { createStableReferenceDefinitions } from "./markdown-stream.ts";
+import { reviewParagraphSource } from "../shared/markdown-parse.ts";
+
+/** Project an open editor onto the current answer without changing its original anchor. */
+export function locateDraft<T extends CommentAnchor>(
+  anchor: T,
+  atOpen: string | null,
+  current: string,
+  paragraphs: readonly string[],
+  refs?: Map<string, string>,
+): T | null {
+  if (anchor.target?.kind === "response") return anchor;
+  // Only an open editor has evidence of a continuous append. A short
+  // persisted quote on its own cannot establish that the text grew in place.
+  const paragraph = paragraphs[anchor.paragraphIndex];
+  if (atOpen && !anchor.target && !anchor.codeAnchor && anchor.itemIndex == null &&
+      paragraph !== anchor.paragraphText && paragraph?.startsWith(anchor.paragraphText) &&
+      current.length > atOpen.length && current.startsWith(atOpen) && atOpen.trimEnd().endsWith(anchor.paragraphText)) {
+    return { ...anchor, paragraphText: paragraph };
+  }
+  return locateReviewComment(anchor, paragraphs, refs);
+}
 
 export type StableParagraphDiagnostics = {
   updates: number;
@@ -14,10 +36,14 @@ export type StableParagraphDiagnostics = {
  * the value React renders, while completed paragraph strings remain stable.
  */
 export function createStableParagraphs() {
+  const definitions = createStableReferenceDefinitions();
+  const imageRefs = new Map<number, Set<string>>();
+  const images = new Set<number>();
+  let refs = new Map<string, string>();
   let previousText = "";
   let processedOffset = 0;
   let committed: string[] = [];
-  let previousImages = false;
+  let grouped: string[] = [];
   let currentLines: string[] = [];
   let inFence = false;
   let fenceLength = 3;
@@ -32,19 +58,39 @@ export function createStableParagraphs() {
   };
 
   function reset(): void {
+    images.clear();
+    imageRefs.clear();
     processedOffset = 0;
     committed = [];
-    previousImages = false;
+    grouped = [];
     currentLines = [];
     inFence = false;
     fenceLength = 3;
     inDetails = false;
   }
 
+  function classify(index: number, labels: Map<string, string>): void {
+    const chunk = committed[index];
+    if (!chunk.includes("![")) return;
+    const keys = new Set<string>();
+    if (isImageParagraph(chunk, labels, keys)) images.add(index);
+    else images.delete(index);
+    if (keys.size) imageRefs.set(index, keys);
+  }
+
+  function appendCommitted(index: number): void {
+    appendReviewParagraph(grouped, committed[index], images.has(index - 1), images.has(index));
+  }
+
   function commitCurrent(): void {
     if (currentLines.length === 0) return;
-    const chunk = currentLines.join("\n").trim();
-    if (chunk.length > 0) previousImages = appendReviewParagraph(committed, chunk, previousImages);
+    const chunk = reviewParagraphSource(currentLines.join("\n"));
+    if (chunk.length > 0) {
+      const index = committed.length;
+      committed.push(chunk);
+      classify(index, refs);
+      appendCommitted(index);
+    }
     currentLines = [];
   }
 
@@ -74,10 +120,29 @@ export function createStableParagraphs() {
   function update(text: string): string[] {
     diagnostics.updates += 1;
     if (hasUpdated && text === previousText) return lastResult;
+    const next = definitions.update(text);
     if (!hasUpdated || !text.startsWith(previousText)) {
       reset();
       diagnostics.fullRebuilds += 1;
+    } else if (next !== refs) {
+      // Changing a URL does not split a gallery. Only the presence of
+      // a referenced label changes whether its paragraph contains text.
+      let regroup = false;
+      for (const [index, keys] of imageRefs) {
+        for (const key of keys) {
+          if (refs.has(key) === next.has(key)) continue;
+          const wasImage = images.has(index);
+          classify(index, next);
+          if (images.has(index) !== wasImage) regroup = true;
+          break;
+        }
+      }
+      if (regroup) {
+        grouped = [];
+        for (let i = 0; i < committed.length; i++) appendCommitted(i);
+      }
     }
+    refs = next;
     hasUpdated = true;
 
     let cursor = processedOffset;
@@ -91,16 +156,19 @@ export function createStableParagraphs() {
 
     const suffix = text.slice(processedOffset);
     const pendingLines = suffix.length > 0 ? [...currentLines, suffix] : currentLines;
-    const pending = pendingLines.length > 0 ? pendingLines.join("\n").trim() : "";
-    diagnostics.materializedCharacters += pending.length;
-    lastResult = [...committed];
-    if (pending.length > 0) appendReviewParagraph(lastResult, pending, previousImages);
+    const source = pendingLines.join("\n");
+    diagnostics.materializedCharacters += source.length;
+    const pending = reviewParagraphSource(source);
+    lastResult = [...grouped];
+    if (pending.length > 0) appendReviewParagraph(lastResult, pending, images.has(committed.length - 1), isImageParagraph(pending, refs));
     previousText = text;
     return lastResult;
   }
 
   return {
     update,
+    get text() { return previousText; },
+    get refs() { return refs; },
     diagnostics(): StableParagraphDiagnostics {
       return { ...diagnostics };
     },

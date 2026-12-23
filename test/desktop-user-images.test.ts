@@ -6,7 +6,7 @@ import { publishTimelineUsers } from "../client/timeline-users.ts";
 import { turnFinalScopeKey } from "../client/turn-final-store.ts";
 import { disposeImagePreviews } from "../client/image-preview-store.ts";
 
-const labels = { open: "Abrir adjunto", alt: "Adjunto", gallery: "Ver galería" };
+const labels = { open: "Abrir adjunto", openAt: (index: number) => `Abrir adjunto ${index}`, alt: "Adjunto", gallery: "Ver galería" };
 
 class Node {
   dataset: Record<string, string> = {};
@@ -74,16 +74,24 @@ test("recovered desktop thumbnails preserve native text/actions, open the shared
   disposeUserImages(); disposeImagePreviews(); const f = fixture(); const action = new Node("button"); action.setAttribute("aria-label", "Copy message"); f.user.appendChild(action);
   let opened = -1; let calls = 0;
   const media = createDesktopUserImages({ labels, hostId: "host", agentId: "agent", border: "#333333", surface: "#222222",
-    load: async () => { calls++; return { status: "ready", images: [{ path: "/daemon/photo.png", alt: "Image" }] }; },
+    load: async () => { calls++; return { status: "ready", images: [
+      { path: "/daemon/photo.png", alt: "Image" }, { path: "/daemon/detail.png", alt: "Image" },
+    ] }; },
     loadPreview: async () => ({ ok: true, base64: "AA==", mimeType: "image/png", fileVersion: "v1" }),
     open: (_images, index) => { opened = index; },
   });
+  t.after(() => { media.dispose(); disposeUserImages(); disposeImagePreviews(); });
   media.setRoot(f.root);
   t.mock.timers.tick(16);
   await flush();
   t.mock.timers.tick(80);
   await flush();
-  const button = f.user.querySelector('[aria-label="Abrir adjunto"]'); assert.ok(button); button.listeners.get("click")!(); assert.equal(opened, 0);
+  const buttons = f.user.querySelectorAll('[data-inline-review-recovered-image="1"]');
+  assert.deepEqual(buttons.map(b => b.attributes["aria-label"]), ["Abrir adjunto 1", "Abrir adjunto 2"]);
+  const button = buttons[1];
+  assert.equal(button.attributes["aria-haspopup"], "dialog");
+  button.listeners.get("click")!();
+  assert.equal(opened, 1);
   assert.ok(f.user.querySelector("img")?.attributes.src?.startsWith("data:image/png")); assert.equal(calls, 1);
   assert.equal(f.text.textContent, "Photo"); assert.equal(action.parentElement, f.user);
   // The host can reuse this row before the next MutationObserver sweep.
@@ -91,8 +99,7 @@ test("recovered desktop thumbnails preserve native text/actions, open the shared
   f.root.dataset.messageId = "another";
   button.listeners.get("click")!();
   assert.equal(opened, -1);
-  media.dispose(); assert.equal(f.user.querySelector('[aria-label="Abrir adjunto"]'), null); assert.equal(action.parentElement, f.user);
-  disposeUserImages(); disposeImagePreviews();
+  media.dispose(); assert.equal(f.user.querySelector('[data-inline-review-recovered-image="1"]'), null); assert.equal(action.parentElement, f.user);
 });
 
 test("existing native attachment rails remain untouched and do not trigger recovery", async t => {

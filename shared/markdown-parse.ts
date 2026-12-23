@@ -96,7 +96,7 @@ function isTaskItem(text: string): { task: boolean; checked: boolean; rest: stri
 
 export function parseBlocks(text: string): Block[] {
   const blocks: Block[] = [];
-  const lines = text.split("\n");
+  const lines = text.split(/\r?\n/);
   let index = 0;
 
   while (index < lines.length) {
@@ -277,7 +277,7 @@ export function parseBlocks(text: string): Block[] {
       blocks.push({ kind: "code", text: code.join("\n"), language: null });
       continue;
     }
-    if (refDefPattern.test(line) && !isTableRow(line)) {
+    if (refDefPattern.test(line)) {
       index += 1;
       continue;
     }
@@ -287,6 +287,8 @@ export function parseBlocks(text: string): Block[] {
       lines[index].trim().length > 0 &&
       !fencePattern.test(lines[index]) &&
       !headingPattern.test(lines[index]) &&
+      !footnoteDefPattern.test(lines[index]) &&
+      !refDefPattern.test(lines[index]) &&
       !quotePattern.test(lines[index]) &&
       !(bulletPattern.test(lines[index]) && !fencePattern.test(lines[index])) &&
       !(orderedPattern.test(lines[index]) && !fencePattern.test(lines[index])) &&
@@ -321,11 +323,15 @@ export function parseBlocks(text: string): Block[] {
 // Links, images and linked thumbnails use the same destination grammar.
 // Angle brackets allow spaces. The bare form also accepts balanced filename
 // suffixes such as "(1)" and "(copy(2))" without consuming the next image.
-const destination = /\((<[^>\n]*>|(?:[^\s()<>]|\((?:[^\s()<>]|\([^\s()<>]*\))*\))+)(?:\s+"[^"\n]*")?\)/.source;
+const destination = /\([ \t]*(<[^>\n]*>|(?:[^\s()<>]|\((?:[^\s()<>]|\([^\s()<>]*\))*\))+)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\)/.source;
+const linkLabel = /\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]/.source;
+const reference = /\[([^\]\n]*)\]/.source;
+const imageDestination = "(?:" + destination + "|" + reference + ")";
 const inlinePattern = new RegExp([
   /\*\*(?:[^*]|\*(?!\*))+\*\*|__[^_]+__|~~[^~]+~~|`[^`]+`|\*[^*\n]+\*|_[^_\n]+_|<br\s*\/?>/.source,
-  /\[!\[([^\]]*)\]/.source + destination + /\]/.source + destination,
-  /(!?)\[([^\]]*)\]/.source + destination,
+  /\[!/.source + linkLabel + imageDestination + "?" + /\]/.source + imageDestination,
+  /(!?)/.source + linkLabel + destination,
+  "!" + linkLabel + "(?:" + reference + ")?",
   /\[[^\]]+\]\[[^\]]*\]|\[\^[^\]\s]+\]|\[[^\]]+\]|<https?:\/\/[^>\s]+>|https?:\/\/[^\s]+|www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:\/[^\s)]*)?|[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/.source,
 ].join("|"), "g");
 
@@ -380,7 +386,21 @@ function consumeListContinuation(
 }
 
 /** Reference link definition lines are removed from rendering and resolved. */
-const refDefPattern = /^\s{0,3}\[([^\]]+)\]:\s*(\S+)/;
+const refDefPattern = /^\s{0,3}\[(?!\^)([^\]]+)\]:[ \t]*(?:<([^>\n]+)>(?=\s|$)|([^\s<]\S*))/;
+
+export function collectReference(line: string, refs: Map<string, string>): void {
+  const match = refDefPattern.exec(line);
+  if (match) refs.set(match[1].toLowerCase(), match[2] ?? match[3]);
+}
+
+/** A definition is invisible between photos. Preserve the exact source
+ * of other passages, including prose, code, footnotes and details. */
+export function reviewParagraphSource(source: string): string {
+  const raw = source.trim();
+  if (!raw.includes("]:") || !(raw.startsWith("[") || raw.startsWith("!["))) return raw;
+  const visible = source.trimEnd().split("\n").filter(line => !refDefPattern.test(line));
+  return visible.every(line => /^\s*\[?!\[/.test(line)) ? visible.join("\n").trim() : raw;
+}
 
 export function extractRefDefs(text: string): Map<string, string> {
   const refs = new Map<string, string>();
@@ -399,10 +419,7 @@ export function extractRefDefs(text: string): Map<string, string> {
       continue;
     }
     if (inFence) continue;
-    const match = refDefPattern.exec(line);
-    if (match) {
-      refs.set(match[1].toLowerCase(), match[2].trim());
-    }
+    collectReference(line, refs);
   }
   return refs;
 }
@@ -454,28 +471,42 @@ function isIntrawordUnderscore(text: string, start: number, length: number): boo
   return /[A-Za-z0-9]/.test(before) || /[A-Za-z0-9]/.test(after);
 }
 
-export function parseInline(raw: string, refs?: Map<string, string>): InlineToken[] {
+export function parseInline(raw: string, refs?: Map<string, string>, imageRefs?: Set<string>): InlineToken[] {
   const { masked, restore } = maskEscapes(raw);
-  return parseMasked(masked, restore, refs);
+  return parseMasked(masked, restore, refs, imageRefs);
 }
 
-function parseMasked(masked: string, restore: (value: string) => string, refs?: Map<string, string>): InlineToken[] {
+function parseMasked(masked: string, restore: (value: string) => string, refs?: Map<string, string>, imageRefs?: Set<string>): InlineToken[] {
   const nested = (text: string) => parseMasked(text, restore, refs);
   const href = (value: string) => restore(value.startsWith("<") ? value.slice(1, -1) : value);
+  const imageReference = (value: string) => {
+    const key = restore(value).toLowerCase();
+    imageRefs?.add(key);
+    return refs?.get(key);
+  };
   const tokens: InlineToken[] = [];
   let lastIndex = 0;
   for (const match of masked.matchAll(inlinePattern)) {
-    const [token, linkedAlt, thumbnail, target, bang, label, url] = match;
+    const [token, linkedAlt, thumbnail, thumbnailRef, target, targetRef, bang, label, url, imageAlt, imageRef] = match;
     const start = match.index ?? 0;
     if (start > lastIndex) {
       tokens.push({ type: "text", text: masked.slice(lastIndex, start) });
     }
     if (linkedAlt !== undefined) {
-      tokens.push({ type: "image", alt: linkedAlt, url: href(thumbnail), linkUrl: href(target) });
+      const source = thumbnail === undefined ? imageReference(thumbnailRef || linkedAlt) : href(thumbnail);
+      const linkUrl = target === undefined ? imageReference(targetRef) : href(target);
+      tokens.push(source && linkUrl ? { type: "image", alt: linkedAlt, url: source, linkUrl } : { type: "text", text: token });
     } else if (url !== undefined) {
       tokens.push(bang
         ? { type: "image", alt: label, url: href(url) }
         : { type: "link", text: label, url: href(url), tokens: nested(label) });
+    } else if (imageAlt !== undefined) {
+      // Keep the leading bang with its label while the destination is
+      // incomplete, so an unrelated shortcut link cannot take it over.
+      const next = masked[start + token.length];
+      const partial = imageRef === undefined && (next === "[" || next === "(");
+      const resolved = !partial && imageReference(imageRef || imageAlt);
+      tokens.push(resolved ? { type: "image", alt: imageAlt, url: resolved } : { type: "text", text: token });
     } else if (token.startsWith("**") && token.endsWith("**")) {
       tokens.push({ type: "bold", text: token.slice(2, -2), tokens: nested(token.slice(2, -2)) });
     } else if (token.startsWith("__") && token.endsWith("__")) {
