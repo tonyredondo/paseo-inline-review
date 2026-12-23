@@ -2,7 +2,7 @@ import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { useAgent, usePaseo, type PluginWorkspaceLayout } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { orderReviewComments } from "../shared/review";
-import { retainReviewAgent } from "./review-sync";
+import { readStatus, retainReviewAgent, subscribeReviewSync } from "./review-sync";
 import { getCommentsForAgent, subscribe } from "./review-store";
 import { isSending, sendReview, subscribeSending } from "./review-actions";
 import { useReviewTranslation } from "./translations";
@@ -13,6 +13,13 @@ export function openReview(layout: PluginWorkspaceLayout, agentId: string) {
 
 export function useReviewAgent(agentId: string) {
   useEffect(() => retainReviewAgent(agentId), [agentId]);
+}
+
+// Timeline rows without an active edit need no subscription to read status.
+const noSubscription = () => () => {};
+export function useReviewReadStatus(agentId?: string) {
+  return useSyncExternalStore(agentId ? subscribeReviewSync : noSubscription,
+    () => agentId ? readStatus(agentId) : "ready");
 }
 
 export function useReviewComments(agentId: string) {
@@ -29,11 +36,13 @@ export function useReviewSender(agentId: string) {
   const toast = useToast();
   const t = useReviewTranslation();
   const busy = useSyncExternalStore(subscribeSending, () => isSending(agentId));
+  const status = useReviewReadStatus(agentId);
   const running = useAgent(agentId, agent => agent.status === "running");
   async function send(note = "", behavior: "queue" | "interrupt" = "queue") {
     const result = await sendReview(agentId, (message, options) =>
       paseo.agents.ref(agentId).send(message, options), note, behavior);
     switch (result) {
+      case "stale": toast.error(t("readFailed")); break;
       case "failed": toast.error(t("sendError")); break;
       case "unsaved": toast.error(t("unsaved")); break;
       case "empty": toast.error(t("nothing")); break;
@@ -41,5 +50,5 @@ export function useReviewSender(agentId: string) {
     }
     return result === "sent" || result === "unsaved";
   }
-  return { busy, running, send };
+  return { busy, running, status, send };
 }

@@ -550,3 +550,34 @@ test("a closing subscription cannot turn a committed write into an RPC failure",
   release();
   releaseSecond();
 });
+
+test("file reads and downloads require an absolute path on this daemon", async () => {
+  const server = await importServer("daemon-path");
+  const foreign = process.platform === "win32" ? "/Users/example/notes.md" : "C:/work/notes.md";
+  for (const path of [foreign, "docs/notes.md"]) {
+    for (const mode of ["read", "image"] as const) {
+      const result = await server.openLocalFile({ path, mode });
+      assert.equal(result.ok, false);
+      assert.match(result.error ?? "", /absolute/);
+    }
+    await assert.rejects(server.downloadInfo({ path }), /absolute/);
+  }
+});
+
+test("the polling fallback can request counts without loading unseen agents' text", async () => {
+  process.env.PASEO_HOME = tempRoot();
+  const server = await importServer("counts-without-subscription");
+  const comment = {
+    agentId: "hidden", id: "c", messageId: "m", paragraphText: "body", paragraphIndex: 0,
+    text: "hidden feedback", createdAt: "2026-01-01", status: "pending" as const, revision: 1,
+  };
+  await server.saveCommentDelta({ agentId: "hidden", upserts: [comment], deleted: [] });
+  const initial = await server.syncComments({ agents: [{ agentId: "visible" }] });
+  assert.equal(initial.pending, undefined);
+  const recent = { epoch: initial.epoch, agents: [{ agentId: "visible", revision: initial.buckets[0].revision }] };
+  const polled = await server.syncComments({ ...recent, includePending: true });
+  assert.deepEqual(polled.buckets, []);
+  assert.deepEqual(polled.pending, [{ agentId: "hidden", count: 1 }]);
+  await server.saveCommentDelta({ agentId: "hidden", upserts: [], deleted: [comment.id] });
+  assert.deepEqual((await server.syncComments({ ...recent, includePending: true })).pending, []);
+});

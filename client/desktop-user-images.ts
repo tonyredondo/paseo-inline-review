@@ -35,7 +35,7 @@ export function createDesktopUserImages({ hostId, agentId, load, loadPreview, op
   loadPreview: (input: RpcInput<typeof localImagePreviewRpc>) => Promise<RpcOutput<typeof localImagePreviewRpc>>;
   open(images: UserImageResult["images"], index: number): void;
   border: string; surface: string;
-  labels: { open: string; retry: string; alt: string };
+  labels: { open: string; alt: string };
 }) {
   let root: Node | null = null, timer: ReturnType<typeof setTimeout> | null = null;
   let unsubscribe: (() => void) | undefined;
@@ -75,13 +75,26 @@ export function createDesktopUserImages({ hostId, agentId, load, loadPreview, op
           Object.assign(button.style, { width: "80px", height: "80px", padding: "0", borderRadius: "8px", border: `1px solid ${border}`, background: surface, overflow: "hidden", flexShrink: "0", cursor: "pointer" });
           const preview = node.ownerDocument.createElement("img"); preview.setAttribute("alt", labels.alt);
           Object.assign(preview.style, { width: "100%", height: "100%", objectFit: "cover" }); button.appendChild(preview); rail.appendChild(button);
-          let failed = false;
-          button.addEventListener("click", () => failed ? retryImagePreview(image.path, { maxEdge: 160, quality: 65 }) : open(result.images, index));
+          // A daemon may serve the original even when it cannot resize it.
+          const fallback = node.ownerDocument.createElement("span");
+          fallback.textContent = labels.alt;
+          fallback.style.display = "none";
+          button.style.color = "inherit";
+          button.appendChild(fallback);
+          const options = { maxEdge: 160, quality: 65, variant: hostId };
+          button.addEventListener("click", () => {
+            if (entries.get(node) !== entry || !node.isConnected ||
+                JSON.stringify(readDesktopUserIdentity(node, hostId, agentId)) !== key) return;
+            open(result.images, index);
+            if (fallback.style.display !== "none") retryImagePreview(image.path, options);
+          });
           entry.previews.push(retainImagePreview(image.path, loadPreview, state => {
             if (entries.get(node) !== entry) return;
-            if (state.status === "ready") { failed = false; button.setAttribute("aria-label", labels.open); preview.setAttribute("src", state.dataUri); }
-            if (state.status === "error") { failed = true; button.setAttribute("aria-label", labels.retry); }
-          }, { maxEdge: 160, quality: 65 }));
+            if (state.status !== "ready" && state.status !== "error") return;
+            preview.style.display = state.status === "ready" ? "block" : "none";
+            fallback.style.display = state.status === "ready" ? "none" : "inline";
+            if (state.status === "ready") preview.setAttribute("src", state.dataUri);
+          }, options));
         }
         bubble.insertBefore(rail, bubble.firstChild);
       });

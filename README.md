@@ -29,7 +29,8 @@ each app where you want to use it.
 edit it before sending. Insertion leaves the comments pending. If you send
 the draft yourself, use **Mark all as sent** in the review tab. Editing a
 sent comment reopens it. **Clear** asks for confirmation before deleting
-the agent’s comments and the current note.
+the agent’s comments and the current note. If the list changes while you
+decide, review the updated list and confirm again.
 
 If another device changes or deletes a comment while you edit it, the
 editor keeps your draft. Choose **Save as new** to add it as a separate
@@ -42,6 +43,19 @@ a pending count below the chat, or switch between Paseo’s file viewer and
 the plugin preview for workspace files. Each device has its own settings.
 Paseo controls the reading width under **Appearance → Layout → Content width**.
 
+## Working with several hosts
+
+Install the plugin on each daemon you use. Devices connected to the same
+daemon share its comments and their pending or sent status. Each daemon
+keeps its own store, even when two hosts have projects with the same name.
+The workspace badge counts pending comments on that host. Links such as
+`~/guide.md` open the file in the home directory of the agent’s host.
+
+When a connection drops or another device changes a comment, the plugin
+refreshes the review before you can send it or insert it into a draft.
+If the refresh fails, open **Review** and choose **Retry**. Your edits
+stay in the editor while you wait.
+
 ## Files, images and storage
 
 - Follow a workspace link to open the file at the referenced lines. The
@@ -50,9 +64,10 @@ Paseo controls the reading width under **Appearance → Layout → Content width
   zoom. Opening another line in the same file reuses its tab.
 - Browsers with a file save picker can download local originals up to 1 GiB.
   Transfers use binary chunks with progress and stop if the file changes.
-  The image viewer can generate smaller previews on the daemon without
-  changing the original. Viewer transfers are capped at 3 MiB on compact
-  layouts and 5 MiB on desktop.
+  Viewer transfers are capped at 3 MiB on compact layouts and 5 MiB on
+  desktop. macOS daemons can generate smaller previews without changing
+  the original. On hosts without thumbnail support, you can still open
+  recovered attachments within the viewer limit.
 - User cards keep Paseo’s native attachments when available. The plugin
   also checks the public timeline for missing images. For Codex, it can
   recover an attachment from the corresponding local session on the
@@ -60,9 +75,8 @@ Paseo controls the reading width under **Appearance → Layout → Content width
   unavailable.
 - The daemon stores comments, passage snapshots, statuses and deleted IDs in
   `$PASEO_HOME/plugin-data/inline-review/comments.json`. The default home is
-  `~/.paseo`. Changes sync across connected clients. If comments fail to
-  load, use **Retry** in the review panel. If a save fails, the panel
-  shows a warning and retries automatically. Keep the app open until it clears.
+  `~/.paseo`. If a save fails, the panel shows a warning and retries
+  automatically. Keep the app open until it clears.
   Comments reach the agent only through a message you send.
 
 ## Install

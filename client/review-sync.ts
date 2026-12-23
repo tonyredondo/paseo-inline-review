@@ -13,6 +13,7 @@ let installed: ReturnType<typeof createReviewSync> | undefined;
 
 export function subscribeReviewSync(listener: Listener) {
   listeners.add(listener);
+  if (listeners.size === 1) installed?.refreshBadges();
   return () => { listeners.delete(listener); };
 }
 
@@ -42,13 +43,38 @@ export function registerReviewSync(client: Transport, active: boolean) {
 function createReviewSync(client: Transport, initiallyActive: boolean) {
   const refs = new Map<string, number>();
   const reads = new Map<string, "ready" | "failed">();
+  let generation = 0;
+  let failures = 0;
+  function replaceCounts(counts: { agentId: string; count: number }[]) {
+    pending = new Map(counts.map(({ agentId, count }) => [agentId, count]));
+  }
+  function setCount(agentId: string, count: number) {
+    if (count === pendingCount(agentId)) return false;
+    if (count) pending.set(agentId, count);
+    else pending.delete(agentId);
+    return true;
+  }
   const delta = createCommentDeltaAdapter(input => client.rpc(saveCommentDeltaRpc, input));
   const unregisterPersist = registerPersist(delta.save);
   const sync = createCommentSyncController({
-    sync: input => client.rpc(syncCommentsRpc, input),
+    needsCounts: () => failures > 0 && listeners.size > 0,
+    async sync(input) {
+      const token = generation;
+      const result = await client.rpc(syncCommentsRpc, failures ? { ...input, includePending: true } : input);
+      if (result.pending && token === generation && !sync.live) {
+        replaceCounts(result.pending);
+        for (const listener of listeners) listener();
+      }
+      return result;
+    },
     hydrate(agentId, comments, deleted) {
       delta.seed(agentId, comments, deleted);
       hydrate(agentId, comments, deleted);
+      // A stream snapshot can arrive while a fallback read is in flight.
+      // Once live, only the stream should advance the badge.
+      if (!sync.live && setCount(agentId, comments.filter(item => item.status === "pending").length)) {
+        for (const listener of listeners) listener();
+      }
     },
     onRead(agentId, success) {
       const state = success ? "ready" : "failed";
@@ -64,8 +90,6 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
   let active = initiallyActive;
   let disposed = false;
   let scheduled = false;
-  let generation = 0;
-  let failures = 0;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let handle: PluginSubscriptionHandle | undefined;
 
@@ -96,17 +120,28 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
     };
   }
 
+  function invalidateReads() {
+    reads.clear();
+    for (const agentId of refs.keys()) sync.invalidate(agentId);
+    scheduleRefresh();
+  }
+
   function receive(event: CommentChange) {
     if (event.type === "snapshot") {
-      pending = new Map(event.pending.map(({ agentId, count }) => [agentId, count]));
+      replaceCounts(event.pending);
       failures = 0;
       sync.setLive(true);
       // A new connection can have missed any number of changes.
-      scheduleRefresh();
+      invalidateReads();
     } else {
-      if (event.count) pending.set(event.agentId, event.count);
-      else pending.delete(event.agentId);
-      if (refs.has(event.agentId) && !hasPendingSaves(event.agentId)) scheduleRefresh();
+      setCount(event.agentId, event.count);
+      if (refs.has(event.agentId)) {
+        // The count alone cannot identify edits or deletions. Don't let
+        // a slow or failed refresh make the old text sendable again.
+        reads.delete(event.agentId);
+        sync.invalidate(event.agentId);
+        if (!hasPendingSaves(event.agentId)) scheduleRefresh();
+      }
     }
     for (const listener of listeners) listener();
   }
@@ -125,9 +160,14 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
     const token = ++generation;
     function closed() {
       if (token !== generation) return;
+      const wasLive = sync.live;
       disconnect();
       // Keep using the revision-aware fallback until a fresh snapshot arrives.
       retry = setTimeout(connect, Math.min(30_000, 1000 * 2 ** failures++));
+      if (wasLive) {
+        invalidateReads();
+        for (const listener of listeners) listener();
+      } else if (failures === 1) scheduleRefresh();
     }
     try {
       const next = client.subscribe(commentChanges, {}, event => {
@@ -148,12 +188,20 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
     retain,
     reads,
     refresh: sync.refresh,
+    refreshBadges() {
+      // Another host can own every open chat while this sidebar is visible.
+      if (!refs.size && failures) scheduleRefresh();
+    },
     setActive(next: boolean) {
       if (next === active || disposed) return;
       active = next;
       sync.setActive(active);
       if (active) connect();
-      else disconnect();
+      else {
+        disconnect();
+        reads.clear();
+        for (const listener of listeners) listener();
+      }
     },
     async dispose() {
       if (disposed) return;

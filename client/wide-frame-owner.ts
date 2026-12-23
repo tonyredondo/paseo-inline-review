@@ -58,21 +58,11 @@ export function selectVisibleWideFrameOwner(
   _currentOwnerId: number | symbol | null,
   selectedHostId?: string | null,
 ): number | symbol | null {
-  if (selectedHostId) {
-    for (let index = owners.length - 1; index >= 0; index -= 1) {
-      const owner = owners[index];
-      if (
-        owner.hostId === selectedHostId
-        && owner.root
-        && owner.root.clientWidth > 0
-        && owner.root.clientHeight > 0
-      ) {
-        return owner.id;
-      }
-    }
-  }
   for (let index = owners.length - 1; index >= 0; index -= 1) {
     const owner = owners[index];
+    // A connected root may have been reused before this daemon's plugin
+    // mounted. Leave it unclaimed until the selected installation is ready.
+    if (selectedHostId && owner.hostId !== selectedHostId) continue;
     if (owner.root && owner.root.clientWidth > 0 && owner.root.clientHeight > 0) {
       return owner.id;
     }
@@ -81,8 +71,10 @@ export function selectVisibleWideFrameOwner(
 }
 
 function selectedHostId(host: WideFrameOwnerHost): string | null {
-  const match = host.location?.href?.match(/\/h\/([^/]+)(?:\/|$)/);
-  return match?.[1] ?? null;
+  const match = host.location?.href?.match(/^[^?#]*?\/h\/([^/?#]+)/);
+  if (!match) return null;
+  try { return decodeURIComponent(match[1]); }
+  catch { return match[1]; }
 }
 
 function reconcileWideFrameOwners(

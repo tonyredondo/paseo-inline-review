@@ -21,7 +21,7 @@ import {
   clearAgent,
   hasSaveError,
   subscribePersistence,
-  markAgentCommentsSent,
+  markCommentsSent,
   persistAgentNow,
   removeComment,
   setCommentStatus,
@@ -33,8 +33,8 @@ import { CommentInput } from "./comment-input";
 import { openFileTab } from "./file-tabs";
 import { preferences } from "./preferences";
 import { useReviewComments, useReviewSender } from "./use-review";
-import { readStatus, retryRead, subscribeReviewSync } from "./review-sync";
-import { composeReview } from "./review-actions";
+import { readStatus, retryRead } from "./review-sync";
+import { insertReview } from "./review-actions";
 import { targetLabel, useReviewTranslation } from "./translations";
 import { FileCodeBlock, MarkdownText } from "./markdown";
 import { FullImage } from "./image-gallery";
@@ -118,11 +118,9 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
   const canPreviewMarkdown = state.kind === "text" && isMarkdownPath(target.path);
   const markdownRoot = useMemo(() => {
     const normalized = target.path.replace(/\\/g, "/");
-    const slash = normalized.lastIndexOf("/");
-    if (slash < 0) return null;
-    if (slash === 0) return "/";
-    const parent = normalized.slice(0, slash);
-    return parent.startsWith("/") || /^[A-Za-z]:\//.test(parent) ? parent : null;
+    // Keep the slash in volume roots such as C:/ and let the classifier
+    // validate the directory, including homes resolved by the daemon.
+    return normalized.slice(0, normalized.lastIndexOf("/") + 1);
   }, [target.path]);
   const resolveMarkdownLink = useCallback(
     (href: string): LocalFileTarget | null =>
@@ -312,19 +310,24 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout }: PluginA
   const toast = useToast();
   const t = useReviewTranslation();
   const { comments, pending } = useReviewComments(agentId);
-  const { busy, running, send } = useReviewSender(agentId);
-  const status = useSyncExternalStore(subscribeReviewSync, () => readStatus(agentId));
+  const { busy, running, status, send } = useReviewSender(agentId);
   const saveFailed = useSyncExternalStore(subscribePersistence, () => hasSaveError(agentId));
   const [composer] = useComposers({ agentId });
   const [note, setNote] = useTabState(tab, noteSchema, "");
   const [editing, setEdit] = useState<{ original: ReviewComment; text: string } | null>(null);
-  const [confirmClear, setConfirmClear] = useState(false);
+  const [confirmClear, setConfirmClear] = useState<ReviewComment[] | null>(null);
+  useEffect(() => {
+    if (confirmClear && confirmClear !== comments) {
+      setConfirmClear(null);
+      toast.show(t("clearChanged"));
+    }
+  }, [comments, confirmClear, toast, t]);
   const conflict = editing ? editConflict(editing.original) : false;
   // Keep the draft and its editor mounted even when the daemon removes the source.
   const cards = editing && !comments.some(comment => comment.id === editing.original.id)
     ? [...comments, editing.original] : comments;
   const hasContent = pending.length > 0 || note.trim().length > 0;
-  const canSend = hasContent && !busy && !editing && !confirmClear && status !== "loading";
+  const canSend = hasContent && !busy && !editing && !confirmClear && status === "ready";
   const title = pending.length ? `${t("review")} (${pending.length})` : t("title");
   const { setTitle, setModified } = tab;
   const dirty = Boolean((editing && editing.text !== editing.original.text) || note.trim());
@@ -336,6 +339,8 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout }: PluginA
   const button = { color: readableInk(colors.accent, colors.surface1), fontSize: fontSize?.base ?? 14 };
   const danger = { ...button, color: readableInk(colors.statusDanger, colors.surface1) };
   const action = { minHeight: layout.compact ? 40 : 28, justifyContent: "center" } as const;
+  const stale = status !== "ready";
+  const changeAction = { ...action, opacity: stale ? 0.5 : 1 };
   const row = { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 } as const;
   const input = {
     color: colors.foreground, fontSize: fontSize?.content ?? 14,
@@ -344,7 +349,7 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout }: PluginA
   } as const;
 
   function saveEdit() {
-    if (!editing?.text.trim()) return;
+    if (!editing?.text.trim() || readStatus(agentId) !== "ready") return;
     if (saveCommentEdit(editing.original, editing.text, conflict)) setEdit(null);
   }
 
@@ -355,12 +360,9 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout }: PluginA
 
   async function insert() {
     if (!composer || !canSend) return;
-    const message = composeReview(pending, note);
     try {
-      const end = composer.prompt.length;
-      await composer.focus({ selection: { start: end, end } });
-      composer.insertText((end ? "\n\n" : "") + message);
-      toast.show(t("inserted"));
+      if (await insertReview(agentId, composer, note)) toast.show(t("inserted"));
+      else toast.show(t("insertChanged"));
     } catch {
       toast.error(t("insertFailed"));
     }
@@ -383,15 +385,16 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout }: PluginA
         {!confirmClear && !editing && !busy && (
           <View style={row}>
             {pending.length > 0 && (
-              <Pressable accessibilityRole="button" style={action} hitSlop={6} onPress={() => {
-                markAgentCommentsSent(agentId);
+              <Pressable accessibilityRole="button" disabled={stale} style={changeAction} hitSlop={6} onPress={() => {
+                if (readStatus(agentId) !== "ready") return;
+                markCommentsSent(pending);
                 saveStatus(true);
               }}>
                 <Text style={button}>{t("markAll")}</Text>
               </Pressable>
             )}
             {(comments.length > 0 || Boolean(note)) && (
-              <Pressable accessibilityRole="button" style={action} hitSlop={6} onPress={() => setConfirmClear(true)}>
+              <Pressable accessibilityRole="button" disabled={stale} style={changeAction} hitSlop={6} onPress={() => setConfirmClear(comments)}>
                 <Text style={danger}>{t("clear")}</Text>
               </Pressable>
             )}
@@ -410,13 +413,18 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout }: PluginA
       {confirmClear && (
         <View style={row}>
           <Text style={{ ...muted, flexShrink: 1 }}>{t("confirmClear")}</Text>
-          <Pressable accessibilityRole="button" style={action} hitSlop={6} onPress={() => setConfirmClear(false)}>
+          <Pressable accessibilityRole="button" style={action} hitSlop={6} onPress={() => setConfirmClear(null)}>
             <Text style={button}>{t("cancel")}</Text>
           </Pressable>
-          <Pressable accessibilityRole="button" style={action} hitSlop={6} onPress={() => {
-            clearAgent(agentId);
+          <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale} onPress={() => {
+            if (readStatus(agentId) !== "ready") return;
+            if (!clearAgent(agentId, confirmClear)) {
+              setConfirmClear(null);
+              toast.show(t("clearChanged"));
+              return;
+            }
             setNote("");
-            setConfirmClear(false);
+            setConfirmClear(null);
             saveStatus();
           }}>
             <Text style={danger}>{t("deleteAll")}</Text>
@@ -462,8 +470,8 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout }: PluginA
                   style={input}
                 />
                 <View style={row}>
-                  <Pressable accessibilityRole="button" accessibilityLabel={t(conflict ? "saveAsNew" : "saveComment")} style={action} hitSlop={6}
-                    disabled={!editing.text.trim()} onPress={saveEdit}>
+                  <Pressable accessibilityRole="button" accessibilityLabel={t(conflict ? "saveAsNew" : "saveComment")} style={changeAction} hitSlop={6}
+                    disabled={stale || !editing.text.trim()} onPress={saveEdit}>
                     <Text style={button}>{t(conflict ? "saveAsNew" : "save")}</Text>
                   </Pressable>
                   <Shortcut action="save-comment" />
@@ -481,14 +489,16 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout }: PluginA
                       <Text style={button}>{t("edit")}</Text>
                     </Pressable>
                     {comment.status === "sent" ? (
-                      <Pressable accessibilityRole="button" style={action} hitSlop={6} onPress={() => {
+                      <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale} onPress={() => {
+                        if (readStatus(agentId) !== "ready") return;
                         setCommentStatus(comment, "pending");
                         saveStatus();
                       }}>
                         <Text style={button}>{t("reopen")}</Text>
                       </Pressable>
                     ) : (
-                      <Pressable accessibilityRole="button" style={action} hitSlop={6} onPress={() => removeComment(comment)}>
+                      <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale}
+                        onPress={() => { if (readStatus(agentId) === "ready") removeComment(comment); }}>
                         <Text style={danger}>{t("delete")}</Text>
                       </Pressable>
                     )}
@@ -506,7 +516,8 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout }: PluginA
             editable={!busy} multiline style={input} />
           <View style={{ ...row, justifyContent: "flex-end" }}>
             {composer && hasContent && (
-              <Pressable accessibilityRole="button" style={action} hitSlop={6} disabled={!canSend} onPress={insert}>
+              <Pressable accessibilityRole="button" style={{ ...action, opacity: canSend ? 1 : 0.5 }}
+                hitSlop={6} disabled={!canSend} onPress={insert}>
                 <Text style={button}>{t("insert")}</Text>
               </Pressable>
             )}

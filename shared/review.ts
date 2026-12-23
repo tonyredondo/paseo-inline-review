@@ -305,6 +305,8 @@ export const syncCommentsRpc = defineRpc({
   name: "review.sync-comments",
   input: z.object({
     epoch: z.string().optional(),
+    /** Piggyback badge counts only while the live subscription is unavailable. */
+    includePending: z.boolean().optional(),
     agents: z.array(z.object({
       agentId: z.string(),
       revision: z.number().int().nonnegative().optional(),
@@ -313,6 +315,7 @@ export const syncCommentsRpc = defineRpc({
   output: z.object({
     epoch: z.string(),
     buckets: z.array(commentSyncBucketSchema),
+    pending: z.array(pendingCount).optional(),
   }),
 });
 
@@ -457,9 +460,8 @@ export const userImagesRpc = defineRpc({
 export type UserImageResult = z.output<typeof userImagesRpc.output>;
 
 /**
- * Newer clients may attach host-owned media metadata to a user timeline item
- * before the public transformer type learns about it. Keep those rows native:
- * replacing one would discard images, attachment actions, and their viewer.
+ * The timeline projection can omit attachments. When it includes them,
+ * leave their images, actions and viewer on the host's native row.
  */
 export function userMessageHasHostAttachments(item: unknown): boolean {
   if (item === null || typeof item !== "object") return false;

@@ -738,7 +738,7 @@ export function classifyLocalFileLink(
   // A URL scheme is not a workspace path, even if it ends in a known extension.
   if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(path) || !hasKnownFileExtension(path)) return null;
   const root = options.workspaceRoot?.trim().replace(/\\/g, "/");
-  if (!root || (!root.startsWith("/") && !/^[A-Za-z]:\//.test(root))) return null;
+  if (!root || (!root.startsWith("/") && !/^[A-Za-z]:\//.test(root) && !isHomeRelative(root))) return null;
   const normalizedRoot = root.replace(/\/+$/, "");
   const normalizedPath = path.replace(/\\/g, "/").replace(/^\.\//, "");
   return { path: `${normalizedRoot}/${normalizedPath}`, lineStart, lineEnd };

@@ -303,3 +303,64 @@ test("an invalidation during the last microtask of a live refresh cannot be stra
     assert.equal(controller.diagnostics().inFlight, false);
   } finally { controller.stop(); }
 });
+
+for (const transition of ["remount", "resume", "save"] as const) {
+  test(`a read started before ${transition} cannot publish stale comments or read status`, async () => {
+    let finish!: () => void;
+    const delayed = new Promise<void>(resolve => { finish = resolve; });
+    const hydrated: string[] = [];
+    const read: boolean[] = [];
+    let calls = 0;
+    const sync = createCommentSyncController<string>({
+      async sync() {
+        if (++calls === 1) await delayed;
+        return { epoch: "live", buckets: [
+          { agentId: "a", revision: calls, comments: [calls === 1 ? "stale" : "fresh"], deleted: [] },
+        ] };
+      },
+      hasPendingSaves: () => false,
+      hydrate(_agentId, comments) { hydrated.push(...comments); },
+      onRead(_agentId, success) { read.push(success); },
+    });
+    sync.addAgent("a");
+    const result = sync.refresh();
+    if (transition === "remount") {
+      sync.removeAgent("a");
+      sync.addAgent("a");
+      void sync.refresh();
+    } else if (transition === "resume") {
+      sync.setActive(false);
+      sync.setActive(true);
+    } else {
+      sync.notifySaveSettled("a");
+    }
+    finish();
+    await result;
+    sync.stop();
+    assert.equal(calls, 2);
+    assert.deepEqual(hydrated, ["fresh"]);
+    assert.deepEqual(read, [true]);
+  });
+}
+
+test("a late failure from a closed conversation leaves the new one loading", async () => {
+  let fail!: (e: Error) => void;
+  const delayed = new Promise<never>((_, reject) => { fail = reject; });
+  const read: boolean[] = [];
+  let calls = 0;
+  const sync = createCommentSyncController({
+    async sync() { return ++calls === 1 ? delayed : { epoch: "live", buckets: [] }; },
+    hasPendingSaves: () => false,
+    hydrate() {},
+    onRead(_agentId, success) { read.push(success); },
+  });
+  sync.addAgent("a");
+  const result = sync.refresh();
+  sync.removeAgent("a");
+  sync.addAgent("a");
+  void sync.refresh();
+  fail(new Error("previous connection closed"));
+  await result;
+  sync.stop();
+  assert.deepEqual(read, [true]);
+});

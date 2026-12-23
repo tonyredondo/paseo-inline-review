@@ -800,6 +800,15 @@ test("local file classifier resolves links in documents at a volume root", () =>
   assert.equal(classifyLocalFileLink("guide.md", { workspaceRoot: "C:/" })?.path, "C:/guide.md");
 });
 
+test("links in home-relative previews stay relative to the daemon's home", () => {
+  for (const workspaceRoot of ["~/manual/", "~\\manual\\"]) {
+    const link = classifyLocalFileLink("./notes.md#L1-L2", { workspaceRoot });
+    assert.deepEqual(link, { path: "~/manual/notes.md", lineStart: 1, lineEnd: 2 });
+  }
+  assert.equal(classifyLocalFileLink("logo.png", { workspaceRoot: "~/" })?.path, "~/logo.png");
+  assert.equal(classifyLocalFileLink("notes.md", { workspaceRoot: "~other/" }), null);
+});
+
 test("local file classifier: file:// urls with and without line fragments", () => {
   const plain = classifyLocalFileLink("file:///Users/tony/x/main.go");
   assert.ok(plain && plain.path === "/Users/tony/x/main.go");

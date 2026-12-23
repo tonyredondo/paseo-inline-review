@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { test } from "node:test";
-import type { PluginClientContext, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
+import { runInThisContext } from "node:vm";
+import { build } from "esbuild";
+import type { PluginClientContext, PluginSubscribeOptions, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
 import { type CommentChange } from "../shared/review.ts";
 import { pendingCount, readStatus, registerReviewSync, retainReviewAgent, retryRead, subscribeReviewSync } from "../client/review-sync.ts";
-import { addComment, getComments, persistAgentNow, registerPersist, updateComment } from "../client/review-store.ts";
-import { sendReview } from "../client/review-actions.ts";
+import { addComment, getComments, persistAgentNow, updateComment } from "../client/review-store.ts";
+import { insertReview, sendReview } from "../client/review-actions.ts";
 
 function add(agentId: string) {
   return addComment({
@@ -15,10 +18,12 @@ function add(agentId: string) {
 function fakeClient() {
   const calls: string[][] = [];
   const events: ((event: CommentChange) => void)[] = [];
+  const closes: (() => void)[] = [];
   let releases = 0;
   const client = {
-    subscribe(_contract: unknown, _input: unknown, callback: (event: CommentChange) => void) {
+    subscribe(_contract: unknown, _input: unknown, callback: (event: CommentChange) => void, options?: PluginSubscribeOptions) {
       events.push(callback);
+      closes.push(() => options?.onClosed?.({}));
       const release = () => { releases++; };
       return Object.assign(release, { ready: Promise.resolve(), async release() { release(); } }) as PluginSubscriptionHandle;
     },
@@ -28,10 +33,69 @@ function fakeClient() {
       return { epoch: "live", buckets: [] };
     },
   } as unknown as PluginClientContext;
-  return { client, calls, events, releases: () => releases };
+  return { client, calls, events, closes, releases: () => releases };
 }
 
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+
+test("two installations in one window isolate identical IDs, sends, badges and teardown", async () => {
+  // Paseo evaluates one copy per host. Share the JS realm and SDK just as the app does.
+  const bundle = await build({
+    stdin: {
+      contents: `export { registerReviewSync, pendingCount } from "./client/review-sync";
+        export { sendReview } from "./client/review-actions";`,
+      resolveDir: process.cwd(),
+    },
+    bundle: true, write: false, format: "cjs", platform: "node", packages: "external",
+  });
+  const load = runInThisContext(`(require, module = {}) => {
+    ${bundle.outputFiles[0].text}
+    return module.exports;
+  }`) as (require: NodeJS.Require) => {
+    registerReviewSync: typeof registerReviewSync;
+    pendingCount: typeof pendingCount;
+    sendReview: typeof sendReview;
+  };
+  const agentId = "shared-agent";
+  function install(host: string) {
+    const api = load(createRequire(import.meta.url));
+    const { client, events } = fakeClient();
+    const row = {
+      agentId, id: "shared-comment", messageId: "shared-message", paragraphText: "body",
+      paragraphIndex: 0, text: host, status: "pending", createdAt: "2026-01-01",
+    };
+    const writes: unknown[] = [];
+    client.rpc = (async (rpc: { name: string }, input: unknown) => {
+      if (rpc.name === "review.sync-comments") {
+        return { epoch: host, buckets: [{ agentId, revision: 1, comments: [row], deleted: [] }] };
+      }
+      writes.push(input);
+      return { ok: true };
+    }) as PluginClientContext["rpc"];
+    const sync = api.registerReviewSync(client, true);
+    sync.retain(agentId);
+    events[0]({ type: "snapshot", pending: [{ agentId, count: 1 }] });
+    return { api, sync, writes, change: events[0] };
+  }
+  const a = install("Alpha"), b = install("Bravo");
+  try {
+    await flush();
+    assert.equal(await a.api.sendReview(agentId, async text => {
+      assert.match(text, /Alpha/);
+      assert.doesNotMatch(text, /Bravo/);
+    }), "sent");
+    assert.equal(a.writes.length, 1);
+    assert.equal(b.writes.length, 0);
+    await a.sync.dispose();
+    a.change({ type: "changed", agentId, count: 0 });
+    assert.equal(b.api.pendingCount(agentId), 1);
+    assert.equal(await b.api.sendReview(agentId, async text => {
+      assert.match(text, /Bravo/);
+      assert.doesNotMatch(text, /Alpha/);
+    }), "sent");
+    assert.equal(b.writes.length, 1);
+  } finally { await Promise.all([a.sync.dispose(), b.sync.dispose()]); }
+});
 
 test("mounted surfaces share one live stream and only open conversations fetch comments", async () => {
   const { client, calls, events, releases } = fakeClient();
@@ -89,8 +153,10 @@ test("unmounting an agent does not clear comments or send a deletion", async () 
 });
 
 test("a pill and a panel cannot send twice or mark a concurrent edit sent", async () => {
-  const unregister = registerPersist(async () => {});
+  const sync = registerReviewSync(fakeClient().client, true);
   try {
+    sync.retain("send");
+    await flush();
     const original = add("send");
     let finish!: () => void;
     const first = sendReview("send", async (message, options) => {
@@ -111,21 +177,30 @@ test("a pill and a panel cannot send twice or mark a concurrent edit sent", asyn
     }, "", "interrupt"), "sent");
     assert.equal(await sendReview("send", async () => assert.fail()), "empty");
   } finally {
-    await unregister();
+    await sync.dispose();
   }
 });
 
 test("a sent review with a failed save is not offered for immediate redelivery", async () => {
   let first = true;
-  const unregister = registerPersist(async () => {
-    if (first) { first = false; throw new Error("offline"); }
-  });
+  const { client } = fakeClient();
+  const rpc = client.rpc;
+  client.rpc = (contract, input) => {
+    if (first && contract.name === "review.save-comment-delta") {
+      first = false;
+      return Promise.reject(new Error("offline"));
+    }
+    return rpc(contract, input);
+  };
+  const sync = registerReviewSync(client, true);
   try {
+    sync.retain("unsaved");
+    await flush();
     add("unsaved");
     assert.equal(await sendReview("unsaved", async () => {}), "unsaved");
     assert.equal(await sendReview("unsaved", async () => assert.fail()), "empty");
   } finally {
-    await unregister();
+    await sync.dispose();
   }
 });
 
@@ -152,4 +227,206 @@ test("an unreadable comment store has a retryable state distinct from an empty r
     off();
     await sync.dispose();
   }
+});
+
+test("a failed subscription still updates workspace badges from visible agents' revision reads", async () => {
+  const { client } = fakeClient();
+  const agentId = "polled";
+  const comment = {
+    id: "c", agentId, messageId: "m", paragraphText: "body", paragraphIndex: 0,
+    text: "pending feedback", createdAt: "2026-01-01", status: "pending" as const,
+  };
+  let sent = false;
+  client.subscribe = () => { throw new Error("no stream"); };
+  client.rpc = (async () => ({
+    epoch: "live", buckets: [{
+      agentId, revision: sent ? 2 : 1,
+      comments: [sent ? { ...comment, status: "sent", revision: 2 } : comment], deleted: [],
+    }],
+  })) as PluginClientContext["rpc"];
+  const sync = registerReviewSync(client, true);
+  const counts: number[] = [];
+  const off = subscribeReviewSync(() => counts.push(pendingCount(agentId)));
+  try {
+    sync.retain(agentId);
+    await flush();
+    assert.equal(readStatus(agentId), "ready");
+    assert.equal(pendingCount(agentId), 1);
+    sent = true;
+    await sync.refresh();
+    assert.equal(pendingCount(agentId), 0);
+    assert.deepEqual([...new Set(counts)], [1, 0], "the badge rerenders even if read status stays ready");
+  } finally {
+    off();
+    await sync.dispose();
+  }
+});
+
+test("a late fallback read never rolls back the newer badge from a reconnected stream", async () => {
+  const { client, events } = fakeClient();
+  let resolve!: () => void;
+  const waiting = new Promise<void>(done => { resolve = done; });
+  const agentId = "reconnected";
+  client.rpc = (async () => {
+    await waiting;
+    return { epoch: "live", buckets: [{ agentId, revision: 1, comments: [], deleted: [] }] };
+  }) as PluginClientContext["rpc"];
+  const sync = registerReviewSync(client, true);
+  try {
+    sync.retain(agentId);
+    await flush();
+    events[0]({ type: "snapshot", pending: [{ agentId, count: 2 }] });
+    resolve();
+    await flush();
+    assert.equal(pendingCount(agentId), 2);
+  } finally {
+    await sync.dispose();
+  }
+});
+
+test("a remote invalidation blocks stale sends through a slow read, failure and retry", async () => {
+  const agentId = "slow-fleet-client";
+  const comment = {
+    agentId, messageId: "m", id: "c", paragraphIndex: 0, paragraphText: "body",
+    text: "removed at another client", status: "pending" as const, createdAt: "2026-01-01",
+  };
+  const { client, events } = fakeClient();
+  let rev = 1;
+  let finish!: () => void;
+  const delayed = new Promise<void>(resolve => { finish = resolve; });
+  client.rpc = (async (rpc: { name: string }) => {
+    if (rpc.name !== "review.sync-comments") return { ok: true };
+    if (rev === 2) {
+      await delayed;
+      throw new Error("temporary disconnect");
+    }
+    return { epoch: "live", buckets: [{
+      agentId, revision: rev,
+      comments: rev === 1 ? [comment] : [], deleted: rev === 1 ? [] : [comment.id],
+    }] };
+  }) as PluginClientContext["rpc"];
+  const sync = registerReviewSync(client, true);
+  const sent: string[] = [];
+  const send = async (message: string) => { sent.push(message); };
+  try {
+    sync.retain(agentId);
+    events[0]({ type: "snapshot", pending: [{ agentId, count: 1 }] });
+    await flush();
+    assert.equal(readStatus(agentId), "ready");
+    rev = 2;
+    events[0]({ type: "changed", agentId, count: 0 });
+    assert.equal(pendingCount(agentId), 0);
+    assert.equal(await sendReview(agentId, send), "stale");
+    assert.equal(readStatus(agentId), "loading");
+    finish();
+    await flush();
+    assert.equal(readStatus(agentId), "failed");
+    assert.equal(await sendReview(agentId, send), "stale");
+    rev = 3;
+    await retryRead();
+    assert.equal(readStatus(agentId), "ready");
+    assert.equal(await sendReview(agentId, send), "empty");
+    assert.deepEqual(sent, []);
+  } finally {
+    finish();
+    await sync.dispose();
+  }
+});
+
+test("a broken subscription refreshes hidden badges without requesting their comments", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { client, events, closes } = fakeClient();
+  const inputs: { includePending?: boolean; agents: { agentId: string }[] }[] = [];
+  client.rpc = (async (_contract: unknown, input: typeof inputs[number]) => {
+    inputs.push(input);
+    return {
+      epoch: "live", buckets: [],
+      ...(input.includePending ? { pending: [{ agentId: "hidden", count: 3 }] } : {}),
+    };
+  }) as PluginClientContext["rpc"];
+  const sync = registerReviewSync(client, true);
+  try {
+    sync.retain("visible");
+    events[0]({ type: "snapshot", pending: [{ agentId: "hidden", count: 1 }] });
+    await flush();
+    assert.equal(pendingCount("hidden"), 1);
+    assert.equal(inputs[0].includePending, undefined);
+    closes[0]();
+    assert.equal(readStatus("visible"), "loading");
+    assert.equal(await sendReview("visible", async () => assert.fail(), "note"), "stale");
+    await flush();
+    assert.equal(readStatus("visible"), "ready");
+    assert.deepEqual(inputs[1].agents.map(item => item.agentId), ["visible"]);
+    assert.equal(inputs[1].includePending, true);
+    assert.equal(pendingCount("hidden"), 3);
+    t.mock.timers.tick(1000);
+    events[1]({ type: "snapshot", pending: [] });
+    await flush();
+    assert.equal(pendingCount("hidden"), 0);
+    assert.equal(inputs.length, 3);
+    assert.equal(inputs[2].includePending, undefined);
+  } finally { await sync.dispose(); }
+});
+
+test("a host with only a sidebar badge keeps its count current after losing the stream", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { client, events, closes } = fakeClient();
+  const inputs: unknown[] = [];
+  client.rpc = (async (_contract: unknown, input: unknown) => {
+    inputs.push(input);
+    return { epoch: "live", buckets: [], pending: [{ agentId: "sidebar", count: 4 }] };
+  }) as PluginClientContext["rpc"];
+  const sync = registerReviewSync(client, true);
+  const off = subscribeReviewSync(() => {});
+  try {
+    events[0]({ type: "snapshot", pending: [{ agentId: "sidebar", count: 1 }] });
+    await flush();
+    assert.deepEqual(inputs, []);
+    closes[0]();
+    await flush();
+    assert.deepEqual(inputs, [{ agents: [], epoch: undefined, includePending: true }]);
+    assert.equal(pendingCount("sidebar"), 4);
+    off();
+    t.mock.timers.tick(70_000);
+    await flush();
+    assert.equal(inputs.length, 1, "no polling without a mounted surface");
+  } finally { off(); await sync.dispose(); }
+});
+
+test("composer focus cannot append stale feedback or overwrite a changed prompt", async () => {
+  const { client, events } = fakeClient();
+  const agentId = "delayed-focus";
+  const sync = registerReviewSync(client, true);
+  let release!: () => void;
+  const composer = {
+    prompt: "Keep this",
+    focus: () => new Promise<void>(resolve => { release = resolve; }),
+    insertText: (text: string) => { composer.prompt += text; },
+  };
+  try {
+    sync.retain(agentId);
+    await flush();
+    const comment = add(agentId);
+    await persistAgentNow(agentId);
+    await flush();
+    const invalidated = insertReview(agentId, composer, "Note");
+    events[0]({ type: "changed", agentId, count: 0 });
+    release();
+    assert.equal(await invalidated, false);
+    await flush();
+    const changed = insertReview(agentId, composer, "Note");
+    updateComment(comment, "Latest feedback");
+    release();
+    assert.equal(await changed, false);
+    assert.equal(composer.prompt, "Keep this");
+    const typed = insertReview(agentId, composer, "Note");
+    composer.prompt += " draft";
+    release();
+    assert.equal(await typed, false);
+    const latest = insertReview(agentId, composer, "Note");
+    release();
+    assert.equal(await latest, true);
+    assert.match(composer.prompt, /^Keep this draft\n\nNote\n\nReview:/);
+    assert.match(composer.prompt, /Latest feedback/);
+  } finally { await sync.dispose(); }
 });

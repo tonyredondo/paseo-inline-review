@@ -27,6 +27,7 @@ export function createCommentSyncController<Comment>({
   hydrate,
   hasPendingSaves,
   onRead,
+  needsCounts,
   intervalMs = 15_000,
   random = Math.random,
   schedule = (callback, delay) => setTimeout(callback, delay),
@@ -36,13 +37,15 @@ export function createCommentSyncController<Comment>({
   hydrate(agentId: string, comments: Comment[], deleted: string[]): void;
   hasPendingSaves(agentId: string): boolean;
   onRead?(agentId: string, success: boolean): void;
+  needsCounts?(): boolean;
   intervalMs?: number;
   random?: () => number;
   schedule?: (callback: () => void, delayMs: number) => Timer;
   cancel?: (timer: Timer) => void;
 }) {
-  const agents = new Set<string>();
-  const revisions = new Map<string, number>();
+  // Only one batch can be in flight. A remount, a newer save or a pause
+  // withdraws that batch's right to update the affected conversations.
+  const agents = new Map<string, { revision?: number; reading: boolean }>();
   let epoch: string | undefined;
   let timer: Timer | null = null;
   let inFlight: Promise<void> | null = null;
@@ -53,6 +56,10 @@ export function createCommentSyncController<Comment>({
   let stopped = false;
   let failures = 0;
   let unchangedStreak = 0;
+
+  function hasWork() {
+    return agents.size > 0 || (!live && needsCounts?.());
+  }
 
   function clearTimer(): void {
     if (timer === null) return;
@@ -70,7 +77,7 @@ export function createCommentSyncController<Comment>({
 
   function scheduleNext(): void {
     clearTimer();
-    if (!started || stopped || !active || agents.size === 0) return;
+    if (!started || stopped || !active || !hasWork()) return;
     if (live && failures === 0) return;
     timer = schedule(() => {
       timer = null;
@@ -79,34 +86,41 @@ export function createCommentSyncController<Comment>({
   }
 
   async function syncOnce(): Promise<boolean> {
-    const requested = [...agents].sort().map((agentId) => ({
-      agentId,
-      revision: revisions.get(agentId),
-    }));
-    if (requested.length === 0) return false;
+    if (!hasWork()) return false;
+    const requested = [...agents.keys()].sort().map(agentId => {
+      const state = agents.get(agentId)!;
+      state.reading = true;
+      return { agentId, revision: state.revision };
+    });
     let result: CommentSyncResult<Comment>;
     try {
       result = await sync({ epoch, agents: requested });
     } catch (error) {
-      for (const { agentId } of requested) if (agents.has(agentId)) onRead?.(agentId, false);
+      for (const { agentId } of requested) if (agents.get(agentId)?.reading) onRead?.(agentId, false);
       throw error;
     }
+    if (stopped || !active) return false;
     if (result.epoch !== epoch) {
       epoch = result.epoch;
-      revisions.clear();
+      for (const state of agents.values()) state.revision = undefined;
     }
     for (const bucket of result.buckets) {
-      if (!agents.has(bucket.agentId) || hasPendingSaves(bucket.agentId)) continue;
+      const state = agents.get(bucket.agentId);
+      if (!state?.reading) continue;
+      if (hasPendingSaves(bucket.agentId)) {
+        state.reading = false;
+        continue;
+      }
       hydrate(bucket.agentId, bucket.comments, bucket.deleted);
-      revisions.set(bucket.agentId, bucket.revision);
+      state.revision = bucket.revision;
     }
     // Even an unchanged revision proves that the daemon could read the store.
-    for (const { agentId } of requested) if (agents.has(agentId)) onRead?.(agentId, true);
+    for (const { agentId } of requested) if (agents.get(agentId)?.reading) onRead?.(agentId, true);
     return result.buckets.length > 0;
   }
 
   function refresh(): Promise<void> {
-    if (stopped || !active || agents.size === 0) return Promise.resolve();
+    if (stopped || !active || !hasWork()) return Promise.resolve();
     clearTimer();
     if (inFlight) {
       queued = true;
@@ -135,12 +149,11 @@ export function createCommentSyncController<Comment>({
 
   return {
     addAgent(agentId: string): void {
-      if (!stopped) agents.add(agentId);
+      if (!stopped && !agents.has(agentId)) agents.set(agentId, { reading: false });
     },
     removeAgent(agentId: string): void {
       agents.delete(agentId);
-      revisions.delete(agentId);
-      if (agents.size === 0) clearTimer();
+      if (!hasWork()) clearTimer();
     },
     start(): void {
       if (started || stopped) return;
@@ -148,6 +161,11 @@ export function createCommentSyncController<Comment>({
       scheduleNext();
     },
     refresh,
+    get live() { return live; },
+    invalidate(agentId: string): void {
+      const state = agents.get(agentId);
+      if (state) state.reading = false;
+    },
     setLive(next: boolean): void {
       if (live === next || stopped) return;
       live = next;
@@ -157,6 +175,7 @@ export function createCommentSyncController<Comment>({
       if (active === next || stopped) return;
       active = next;
       if (!active) {
+        for (const state of agents.values()) state.reading = false;
         clearTimer();
         return;
       }
@@ -168,11 +187,12 @@ export function createCommentSyncController<Comment>({
       queued = false;
       clearTimer();
       agents.clear();
-      revisions.clear();
     },
     /** Refreshes a bucket immediately after a dirty local save becomes clean. */
     notifySaveSettled(agentId: string): void {
-      if (!agents.has(agentId) || hasPendingSaves(agentId)) return;
+      const state = agents.get(agentId);
+      if (!state || hasPendingSaves(agentId)) return;
+      state.reading = false;
       void refresh();
     },
     diagnostics(): { agents: number; inFlight: boolean; scheduled: boolean; failures: number; unchangedStreak: number } {

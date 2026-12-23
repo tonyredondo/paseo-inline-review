@@ -5,7 +5,7 @@ import type { Stats } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
-import type { RpcInput } from "@getpaseo/plugin";
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
   FILE_TRANSFER_CHUNK_BYTES,
   compareReviewCommentVersions,
@@ -118,12 +118,16 @@ function pendingCount(comments: ReviewComment[]): number {
   return comments.reduce((total, comment) => total + Number(comment.status === "pending"), 0);
 }
 
+function pendingSnapshot(store: Store) {
+  return Object.entries(store.agents)
+    .map(([agentId, comments]) => ({ agentId, count: pendingCount(comments) }))
+    .filter(({ count }) => count > 0);
+}
+
 export async function subscribeComments(_input: unknown, context: Subscriber) {
   await load();
   // Read the latest committed store and subscribe in one synchronous step.
-  const pending = Object.entries(cache!.agents)
-    .map(([agentId, comments]) => ({ agentId, count: pendingCount(comments) }))
-    .filter(({ count }) => count > 0);
+  const pending = pendingSnapshot(cache!);
   const release = () => { subscribers.delete(context); };
   if (context.signal.aborted) return release;
   subscribers.add(context);
@@ -242,10 +246,7 @@ function agentRevision(agentId: string, store: Store): number {
 /** Returns only buckets whose opaque server revision differs from the client. */
 export async function syncComments(
   input: RpcInput<typeof syncCommentsRpc>,
-): Promise<{
-  epoch: string;
-  buckets: Array<{ agentId: string; revision: number; comments: ReviewComment[]; deleted: string[] }>;
-}> {
+): Promise<RpcOutput<typeof syncCommentsRpc>> {
   await load();
   // Keep the comment data and its revision from the same commit.
   const store = cache!;
@@ -260,7 +261,7 @@ export async function syncComments(
       deleted: store.deleted[agentId] ?? [],
     }];
   });
-  return { epoch: syncEpoch, buckets };
+  return { epoch: syncEpoch, buckets, ...(input.includePending ? { pending: pendingSnapshot(store) } : {}) };
 }
 
 export async function localImagePreview(
@@ -321,11 +322,14 @@ function expandHome(filePath: string): string | null {
   if (trimmed.startsWith("~/") || trimmed === "~") {
     return path.join(os.homedir(), trimmed.slice(1));
   }
-  if (trimmed.startsWith("~\\")) {
+  if (process.platform === "win32" && trimmed.startsWith("~\\")) {
     return path.join(os.homedir(), trimmed.slice(2));
   }
-  if (path.isAbsolute(trimmed) || /^[A-Za-z]:[\\/]/.test(trimmed)) return trimmed;
-  return null;
+  // A drive path is relative on POSIX. A single leading slash on Windows
+  // would silently select the daemon process's current drive.
+  if (!path.isAbsolute(trimmed)) return null;
+  if (process.platform === "win32" && !/^(?:[A-Za-z]:|[\\/]{2})/.test(trimmed)) return null;
+  return trimmed;
 }
 
 function imageMimeType(buffer: Buffer): string | null {

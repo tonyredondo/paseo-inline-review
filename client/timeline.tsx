@@ -12,7 +12,8 @@ import { classifyLocalFileLink, type LocalFileTarget } from "../shared/markdown-
 import { CommentInput } from "./comment-input";
 import { FileRequest } from "./panel";
 import { useCopy } from "./use-copy";
-import { useReviewAgent } from "./use-review";
+import { useReviewAgent, useReviewReadStatus } from "./use-review";
+import { readStatus, retryRead } from "./review-sync";
 import {
   getTurnFinalCardPosition,
   reviewFragmentRole,
@@ -168,6 +169,7 @@ function CommentCard({
 }) {
   const t = useReviewTranslation();
   const sent = comment.status === "sent";
+  const stale = useReviewReadStatus(sent ? undefined : comment.agentId) !== "ready";
   const surface = sent ? theme.colors.surface1 : theme.colors.surface2;
   const styles = useMemo(
     () => ({
@@ -208,7 +210,9 @@ function CommentCard({
           </Pressable>
           {/* Sent comments are part of the conversation: no delete. */}
           {!sent ? (
-            <Pressable accessibilityRole="button" accessibilityLabel={t("deleteComment")} onPress={onRemove} style={styles.action} hitSlop={4}>
+            <Pressable accessibilityRole="button" accessibilityLabel={t("deleteComment")} disabled={stale}
+              onPress={() => { if (readStatus(comment.agentId) === "ready") onRemove(); }}
+              style={[styles.action, stale && { opacity: 0.5 }]} hitSlop={4}>
               <Text style={styles.delete}>{t("delete")}</Text>
             </Pressable>
           ) : null}
@@ -1157,9 +1161,12 @@ function ReviewAssistantMessage({
   }, [handleChunkTap, layout.platform, layout.compact]);
 
   const conflict = editing?.original ? editConflict(editing.original) : false;
+  const editStatus = useReviewReadStatus(editing?.original?.agentId);
+  const canSave = Boolean(editing?.draft.trim()) && editStatus === "ready";
   function save() {
-    if (!editing?.draft.trim()) return;
+    if (!editing || !canSave) return;
     if (editing.original) {
+      if (readStatus(agentId) !== "ready") return;
       if (!saveCommentEdit(editing.original, editing.draft, conflict)) return;
     } else {
       addComment({
@@ -1188,6 +1195,11 @@ function ReviewAssistantMessage({
         </Text>
       ) : null}
       {conflict && <Text accessibilityRole="alert" style={styles.cancelText}>{t("editConflict")}</Text>}
+      {editStatus === "failed" && (
+        <Pressable accessibilityRole="button" onPress={() => void retryRead()} style={styles.cancel}>
+          <Text style={styles.cancelText}>{t("readFailed")} {t("retry")}</Text>
+        </Pressable>
+      )}
       <CommentInput
         save={save}
         cancel={() => setEditing(null)}
@@ -1198,8 +1210,8 @@ function ReviewAssistantMessage({
       />
       <View style={styles.actions}>
         <Shortcut action="save-comment" />
-        <Pressable accessibilityRole="button" accessibilityLabel={t(conflict ? "saveAsNew" : "saveComment")} disabled={!editing.draft.trim()}
-          style={[styles.save, !editing.draft.trim() && { opacity: 0.5 }]} onPress={save}>
+        <Pressable accessibilityRole="button" accessibilityLabel={t(conflict ? "saveAsNew" : "saveComment")} disabled={!canSave}
+          style={[styles.save, !canSave && { opacity: 0.5 }]} onPress={save}>
           <Text style={styles.saveText}>{t(conflict ? "saveAsNew" : editing.original ? "update" : "save")}</Text>
         </Pressable>
         <Pressable accessibilityRole="button" accessibilityLabel={t("cancelComment")} style={styles.cancel} onPress={() => setEditing(null)}>

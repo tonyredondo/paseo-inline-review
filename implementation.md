@@ -48,10 +48,17 @@ and the 0.22.3 host determine availability.
   Match a desktop card by its visible text and message ID. Only a missing
   Codex image can require a session lookup. The web adapter still owns
   styling and missing thumbnails. It never needs React internals. Preserve
-  the five-second cleanup lease across bundle generations.
+  the five-second cleanup lease across bundle generations. In a shared
+  window, only the active host owns the visible timeline. An inactive
+  installation can take ownership again when the user switches back.
+  Check the message identity again when opening a recovered attachment
+  because the app can reuse a row between two observer callbacks.
 - **Review state.** A subscription sends counts and invalidations. Only
-  visible agents fetch comment data. The revision-aware polling path covers
-  disconnected subscriptions and failed reads. Save retries keep local
+  mounted conversations fetch comment data. When the stream closes, the
+  app requests a count snapshot with the next revision check. A sidebar
+  can request counts with an empty agent list. The next live snapshot
+  stops polling and invalidates reads from the previous connection.
+  A failed read can still retry while the stream is live. Save retries keep local
   edits dirty. The daemon serializes merges, atomically replaces the JSON
   file and only then acknowledges the save and publishes a change. If a
   remote edit or deletion arrives during editing, the draft can be saved
@@ -62,7 +69,9 @@ and the 0.22.3 host determine availability.
   and full read/write RPCs remain available for stored data and rollback.
 - **Sending.** The panel, keyboard shortcut and quick action share an
   in-flight guard. A successful send marks only the versions it carried.
-  Inserting into the composer is a draft operation. The host keeps the
+  Wait for a current read before sending, deleting or replacing comments.
+  Check the review and prompt again after the composer receives focus.
+  Inserting the review leaves its comments pending. The host keeps the
   optional note in the tab. Device settings never change daemon behavior.
 - **Files.** Prefer `paseo/file` for workspace text. The preview tab uses
   `(agentId, path)` as identity and its revision as a new location request.
@@ -82,7 +91,7 @@ Inspect both wide and compact layouts, including the keyboard focus scopes.
 #### Local verification on macOS arm64
 
 The clean managed build with Node 24.24.0 and npm 11.21.3 produced the same
-client byte for byte as the development build. Typechecking and 452 tests
+client byte for byte as the development build. Typechecking and 476 tests
 passed. The 0.22.3 compatibility checker rejected 0.22.2 and accepted
 0.22.3 separately for the app and daemon.
 
@@ -90,10 +99,27 @@ An isolated 0.22.3 daemon served the same bundle as the Paseo compiler.
 Two clients verified subscription events, concurrent edits, deletion and a
 3,145,737-byte download in two chunks, compared byte for byte. Chrome ran
 the app’s 0.22.3 web build in English and Spanish with synthetic agents at
-1480 × 960 and at 390 × 844 with touch input. Checks covered comment targets, draft insertion,
-queued delivery, shortcuts, settings, file tabs, galleries, missing Codex
-attachments and recovery after a failed read. These checks cover the web
-client. Native iOS and Android still need device testing.
+1480 × 960 and at 390 × 844 with touch input. Checks covered comment
+targets, draft insertion, queued delivery, shortcuts, settings, file tabs,
+galleries, missing Codex attachments and recovery after a failed read.
+
+The fleet checks used separate temporary homes and daemons on one Mac.
+
+- **Two daemons in one browser profile.** Switch back and forth with both
+  chats mounted. Check badges, private tab notes, recovered images and
+  different content at `~/guide.md`. Verify the keyboard and quick-send
+  destinations in both agent histories. Stop one daemon and confirm the
+  other still saves changes.
+- **Two profiles on one daemon.** Edit the same comment, save a conflicting
+  draft as new, and reconnect during a status change. A new comment arriving
+  during bulk-delete confirmation cancels the operation and preserves the note.
+- **Three daemons over RPC.** Write 36 comments concurrently with matching
+  IDs across hosts. Check each subscription and store, restart one daemon,
+  and verify that it returns a fresh epoch and its original comments while
+  both peers continue writing.
+
+These checks do not cover a physical multi-computer network or the native
+iOS and Android clients.
 
 The following byte counts compare a clean build of `37875a2` with the
 migration on the same machine, using each revision’s lockfile. Both
@@ -101,15 +127,15 @@ catalog bundles used the Paseo 0.22.3 compiler.
 
 | What was measured | Base bytes | Base gzip | Migration bytes | Migration gzip |
 | --- | ---: | ---: | ---: | ---: |
-| Generated entry (`size:client`) | 169,885 | 54,783 | 186,877 | 61,191 |
-| Compiled client (verified with `size:installed` on the test daemon) | 194,387 | 55,717 | 212,319 | 62,080 |
+| Generated entry (`size:client`) | 169,885 | 54,783 | 189,484 | 62,083 |
+| Compiled client (verified with `size:installed` on the test daemon) | 194,387 | 55,717 | 215,265 | 63,020 |
 
-The compiled client grew by 6,363 gzip bytes (11.4%). Both versions exceed
+The compiled client grew by 7,303 gzip bytes (13.1%). Both versions exceed
 the existing 50,386-byte warning threshold. The client import check found
 no forbidden dependencies. The startup benchmark warms both graphs and
 alternates build order over seven pairs. Prebundling reduced the second
 pass output by 34% raw and 22% gzipped compared with a direct build of the
-same sources. Median compile time was higher (13.2 ms versus 8.1 ms in this
+same sources. Median compile time was higher (12.7 ms versus 7.8 ms in this
 run). This benchmark does not measure installed load latency.
 
 ## Earlier performance and compatibility work

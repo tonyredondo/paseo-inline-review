@@ -16,6 +16,7 @@ function defineMessages() {
     marked: "Marked as sent.",
     clear: "Clear",
     confirmClear: "Delete all comments and the note?",
+    clearChanged: "Comments changed. Review them before clearing.",
     deleteAll: "Delete all",
     send: "Send",
     sendReview: "Send review",
@@ -25,6 +26,7 @@ function defineMessages() {
     insert: "Insert in composer",
     inserted: "Review inserted. Comments are still pending.",
     insertFailed: "Could not open the composer.",
+    insertChanged: "Nothing inserted. Check the latest review and draft, then try again.",
     note: "Optional note",
     pending: "Pending",
     sent: "Sent",
@@ -145,7 +147,6 @@ function defineMessages() {
     zoomReset: "Reset zoom",
     attachment: "Image attachment",
     openAttachment: "Open image attachment",
-    retryAttachment: "Retry image attachment",
     openAttachmentAt: "Open image attachment {{index}}",
   } as const;
   const es = {
@@ -162,6 +163,7 @@ function defineMessages() {
     marked: "Marcados como enviados.",
     clear: "Borrar",
     confirmClear: "¿Borrar todos los comentarios y la nota?",
+    clearChanged: "Los comentarios han cambiado. Revísalos antes de borrar.",
     deleteAll: "Borrar todo",
     send: "Enviar",
     sendReview: "Enviar revisión",
@@ -171,6 +173,7 @@ function defineMessages() {
     insert: "Insertar en el mensaje",
     inserted: "Revisión insertada. Los comentarios siguen pendientes.",
     insertFailed: "No se pudo abrir el editor del mensaje.",
+    insertChanged: "No se insertó nada. Comprueba la revisión y el borrador e inténtalo de nuevo.",
     note: "Nota opcional",
     pending: "Pendiente",
     sent: "Enviado",
@@ -291,7 +294,6 @@ function defineMessages() {
     zoomReset: "Restablecer zoom",
     attachment: "Imagen adjunta",
     openAttachment: "Abrir imagen adjunta",
-    retryAttachment: "Reintentar imagen adjunta",
     openAttachmentAt: "Abrir imagen adjunta {{index}}",
   } satisfies Record<keyof typeof en, string>;
   return defineTranslations({ resources: { en, es } });

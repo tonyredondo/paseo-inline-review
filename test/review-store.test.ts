@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   addComment,
+  clearAgent,
   editConflict,
   finishStreamingComments,
   getCommentsForAgent,
@@ -11,7 +12,6 @@ import {
   hasSaveError,
   subscribePersistence,
   hydrate,
-  markAgentCommentsSent,
   markCommentsSent,
   persistAgentNow,
   relocateComment,
@@ -45,7 +45,7 @@ test("immediate saves are serialized and preserve the latest status", async () =
   assert.equal(calls.length, 1);
   assert.equal(calls[0].comments[0].status, "pending");
 
-  markAgentCommentsSent(agentId);
+  markCommentsSent(getCommentsForAgent(agentId));
   const second = persistAgentNow(agentId);
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(calls.length, 1, "the second RPC waits for the first");
@@ -432,7 +432,7 @@ test("relocation invalidates a combined source once and a repeated sent comment 
   relocateComment(existing, "finished", 0);
   off();
   assert.equal(calls, 1);
-  markAgentCommentsSent(agentId);
+  markCommentsSent(getCommentsForAgent(agentId));
   const added = addComment({ ...input, messageId: "finished", sourceKey: null });
   assert.equal(added.status, "pending");
   assert.notEqual(added.id, existing.id);
@@ -495,10 +495,22 @@ test("sending one agent's review never changes another agent's copy of a legacy 
   updateComment(first, "changed");
   relocateComment(first, "moved", 1);
   assert.equal(getCommentsForAgent(first.agentId)[0].messageId, "moved");
-  removeComment(first);
+  removeComment(getCommentsForAgent(first.agentId)[0]);
   assert.equal(getCommentsForAgent(first.agentId).length, 0);
   assert.equal(getCommentsForAgent(second.agentId), otherAgent);
   assert.deepEqual(getCommentsForAgent(second.agentId), [second]);
+});
+
+test("a stale delete button cannot erase a remote edit or a comment that was just sent", () => {
+  const agentId = "pending-delete";
+  const original = addComment({ agentId, messageId: "m", paragraphIndex: 0, paragraphText: "body", text: "original" });
+  const remote = { ...original, revision: 3, text: "edit from another device" };
+  hydrate(agentId, [remote]);
+  removeComment(original);
+  assert.deepEqual(getCommentsForAgent(agentId), [remote]);
+  markCommentsSent([remote]);
+  removeComment(remote);
+  assert.equal(getCommentsForAgent(agentId)[0].status, "sent");
 });
 
 test("a same-clock anchor correction during delivery leaves the new version pending", () => {
@@ -541,4 +553,34 @@ test("relocation while editing preserves the current anchor", () => {
   assert.equal(moved.id, original.id);
   assert.equal(moved.paragraphIndex, 2);
   assert.equal(moved.text, "new");
+});
+
+test("a bulk clear only applies to the versions present when confirmation opened", async () => {
+  const agentId = "confirm-bulk";
+  const deleted: string[][] = [];
+  const unregister = registerPersist(async input => { deleted.push(input.deleted ?? []); });
+  const first = {
+    agentId, id: "original", messageId: "m", paragraphText: "body", paragraphIndex: 0,
+    text: "existing", createdAt: "2026-01-01", status: "pending" as const, revision: 1,
+  };
+  const second = { ...first, id: "incoming", text: "new on a second device" };
+  try {
+    hydrate(agentId, [first]);
+    const opened = getCommentsForAgent(agentId);
+    hydrate(agentId, [first, second]);
+    assert.equal(clearAgent(agentId, opened), false);
+    assert.deepEqual(getCommentsForAgent(agentId), [first, second]);
+    const beforeEdit = getCommentsForAgent(agentId);
+    const edited = { ...first, text: "updated remotely", revision: 2 };
+    hydrate(agentId, [edited, second]);
+    assert.equal(clearAgent(agentId, beforeEdit), false);
+    assert.deepEqual(getCommentsForAgent(agentId), [edited, second]);
+    assert.equal(hasPendingSaves(agentId), false);
+    const current = getCommentsForAgent(agentId);
+    hydrate(agentId, [{ ...edited }, { ...second }]);
+    assert.equal(clearAgent(agentId, current), true);
+    assert.equal(getCommentsForAgent(agentId).length, 0);
+    await persistAgentNow(agentId);
+    assert.deepEqual(deleted, [[first.id, second.id]]);
+  } finally { await unregister(); }
 });

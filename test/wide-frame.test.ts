@@ -9,7 +9,7 @@ import {
   classifyWideFrameMutations,
   pruneDisconnectedNodes,
 } from "../client/wide-frame-mutations.ts";
-import { selectVisibleWideFrameOwner } from "../client/wide-frame-owner.ts";
+import { registerWideFrameOwner, selectVisibleWideFrameOwner } from "../client/wide-frame-owner.ts";
 import { parseInline } from "../shared/markdown-parse.ts";
 
 const testDirectory = dirname(fileURLToPath(import.meta.url));
@@ -215,6 +215,29 @@ test("wide-frame ownership prefers the visible route's host on a shared timeline
     1,
     "bundle mount order must not override the host selected by the Paseo route",
   );
+});
+
+test("a reused timeline cannot elect a foreign daemon while the selected host loads", () => {
+  const root = fakeElement({ width: 1200, height: 800 });
+  const host = { location: { href: "paseo://app/h/A/workspace/shared" } };
+  const changes: string[] = [];
+  const mount = (id: string) => registerWideFrameOwner(root, id, active => {
+    changes.push(id + (active ? " selected" : " suspended"));
+  }, host);
+  const first = mount("A");
+  const second = mount("B");
+  host.location.href = "paseo://app/h/C/workspace/shared";
+  second.reconcile();
+  assert.deepEqual(changes, ["A selected", "A suspended"]);
+  const third = mount("C");
+  assert.equal(changes.at(-1), "C selected");
+  third.release();
+  assert.equal(changes.at(-1), "C selected", "no other installation is selected during teardown");
+  host.location.href = "paseo://app/h/A?focus=1";
+  first.reconcile();
+  assert.equal(changes.at(-1), "A selected");
+  first.release();
+  second.release();
 });
 
 test("wide-frame ownership and visibility tracking are shared by independent bundles", async () => {

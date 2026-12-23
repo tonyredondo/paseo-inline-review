@@ -44,14 +44,15 @@ function ReviewPill({ agentId, workspaceId, layout }: PluginComposerPillItemProp
 }
 
 function DeliveryChoices({ agentId, close, theme }: PluginComposerPillPopoverProps) {
-  const { busy, send } = useReviewSender(agentId);
+  const { busy, status, send } = useReviewSender(agentId);
+  const disabled = busy || status !== "ready";
   const t = useReviewTranslation();
   return (
     <View style={{ padding: 14, gap: 12, maxWidth: 340 }}>
       <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base }}>{t("busy")}</Text>
       {(["queue", "interrupt"] as const).map(behavior => (
-        <Pressable key={behavior} accessibilityRole="button" disabled={busy}
-          style={{ minHeight: 40, justifyContent: "center" }}
+        <Pressable key={behavior} accessibilityRole="button" disabled={disabled}
+          style={{ minHeight: 40, justifyContent: "center", opacity: disabled ? 0.5 : 1 }}
           onPress={async () => { if (await send("", behavior)) close(); }}>
           <Text style={{ color: behavior === "queue" ? readableInk(theme.colors.accent, theme.colors.surface1) : theme.colors.statusDanger }}>
             {t(behavior)}
@@ -64,7 +65,7 @@ function DeliveryChoices({ agentId, close, theme }: PluginComposerPillPopoverPro
 
 function SendPill({ agentId, openPopover }: PluginComposerPillItemProps) {
   const { pending } = useReviewComments(agentId);
-  const { busy, running, send } = useReviewSender(agentId);
+  const { busy, running, status, send } = useReviewSender(agentId);
   const { showSend } = usePreferences();
   const t = useReviewTranslation();
   if (!showSend || !pending.length) return null;
@@ -73,7 +74,7 @@ function SendPill({ agentId, openPopover }: PluginComposerPillItemProps) {
       icon="Send"
       label={t("sendReview")}
       title={`${t("sendReview")} · ${t("pendingCount", { count: pending.length })}`}
-      disabled={busy}
+      disabled={busy || status !== "ready"}
       onPress={() => {
         if (running) openPopover(DeliveryChoices);
         else void send();

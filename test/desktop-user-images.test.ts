@@ -6,7 +6,7 @@ import { publishTimelineUsers } from "../client/timeline-users.ts";
 import { turnFinalScopeKey } from "../client/turn-final-store.ts";
 import { disposeImagePreviews } from "../client/image-preview-store.ts";
 
-const labels = { open: "Abrir adjunto", retry: "Reintentar", alt: "Adjunto" };
+const labels = { open: "Abrir adjunto", alt: "Adjunto" };
 
 class Node {
   dataset: Record<string, string> = {};
@@ -34,12 +34,12 @@ class Node {
     return all.filter(node => { const value = match[1].startsWith("data-") ? node.dataset[key] : node.attributes[key]; return match[2] ? value === match[2] : value !== undefined; });
   }
 }
-function fixture(message = "Photo") {
+function fixture(message = "Photo", hostId = "host") {
   const root = new Node(); const user = new Node(); user.dataset.testid = "user-message"; root.appendChild(user);
   const bubble = new Node(); bubble.dataset.inlineReviewUserInner = "1"; user.appendChild(bubble);
   const text = new Node(); text.dataset.messageText = "true"; text.textContent = message; bubble.appendChild(text);
   root.dataset.messageId = "client";
-  publishTimelineUsers(turnFinalScopeKey("host", "agent"), [{ user: {
+  publishTimelineUsers(turnFinalScopeKey(hostId, "agent"), [{ user: {
     clientMessageId: "client", messageId: "m", text: message, timestamp: 1,
   } }]);
   return { root, user, bubble, text };
@@ -86,6 +86,11 @@ test("recovered desktop thumbnails preserve native text/actions, open the shared
   const button = f.user.querySelector('[aria-label="Abrir adjunto"]'); assert.ok(button); button.listeners.get("click")!(); assert.equal(opened, 0);
   assert.ok(f.user.querySelector("img")?.attributes.src?.startsWith("data:image/png")); assert.equal(calls, 1);
   assert.equal(f.text.textContent, "Photo"); assert.equal(action.parentElement, f.user);
+  // The host can reuse this row before the next MutationObserver sweep.
+  opened = -1;
+  f.root.dataset.messageId = "another";
+  button.listeners.get("click")!();
+  assert.equal(opened, -1);
   media.dispose(); assert.equal(f.user.querySelector('[aria-label="Abrir adjunto"]'), null); assert.equal(action.parentElement, f.user);
   disposeUserImages(); disposeImagePreviews();
 });
@@ -124,4 +129,71 @@ test("remounting after a failed metadata request allows recovery", async () => {
   assert.equal(status, "ready");
   second();
   disposeUserImages();
+});
+
+test("a failed thumbnail still opens the viewer and retries the preview on demand", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  disposeUserImages();
+  disposeImagePreviews();
+  const f = fixture();
+  const opened: string[] = [];
+  let attempts = 0;
+  const media = createDesktopUserImages({
+    labels, hostId: "host", agentId: "agent", border: "#333", surface: "#222",
+    load: async () => ({ status: "ready", images: [{ path: "/remote/demo.png", alt: "Demo" }] }),
+    loadPreview: async () => ++attempts === 1
+      ? { ok: false, error: "Thumbnail unavailable" }
+      : { ok: true, base64: "AA==", fileVersion: "v2", mimeType: "image/png" },
+    open: (images, index) => opened.push(images[index].path),
+  });
+  try {
+    media.setRoot(f.root);
+    t.mock.timers.tick(16);
+    await flush();
+    t.mock.timers.tick(80);
+    await flush();
+    const button = f.user.querySelector('[data-inline-review-recovered-image="1"]');
+    assert.ok(button);
+    const preview = button.querySelector("img")!;
+    assert.equal(preview.style.display, "none");
+    assert.equal(button.children[1].textContent, labels.alt);
+    assert.equal(button.children[1].style.display, "inline");
+    button.listeners.get("click")!();
+    assert.deepEqual(opened, ["/remote/demo.png"]);
+    assert.equal(button.attributes["aria-label"], labels.open);
+    await flush();
+    assert.equal(attempts, 2);
+    assert.equal(preview.style.display, "block");
+    assert.equal(preview.attributes.src, "data:image/png;base64,AA==");
+    assert.equal(button.children[1].style.display, "none");
+  } finally {
+    media.dispose();
+    disposeUserImages();
+    disposeImagePreviews();
+  }
+});
+
+test("the same recovered path on two hosts does not reuse thumbnail bytes", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  disposeUserImages();
+  disposeImagePreviews();
+  for (const [hostId, base64] of [["first", "AQ=="], ["second", "Ag=="], ["first", "AQ=="]]) {
+    const f = fixture("Photo", hostId);
+    const media = createDesktopUserImages({
+      labels, hostId, agentId: "agent", border: "#333", surface: "#222",
+      load: async () => ({ status: "ready", images: [{ path: "/demo/photo.png", alt: "Demo" }] }),
+      loadPreview: async () => ({ ok: true, base64, fileVersion: "v1", mimeType: "image/png" }),
+      open: () => {},
+    });
+    try {
+      media.setRoot(f.root);
+      t.mock.timers.tick(16);
+      await flush();
+      t.mock.timers.tick(80);
+      await flush();
+      assert.equal(f.user.querySelector("img")?.attributes.src, "data:image/png;base64," + base64);
+    } finally { media.dispose(); }
+  }
+  disposeUserImages();
+  disposeImagePreviews();
 });

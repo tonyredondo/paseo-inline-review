@@ -321,13 +321,6 @@ export function markCommentsSent(sentComments: readonly ReviewComment[]): void {
   for (const agentId of changedAgents) autoSave(agentId);
 }
 
-/** Marks every pending comment for one agent as sent without messaging it. */
-export function markAgentCommentsSent(agentId: string): void {
-  markCommentsSent(
-    getCommentsForAgent(agentId).filter(comment => comment.status === "pending"),
-  );
-}
-
 /** Updates one comment locally, then uses the same autosave path as edits. */
 export function setCommentStatus(key: CommentKey, status: "pending" | "sent"): void {
   const existing = findComment(key);
@@ -339,23 +332,28 @@ export function setCommentStatus(key: CommentKey, status: "pending" | "sent"): v
   autoSave(existing.agentId);
 }
 
-export function removeComment(key: CommentKey): void {
-  const removed = findComment(key);
-  if (!removed) return;
+export function removeComment(displayed: ReviewComment): void {
+  const removed = findComment(displayed);
+  // The host can deliver a press from an older render after a remote edit.
+  if (!removed || removed.status !== "pending" || removed.text !== displayed.text) return;
   comments = comments.filter(comment => comment !== removed);
   emit();
   addTombstones(removed.agentId, [removed.id]);
   autoSave(removed.agentId);
 }
 
-export function clearAgent(agentId: string): void {
-  const removedIds = comments
-    .filter((comment) => comment.agentId === agentId)
-    .map((comment) => comment.id);
-  comments = comments.filter((comment) => comment.agentId !== agentId);
-  emit();
-  addTombstones(agentId, removedIds);
-  autoSave(agentId);
+/** The panel may reorder the immutable comments, but must confirm every current version. */
+export function clearAgent(agentId: string, confirmed: readonly ReviewComment[]): boolean {
+  const current = getCommentsForAgent(agentId);
+  const included = new Set(confirmed);
+  if (current.length !== included.size || current.some(comment => !included.has(comment))) return false;
+  if (current.length) {
+    comments = comments.filter(comment => comment.agentId !== agentId);
+    addTombstones(agentId, current.map(comment => comment.id));
+    emit();
+    autoSave(agentId);
+  }
+  return true;
 }
 
 // --- Cross-process persistence ----------------------------------------------

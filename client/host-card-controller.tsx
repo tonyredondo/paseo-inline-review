@@ -56,7 +56,7 @@ export function HostCardController({
     const root = timelineRootFor(anchorRef?.current);
     const media = layout.platform === "web" && provider === "codex" ? createDesktopUserImages({
       hostId: host.id, agentId, load, loadPreview,
-      labels: { open: t("openAttachment"), retry: t("retryAttachment"), alt: t("attachment") },
+      labels: { open: t("openAttachment"), alt: t("attachment") },
       open: (images, index) => setOpened({ images, index }), border: theme.colors.border, surface: theme.colors.surface0,
     }) : null;
     const owner = registerWideFrameOwner(root, host.id, (active) => {
