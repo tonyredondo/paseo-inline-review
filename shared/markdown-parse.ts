@@ -54,19 +54,35 @@ const detailsOpenPattern = /^\s*<details\b/i;
 const detailsClosePattern = /^\s*<\/details>/i;
 const summaryPattern = /^\s*<summary>(.*)<\/summary>\s*$/i;
 const footnoteDefPattern = /^\s*\[\^([^\]]+)\]:\s*(.*)$/;
-const tableRowPattern = /^\s*\|.*\|\s*$|^\s*\|.*[^|]\s*$/;
-const tableSeparatorPattern =
-  /^\s*\|?(?:\s*:?-{1,}:?\s*\|)+\s*:?-{1,}:?\s*\|?\s*$/;
 
-function isTableRow(line: string): boolean {
-  return tableRowPattern.test(line) && line.includes("|");
+function cellText(value: string): string {
+  return value.trim().replace(/\\\|/g, "|");
 }
 
-function splitTableRow(line: string): string[] {
-  let trimmed = line.trim();
-  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
-  return trimmed.split("|").map((cell) => cell.trim());
+function splitTableRow(line: string): string[] | null {
+  if (!line.includes("|") || headingPattern.test(line) || quotePattern.test(line) ||
+      bulletPattern.test(line) || orderedPattern.test(line) || fencePattern.test(line)) return null;
+  const row = line.trim();
+  const cells: string[] = [];
+  let start = 0;
+  // Only actual delimiters set the column for a review. An unfinished
+  // code span in a streaming row must not hide the rest of the columns.
+  for (const match of row.matchAll(/\\.|`[^`]+`|\|/g)) {
+    if (match[0] !== "|") continue;
+    if (match.index > 0) cells.push(cellText(row.slice(start, match.index)));
+    start = match.index + 1;
+  }
+  if (start === 0) return null;
+  if (start < row.length) cells.push(cellText(row.slice(start)));
+  return cells.length ? cells : null;
+}
+
+function tableHeader(line: string, separator: string | undefined) {
+  if (!separator?.includes("|") || !/^[\s:|-]+$/.test(separator)) return null;
+  const columns = separator.trim().replace(/^\||\|$/g, "").split("|").map(cell => cell.trim());
+  if (!columns.every(cell => /^:?-+:?$/.test(cell))) return null;
+  const names = splitTableRow(line);
+  return names?.length === columns.length ? { names, columns } : null;
 }
 
 function parseAlignment(separatorCell: string): "left" | "center" | "right" {
@@ -148,23 +164,24 @@ export function parseBlocks(text: string): Block[] {
       blocks.push({ kind: "code", text: code.join("\n"), language: language && language.length > 0 ? language : null });
       continue;
     }
-    if (isTableRow(line) && index + 1 < lines.length && tableSeparatorPattern.test(lines[index + 1])) {
-      const alignments = splitTableRow(lines[index + 1]).map(parseAlignment);
-      const headerTexts = splitTableRow(line);
-      const header = makeCells(headerTexts, alignments);
+    const table = tableHeader(line, lines[index + 1]);
+    if (table) {
+      const alignments = table.columns.map(parseAlignment);
+      const header = makeCells(table.names, alignments);
       index += 2;
       const rows: TableCell[][] = [];
-      while (index < lines.length && isTableRow(lines[index])) {
+      while (index < lines.length) {
         const cells = splitTableRow(lines[index]);
+        if (!cells) break;
         // GFM pads short rows with empty cells.
-        while (cells.length < headerTexts.length) cells.push("");
+        while (cells.length < header.length) cells.push("");
         rows.push(makeCells(cells, alignments));
         index += 1;
       }
       blocks.push({ kind: "table", header, rows });
       continue;
     }
-    if (hrPattern.test(line) && !isTableRow(lines[index - 1] ?? "")) {
+    if (hrPattern.test(line)) {
       blocks.push({ kind: "hr" });
       index += 1;
       continue;
@@ -293,7 +310,7 @@ export function parseBlocks(text: string): Block[] {
       !(bulletPattern.test(lines[index]) && !fencePattern.test(lines[index])) &&
       !(orderedPattern.test(lines[index]) && !fencePattern.test(lines[index])) &&
       !hrPattern.test(lines[index]) &&
-      !(isTableRow(lines[index]) && index + 1 < lines.length && tableSeparatorPattern.test(lines[index + 1]))
+      !tableHeader(lines[index], lines[index + 1])
     ) {
       paragraph.push(lines[index]);
       index += 1;
@@ -301,9 +318,7 @@ export function parseBlocks(text: string): Block[] {
       if (
         paragraph.length > 0 &&
         index < lines.length &&
-        /^(=+|-+)\s*$/.test(lines[index]) &&
-        !isTableRow(lines[index]) &&
-        !tableSeparatorPattern.test(lines[index])
+        /^(=+|-+)\s*$/.test(lines[index])
       ) {
         blocks.push({
           kind: "heading",

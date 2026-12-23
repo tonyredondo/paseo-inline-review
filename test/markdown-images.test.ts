@@ -16,6 +16,7 @@ const hostModules: Record<string, string> = {
     export const useRef = current => __hooks.current ? __hooks.current.memo(() => ({ current }), []) : ({ current });
     export const useState = initial => __hooks.current ? __hooks.current.state(initial) : [typeof initial === "function" ? initial() : initial, () => {}];
     export const useEffect = (effect, deps) => __hooks.current?.effect(effect, deps);
+    export const useLayoutEffect = useEffect;
     export const useCallback = fn => fn, useSyncExternalStore = (_subscribe, snapshot) => snapshot();
   `,
   "react/jsx-runtime": `
@@ -235,6 +236,17 @@ test("image comment buttons identify the selected image and distinct gallery run
   assert.deepEqual(targets.map(target => target.imageIndex), [1, 2]);
   assert.deepEqual(targets.map(target => target.url), urls.slice(1));
   assert.equal(output.elements.filter(element => element.props.accessibilityLabel === "Comment on image").length, 2);
+});
+
+test("embedded image captions and button labels never contain the encoded image", () => {
+  const uri = "data:image/png;base64,ABCD0123456789";
+  for (const alt of ["", "Image", "Receipt"]) {
+    const output = render(`![${alt}](${uri})`);
+    const labels = output.elements.map(element => element.props.accessibilityLabel);
+    assert.ok(output.images.includes(uri));
+    assert.ok(labels.includes(alt || "Image"));
+    assert.doesNotMatch(labels.join(" "), /base64|ABCD0123456789/);
+  }
 });
 
 test("generated hash and UUID filenames use a concise label without hiding descriptive alt text", () => {
@@ -635,6 +647,28 @@ test("identical thumbnail paths on different installations never reuse the other
     }
     assert.deepEqual(calls, ["AQ==", "Ag=="]);
   } finally { hooks.paseo = {}; fixture.dispose(); }
+});
+
+test("a narrow chat moves gallery navigation below the caption without resetting the photo", () => {
+  const fixture = new GalleryFixture();
+  try {
+    fixture.props.onImageComment = () => {};
+    fixture.render();
+    fixture.press("Next image");
+    for (const width of [560, 210, 560]) {
+      const gallery = fixture.tree as Element;
+      (gallery.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width } } });
+      fixture.render();
+      const rows = descendants(fixture.tree);
+      const toolbar = rows.find(row => Array.isArray(row.props.children) &&
+        row.props.children.some(child => child?.props?.accessibilityLabel === "Enlarge image"));
+      assert.ok(toolbar);
+      const hasNext = (nodes: Element[]) => nodes.some(node => node.props.accessibilityLabel === "Next image");
+      assert.equal(hasNext(rows), true);
+      assert.equal(hasNext(descendants(toolbar)), width === 560);
+      assert.match(visibleText(fixture.tree), /2 \/ 3/);
+    }
+  } finally { fixture.dispose(); }
 });
 
 test("carousel selection, thumbnails and shrinking streamed groups retain a valid current image", () => {

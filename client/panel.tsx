@@ -8,7 +8,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { Loading, Modal, ScrollView, Shortcut, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import {
   isMarkdownPath,
   openLocalFileRpc,
@@ -40,6 +40,7 @@ import { FileCodeBlock, MarkdownText } from "./markdown";
 import { FullImage } from "./image-gallery";
 import { formatFileSize } from "./file-download";
 import { useDownload } from "./use-download";
+import { hasTouchInput } from "./web";
 
 type FileProps = Pick<PluginAgentPanelProps, "theme" | "layout" | "workspaceId"> & { agentId: string };
 
@@ -382,11 +383,18 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
   }
 
   const [noteFocused, setNoteFocused] = useState(false);
+  const panel = useRef<NativeScrollView>(null);
+  const showNote = () => panel.current?.scrollToEnd({ animated: false });
   const panelScope = useActionScope("review-panel", { active: noteFocused && canSend });
   useActionHandler("send", submit, { scope: panelScope });
 
+  // Keep the note mounted when the keyboard or a split pane reduces the
+  // available height. Let the whole panel scroll before the cards disappear.
   return (
-    <View style={{ flex: 1, padding: layout.compact ? 14 : 20, gap: 12, backgroundColor: colors.surface0 }}>
+    <ScrollView ref={panel} onLayout={() => { if (noteFocused) showNote(); }}
+      style={{ flex: 1, backgroundColor: colors.surface0 }}
+      contentContainerStyle={{ flexGrow: 1, padding: layout.compact ? 14 : 20, gap: 12 }}
+      keyboardShouldPersistTaps="handled">
       <View style={{ ...row, justifyContent: "space-between" }}>
         <Text style={{ color: colors.foreground, fontSize: fontSize?.xl ?? 19, fontWeight: "600" }}>{title}</Text>
         {!confirmClear && !editing && !busy && (
@@ -438,11 +446,12 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
           </Pressable>
         </View>
       )}
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ gap: 10 }} keyboardShouldPersistTaps="handled">
+      <ScrollView style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, minHeight: 160 }}
+        contentContainerStyle={{ gap: 10 }} nestedScrollEnabled keyboardShouldPersistTaps="handled">
         {cards.length === 0 && status === "loading" && <Loading />}
         {cards.length === 0 && status === "ready" && (
           <Text style={muted}>
-            {t("empty")} {t(layout.compact || layout.platform !== "web" ? "touchHint" : "desktopHint")}
+            {t("empty")} {t(hasTouchInput(layout) ? "touchHint" : "desktopHint")}
           </Text>
         )}
         {cards.map(comment => (
@@ -519,7 +528,7 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
       {!editing && !confirmClear && (
         <>
           <TextInput value={note} onChangeText={setNote} placeholder={t("note")} accessibilityLabel={t("note")}
-            onFocus={() => setNoteFocused(true)} onBlur={() => setNoteFocused(false)}
+            onFocus={() => { setNoteFocused(true); showNote(); }} onBlur={() => setNoteFocused(false)}
             editable={!busy} multiline style={input} />
           <View style={{ ...row, justifyContent: "flex-end" }}>
             {composer && hasContent && (
@@ -539,6 +548,6 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
           </View>
         </>
       )}
-    </View>
+    </ScrollView>
   );
 }

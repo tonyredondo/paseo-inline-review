@@ -8,6 +8,7 @@ import { messageColors } from "../client/colors.ts";
 type Element = { type: string | ((props: Record<string, unknown>) => unknown); props: Record<string, unknown>; key?: string };
 type Slot = { value?: unknown; cleanup?: () => void; deps?: unknown[] };
 const timers = new Map<number, { callback(): void; delay: number }>();
+const device: { maxTouchPoints?: number } = {};
 let nextTimer = 0;
 const bridge = {
   current: null as HookScope | null,
@@ -28,7 +29,7 @@ const hostModules: Record<string, string> = {
   "react-native": `export const View='View', Text='Text', Pressable='Pressable', Image='Image', ScrollView='ScrollView', Modal='Modal', SafeAreaView='SafeAreaView', ActivityIndicator='ActivityIndicator';
     export const Platform=__bridge.platform, StyleSheet={hairlineWidth:1,create:v=>v}, PanResponder={create:v=>({panHandlers:v})}, Linking={openURL:()=>{}};`,
   "@getpaseo/plugin": "export const defineRpc=v=>v, defineSettings=v=>v, defineSubscription=v=>v;",
-  "@getpaseo/plugin/client": `export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null, useTabState=()=>[], defineTranslations=v=>v, useTranslation=({resources})=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources.en[key]??resources.en[key+(args.count===1?'_one':'_other')])}); export const useRpc=contract=>contract.name==='review.user-images'?__bridge.loadImages:()=>{}, usePaseo=()=>({agents:{ref:()=>({timeline:{subscribe:()=>Object.assign(()=>{},{ready:new Promise(()=>{})})}})}}), useSettings=()=>{};
+  "@getpaseo/plugin/client": `export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null, useTabState=(tab,schema,fallback)=>[fallback,()=>{}], defineTranslations=v=>v, useTranslation=({resources})=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources.en[key]??resources.en[key+(args.count===1?'_one':'_other')])}); export const useRpc=contract=>contract.name==='review.user-images'?__bridge.loadImages:()=>{}, usePaseo=()=>({agents:{ref:()=>({timeline:{subscribe:()=>Object.assign(()=>{},{ready:new Promise(()=>{})})}})}}), useSettings=()=>{};
     export const useHosts=()=>[{serverId:"remote",label:"Build Mac"}],
       useAgents=({hosts,where})=>__bridge.agents.filter(a=>hosts.includes(a.hostId)&&where(a)),
       useAgent=(ref,selector)=>selector({provider:__bridge.provider,...(typeof ref==="string"
@@ -39,6 +40,7 @@ const hostModules: Record<string, string> = {
 const bundle = await build({
   stdin: { contents: `
     export { AgentMessageCard } from "./client/agent-message";
+    export { ReviewPanel } from "./client/panel";
     export { UserMessageCard, SentReviewCard, registerTimeline } from "./client/timeline";
     export { publishTimelineUsers } from "./client/timeline-users";
     export { disposeTurnIndexes } from "./client/turn-final-store";
@@ -57,6 +59,7 @@ const bundle = await build({
 type Card = (props: Record<string, unknown>) => Element;
 const module = { exports: {} as {
   AgentMessageCard: Card;
+  ReviewPanel: Card;
   registerTimeline(client: object, lease: symbol, cleanups: unknown[]): void;
   UserMessageCard: Card;
   SentReviewCard: Card;
@@ -65,7 +68,7 @@ const module = { exports: {} as {
   disposeTurnIndexes(): void;
 } };
 runInNewContext(`(function(module,exports){${bundle.outputFiles[0].text}})(module,module.exports);`, {
-  module, __bridge: bridge, URL, AbortController,
+  module, __bridge: bridge, navigator: device, URL, AbortController,
   requestAnimationFrame: (fn: () => void) => fn(),
   setTimeout(callback: () => void, delay: number) { const id = ++nextTimer; timers.set(id, { callback, delay }); return id; },
   clearTimeout(id: number) { timers.delete(id); },
@@ -266,21 +269,23 @@ test("recycled rows isolate drafts, galleries and disclosures while a stream can
   }
 });
 
-function draftFixture() {
+function draftFixture(compact = false) {
   const scope = new HookScope();
+  const chunks = new Map<number, HookScope>();
   const render = registeredCards().get("inline-review")!;
   const props = {
     agentId: "agent", host: { id: "host" }, timestamp: new Date(0),
     item: { data: { messageId: "reply", text: "First\n\nSecond", phase: "complete" } },
-    layout: { platform: "web", compact: false }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) },
+    layout: { platform: "web", compact }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) },
   };
-  function paragraphs() {
+  function nodes() {
     const row = scope.run(() => {
       const card = render(props);
       return (card.type as Card)(card.props);
     });
-    return descendants(row).filter(node => node.props.onSetEditing).map(node => node.props);
+    return descendants(row).filter(node => node.props.onSetEditing);
   }
+  const paragraphs = () => nodes().map(node => node.props);
   function start(index: number) {
     const paragraph = paragraphs()[index];
     (paragraph.onSetEditing as (next: object) => void)({ paragraphIndex: index, paragraphText: paragraph.paragraph, draft: "" });
@@ -290,6 +295,21 @@ function draftFixture() {
   }
   return {
     paragraphs, start,
+    markdown(index = 0) {
+      const chunk = nodes()[index];
+      const child = chunks.get(index) ?? new HookScope();
+      chunks.set(index, child);
+      const row = child.run(() => (chunk.type as Card)(chunk.props));
+      const elements = descendants(row);
+      const md = elements.find(node => node.props.onTargetPress)!.props;
+      // Wide web paragraphs delegate to the selectable wrapper.
+      return { ...md, onChunkPress: md.onChunkPress ?? elements.find(node => node.type === "Pressable")?.props.onPress } as {
+        onChunkPress(event: unknown): void;
+        onListItemPress(index: number, text: string, event: unknown): void;
+        onTargetPress(target: object, event: unknown, explicit?: boolean): void;
+        onCodeLinePress(anchor: object, event: unknown): void;
+      };
+    },
     input: (index = 0) => editor(index)?.props,
     mount(index: number) {
       const field = editor(index)!;
@@ -297,9 +317,81 @@ function draftFixture() {
       return () => childScope.run(() => (field.type as Card)(field.props)).props;
     },
     update(text: string) { props.item.data.text = text; },
-    dispose() { scope.dispose(); module.exports.disposeTurnIndexes(); },
+    dispose() { chunks.forEach(child => child.dispose()); scope.dispose(); module.exports.disposeTurnIndexes(); },
   };
 }
+
+test("web double taps follow the input device while mouse selection stays available at every width", () => {
+  for (const compact of [false, true]) {
+    const f = draftFixture(compact);
+    try {
+      const paragraph = f.markdown();
+      const tap = (pointerType: string, timeStamp: number) =>
+        paragraph.onChunkPress({ nativeEvent: { pointerType, timeStamp } });
+      tap("mouse", 100);
+      tap("mouse", 200);
+      assert.equal(f.input(), undefined);
+      tap("touch", 250);
+      assert.equal(f.input(), undefined);
+      tap("touch", 350);
+      assert.ok(f.input());
+      (f.input()!.cancel as () => void)();
+      device.maxTouchPoints = compact ? 0 : 5;
+      tap("", 500);
+      tap("", 600);
+      assert.equal(Boolean(f.input()), !compact, "use the device when click events lack a pointer type");
+    } finally { delete device.maxTouchPoints; f.dispose(); }
+  }
+});
+
+test("double taps use input timestamps when presses are delivered together", () => {
+  for (const kind of ["paragraph", "list", "heading", "code"]) {
+    const f = draftFixture(true);
+    try {
+      const heading = { kind: "block", path: [0], blockKind: "heading", text: "First" };
+      const line = { blockIndex: 0, lineIndex: 0, lineText: "First", contextBefore: [], contextAfter: [] };
+      f.update(({ paragraph: "First", list: "- First", heading: "## First", code: "```\nFirst\n```" })[kind]!);
+      const md = f.markdown();
+      const tap = (time: number) => {
+        const event = { nativeEvent: kind === "paragraph" || kind === "heading" ? { timeStamp: time } : { timestamp: time } };
+        if (kind === "heading") md.onTargetPress(heading, event);
+        else if (kind === "code") md.onCodeLinePress(line, event);
+        else if (kind === "list") md.onListItemPress(0, "First", event);
+        else md.onChunkPress(event);
+      };
+      tap(1000); tap(1500);
+      assert.equal(f.input(), undefined, kind);
+      tap(1850);
+      assert.equal(f.input(), undefined, "350 ms is outside the double-tap window");
+      tap(1800);
+      assert.equal(f.input(), undefined, "a backwards clock cannot complete a double tap");
+      tap(1970);
+      assert.ok(f.input(), kind);
+    } finally { f.dispose(); }
+  }
+});
+
+test("double taps cannot jump to replacement text or skip an intervening target", () => {
+  const f = draftFixture(true);
+  const press = (timeStamp: number) => ({ nativeEvent: { timeStamp } });
+  try {
+    f.markdown().onChunkPress(press(1000));
+    f.update("Replacement\n\n## Second");
+    f.markdown().onChunkPress(press(1100));
+    assert.equal(f.input(), undefined);
+    f.markdown(1).onTargetPress({ kind: "block", path: [0], blockKind: "heading", text: "Second" }, press(1150));
+    f.markdown().onChunkPress(press(1200));
+    assert.equal(f.input(), undefined);
+    f.markdown().onChunkPress(press(1300));
+    assert.ok(f.input());
+    (f.input()!.cancel as () => void)();
+    f.update("- First");
+    f.markdown().onListItemPress(0, "First", press(1400));
+    f.update("- Second");
+    f.markdown().onListItemPress(0, "Second", press(1500));
+    assert.equal(f.input(), undefined);
+  } finally { f.dispose(); }
+});
 
 test("the selected range moves with its draft once and resets for the next comment", () => {
   const { start, input, mount, update, dispose } = draftFixture();
@@ -353,6 +445,35 @@ test("a second comment gesture preserves unsaved text at its original paragraph"
     start(1);
     assert.ok(paragraphs()[1].editorNode);
   } finally { dispose(); }
+});
+
+test("resizing a short review panel follows the note only while it has focus", () => {
+  const scope = new HookScope();
+  const props = {
+    params: { agentId: "agent" }, layout: { platform: "web", compact: true },
+    theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) },
+    tab: { setTitle() {}, setModified() {} },
+  };
+  const render = () => scope.run(() => module.exports.ReviewPanel(props));
+  try {
+    const panel = render();
+    assert.equal(panel.type, "ScrollView");
+    const cards = descendants(panel).find(child => child !== panel && child.type === "ScrollView");
+    assert.ok((cards?.props.style as { minHeight: number }).minHeight > 0);
+    let scrolls = 0;
+    (panel.props.ref as { current: object }).current = { scrollToEnd() { scrolls++; } };
+    const note = descendants(panel).find(child => child.type === "TextInput")!;
+    const resize = () => (render().props.onLayout as () => void)();
+    resize();
+    assert.equal(scrolls, 0);
+    (note.props.onFocus as () => void)();
+    assert.equal(scrolls, 1);
+    resize();
+    assert.equal(scrolls, 2);
+    (note.props.onBlur as () => void)();
+    resize();
+    assert.equal(scrolls, 2);
+  } finally { scope.dispose(); }
 });
 
 test("a photo-only message has no empty copy action", () => {
@@ -438,6 +559,36 @@ test("expanding a sent review reveals its header once and collapsing stops follo
     pane.dispatchEvent(new Event("scroll"));
     assert.equal(reveals, 1);
   } finally { fixture.dispose(); }
+});
+
+test("a late bottom alignment cannot hide the beginning of a report opened at the bottom", () => {
+  bridge.platform.OS = "web";
+  for (const sender of ["review", { id: "peer", title: "Test runner" }] as const) {
+    const fixture = new Fixture('Review:\n\n[1] On: "First"\nComment: "Review this"', true, sender);
+    const pane = Object.assign(new EventTarget(), { scrollTop: 400, scrollHeight: 900, clientHeight: 500 });
+    const ownerDocument = new EventTarget();
+    const ref = fixture.button().props.ref as { current: unknown };
+    try {
+      ref.current = {
+        ownerDocument, isConnected: true, getAttribute: () => "true", closest: () => pane,
+        scrollIntoView({ block }: { block: string }) {
+          // A visible header can be the last visible line with its entire body below the fold.
+          if (block === "start" || pane.scrollTop > 850) pane.scrollTop = 850;
+        },
+      };
+      fixture.press();
+      pane.scrollHeight += 1200;
+      fixture.render();
+      assert.equal(pane.scrollTop, 850, "show the first lines on expansion");
+      pane.scrollTop = 1600;
+      pane.dispatchEvent(new Event("scroll"));
+      assert.equal(pane.scrollTop, 850, "restore the header after Paseo follows new content");
+      ownerDocument.dispatchEvent(new Event("wheel"));
+      pane.scrollTop = 1600;
+      pane.dispatchEvent(new Event("scroll"));
+      assert.equal(pane.scrollTop, 1600, "let the reader scroll to the end");
+    } finally { fixture.dispose(); }
+  }
 });
 
 test("only a pinned transcript follows an opened report until the reader interacts", () => {

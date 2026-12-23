@@ -1,12 +1,12 @@
 import { useAgent, useAgents, useHosts, type AgentRef, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { z } from "zod";
 import { messageColors, readableInk, withAlpha } from "./colors";
 import { useReviewTranslation } from "./translations";
 import { useCopy } from "./use-copy";
-import { revealExpandedHeader } from "./web";
+import { useDisclosureHeader } from "./web";
 
 export const agentMessageSchema = z.object({
   callId: z.string(),
@@ -54,11 +54,7 @@ function NamedMessage(props: RowProps & { source: string | AgentRef; from?: stri
 
 function Message({ name, from, open, setOpen, item, timestamp, theme, layout }: RowProps & { name: string; from?: string }) {
   const t = useReviewTranslation();
-  const header = useRef<View>(null);
-  const openedHere = useRef(false);
-  useLayoutEffect(() => {
-    if (open && openedHere.current) return revealExpandedHeader(header.current);
-  }, [open]);
+  const { header, toggle } = useDisclosureHeader(open, setOpen);
   const [focused, setFocused] = useState(false);
   const [hovered, setHovered] = useState(false);
   const { copied, copy } = useCopy(item.data.text);
@@ -81,10 +77,7 @@ function Message({ name, from, open, setOpen, item, timestamp, theme, layout }: 
         accessibilityRole="button"
         accessibilityLabel={t("peerMessage", { sender, time })}
         aria-expanded={open}
-        onPress={() => {
-          openedHere.current = !open;
-          setOpen(!open);
-        }}
+        onPress={toggle}
         onHoverIn={() => setHovered(true)}
         onHoverOut={() => setHovered(false)}
         onFocus={() => setFocused(true)}

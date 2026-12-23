@@ -22,8 +22,9 @@ const GENERATED_IMAGE_NAME = /^(?:[a-f0-9]{24,}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[
 
 function imageLabel(image: GalleryImage, t: ReturnType<typeof useReviewTranslation>): string {
   const alt = image.alt.trim();
-  const name = image.url.split(/[?#]/)[0].split(/[\\/]/).pop() || "";
-  const label = alt && !/^image$/i.test(alt) ? alt : decodeMarkdownPath(name);
+  const label = alt && !/^image$/i.test(alt) ? alt
+    : /^data:/i.test(image.url) ? ""
+    : decodeMarkdownPath(image.url.split(/[?#]/)[0].split(/[\\/]/).pop() || "");
   return !label || GENERATED_IMAGE_NAME.test(label) ? t("unnamedImage") : label;
 }
 
@@ -186,6 +187,10 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   const [selected, setSelected] = useState({ index: initialIndex, image: images[initialIndex] });
   const [expanded, setExpanded] = useState<"preview" | "controls" | false>(viewerOnly ? "controls" : false);
   const [enabled, setEnabled] = useState(!compact || viewerOnly);
+  // A desktop split pane can be narrower than the phone layout. Leave room
+  // for the filename next to the comment and enlarge buttons.
+  const [narrowPane, setNarrowPane] = useState(false);
+  const stackPreview = compact || narrowPane;
   // The host can report desktop width for a phone turned sideways. Measure
   // the modal itself and keep both toolbars off the image on short screens.
   const [sideWidth, setSideWidth] = useState<number>();
@@ -305,17 +310,19 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
     </View>
   ) : null;
   // Keep the 44-point navigation targets out of the caption row on narrow screens.
-  const navigationRow = compact && images.length > 1 ? <View style={{ alignItems: "center" }}>{controls(controlSize)}</View> : null;
+  const navigationRow = stackPreview && images.length > 1 ? <View style={{ alignItems: "center" }}>{controls(controlSize)}</View> : null;
   const caption = <ImageCaption image={image} theme={theme} fontSize={14} />;
   return (
-    <View accessibilityLabel={t("gallery")} style={viewerOnly ? { position: "absolute", width: 0, height: 0 } : { alignSelf: "center", width: "100%", maxWidth: compact ? 380 : 560, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 12, backgroundColor: theme.colors.surface1, overflow: "hidden" }}>
+    <View accessibilityLabel={t("gallery")}
+      onLayout={viewerOnly ? undefined : event => setNarrowPane(event.nativeEvent.layout.width < 352)}
+      style={viewerOnly ? { position: "absolute", width: 0, height: 0 } : { alignSelf: "center", width: "100%", maxWidth: compact ? 380 : 560, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 12, backgroundColor: theme.colors.surface1, overflow: "hidden" }}>
       {!viewerOnly ? <>
-      <View {...swipe.panHandlers} style={{ height: compact ? 210 : 300, padding: 8, backgroundColor: theme.colors.surface0 }}>
+      <View {...swipe.panHandlers} style={{ height: stackPreview ? 210 : 300, padding: 8, backgroundColor: theme.colors.surface0 }}>
         <ImagePreview key={target?.path ?? image.url} buttonRef={previewRef} image={image} target={target} theme={theme} compact={compact} enabled={enabled} onLoad={() => setEnabled(true)} onOpen={() => open("preview")} />
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 10, padding: 12 }}>
         <ImageCaption image={image} theme={theme} />
-        {compact ? null : controls(controlSize)}
+        {stackPreview ? null : controls(controlSize)}
         {onImageComment ? <Pressable accessibilityRole="button" accessibilityLabel={t("commentImage")} onPress={() => onImageComment(image, index)} style={{ width: controlSize, height: controlSize, alignItems: "center", justifyContent: "center", borderRadius: 8, backgroundColor: theme.colors.surface2 }}><Icon name="MessageSquare" size={17} color={theme.colors.foreground} /></Pressable> : null}
         <Pressable ref={enlargeRef} accessibilityRole="button" accessibilityLabel={t("enlarge")} onPress={() => open("controls")} style={{ width: controlSize, height: controlSize, borderRadius: 8, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.surface2 }}><Icon name="Maximize2" size={17} color={theme.colors.foreground} /></Pressable>
       </View>
@@ -353,7 +360,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
                 {onImageComment ? <Pressable accessibilityRole="button" accessibilityLabel={t("commentImage")} onPress={() => dismiss(() => onImageComment(image, index))} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 8, backgroundColor: theme.colors.surface2 }}><Icon name="MessageSquare" size={17} color={theme.colors.foreground} /></Pressable> : null}
                 <Pressable ref={closeRef} accessibilityRole="button" accessibilityLabel={t("closeViewer")} onPress={close} style={{ width: 44, height: 44, borderRadius: 8, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.surface2 }}><Icon name="X" size={20} color={theme.colors.foreground} /></Pressable>
               </View>
-              {!sideControls && navigationRow}
+              {!sideControls && compact && navigationRow}
             </View>
             <View style={[{ flex: 1, minHeight: 0 }, sideControls
               ? { flexDirection: "row", paddingHorizontal: 8, paddingBottom: 8, gap: 8 }

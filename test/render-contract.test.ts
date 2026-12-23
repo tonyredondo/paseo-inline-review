@@ -97,7 +97,10 @@ test("native paragraphs are selectable and double-tap driven (no Pressable wrapp
   assert.ok(timelineSource.includes('layout.platform === "web"'));
   assert.ok(timelineSource.includes("onChunkPress"));
   assert.ok(timelineSource.includes("selectable"));
-  assert.ok(timelineSource.includes("handleChunkTap"));
+  assert.match(timelineSource, /onChunkPress=\{[^}]*pressParagraph\}/);
+  assert.match(timelineSource, /onPress=\{pressParagraph\}/);
+  assert.match(timelineSource, /onCommentPress=\{handleCommentPress\}/);
+  assert.ok(timelineSource.includes("<View>{markdown}</View>"));
 });
 
 test("review affordance explains the available code-line gesture on desktop and touch", () => {

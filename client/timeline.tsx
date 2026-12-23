@@ -70,7 +70,7 @@ import { MarkdownText } from "./markdown";
 import { retainUserImages } from "./user-image-store";
 import { subscribeTimelineUsers, timelineUser } from "./timeline-users";
 import { UserImageAttachments } from "./user-image-attachments";
-import { revealExpandedHeader } from "./web";
+import { hasTouchInput, useDisclosureHeader } from "./web";
 import { createStableParagraphs, locateDraft } from "./paragraph-stream";
 import { createStreamingTextCoalescer } from "./stream-text";
 import { HostCardController } from "./host-card-controller";
@@ -235,8 +235,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
   commentsStyle,
   onRemove,
   onSetEditing,
-  onChunkTap,
-  onListItemTap,
+  onCommentPress,
   onLocalFilePress,
 }: {
   paragraph: string;
@@ -255,8 +254,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
   commentsStyle: object;
   onRemove(comment: ReviewComment): void;
   onSetEditing(next: EditorRequest): void;
-  onChunkTap(chunkIndex: number, itemIndex: number, itemText: string): void;
-  onListItemTap(chunkIndex: number, itemIndex: number, itemText: string, event?: unknown): void;
+  onCommentPress(anchor: CommentAnchor, event?: unknown, explicit?: boolean): void;
   onLocalFilePress(target: LocalFileTarget): void;
 }) {
   const t = useReviewTranslation();
@@ -288,30 +286,14 @@ const ReviewParagraph = memo(function ReviewParagraph({
       ))}
     </>
   );
-  const lastTargetTap = useRef<{ target: ReviewTarget | CodeLineAnchor; at: number } | null>(null);
-  const acceptsPress = (target: ReviewTarget | CodeLineAnchor, event?: unknown, explicit = false): boolean => {
-    const carrier = event as { preventDefault?(): void; stopPropagation?(): void; nativeEvent?: { metaKey?: boolean; ctrlKey?: boolean } } | undefined;
-    const modifier = carrier?.nativeEvent?.metaKey || carrier?.nativeEvent?.ctrlKey;
-    if (!explicit && platform === "web" && !compact && !modifier) return false;
-    carrier?.preventDefault?.();
-    carrier?.stopPropagation?.();
-    const now = Date.now();
-    const last = lastTargetTap.current;
-    const repeat = last && now - last.at < 350 && ("kind" in target
-      ? "kind" in last.target && sameReviewTarget(last.target, target)
-      : !("kind" in last.target) && sameCodeLineAnchor(last.target, target));
-    const accepted = Boolean(explicit || modifier || repeat);
-    lastTargetTap.current = accepted ? null : { target, at: now };
-    return accepted;
-  };
   const openTargetEditor = (target: ReviewTarget, event?: unknown, explicit = false): void => {
-    if (acceptsPress(target, event, explicit)) {
-      onSetEditing({ paragraphIndex: index, paragraphText: paragraph, target, draft: "" });
-    }
+    onCommentPress({ paragraphIndex: index, paragraphText: paragraph, target }, event, explicit);
   };
   const openParagraphEditor = (): void => {
     onSetEditing({ paragraphIndex: index, paragraphText: paragraph, draft: "" });
   };
+  const pressParagraph = (event?: unknown) =>
+    onCommentPress({ paragraphIndex: index, paragraphText: paragraph }, event);
   const listExtras = (itemIndex: number): ReactNode => (
     <>
       {editing?.itemIndex === itemIndex ? editorNode : null}
@@ -335,13 +317,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
     </>
   );
   const openCodeLineEditor = (anchor: CodeLineAnchor, event?: unknown): void => {
-    if (!acceptsPress(anchor, event)) return;
-    onSetEditing({
-      paragraphIndex: index,
-      paragraphText: paragraph,
-      codeAnchor: anchor,
-      draft: "",
-    });
+    onCommentPress({ paragraphIndex: index, paragraphText: paragraph, codeAnchor: anchor }, event);
   };
   const codeExtras = (blockIndex: number): ReactNode => {
     const blockComments = commentsByCodeBlock.get(blockIndex) ?? [];
@@ -387,14 +363,15 @@ const ReviewParagraph = memo(function ReviewParagraph({
       compact={compact}
       refs={refs}
       selectable={platform === "web" ? undefined : platform !== "ios"}
-      onChunkPress={platform === "web" && !compact ? undefined : () => onChunkTap(index, -1, paragraph)}
+      onChunkPress={platform === "web" && !compact ? undefined : pressParagraph}
       onCommentRequest={openParagraphEditor}
       onCodeLinePress={openCodeLineEditor}
       codeBlockExtras={codeExtras}
       annotatedCodeLines={annotatedCodeLines}
       localFileResolver={(url) => classifyLocalFileLink(url, { workspaceRoot })}
       onLocalFilePress={onLocalFilePress}
-      onListItemPress={(itemIndex, itemText, event) => onListItemTap(index, itemIndex, itemText, event)}
+      onListItemPress={(itemIndex, itemText, event) =>
+        onCommentPress({ paragraphIndex: index, paragraphText: itemText, itemIndex }, event)}
       listItemExtras={listExtras}
       onTargetPress={openTargetEditor}
       targetExtras={targetExtras}
@@ -407,10 +384,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
       {platform === "web" ? (
         <Pressable
           style={{ cursor: "text", userSelect: "text" } as object}
-          onPress={(event) => {
-            const native = event.nativeEvent as unknown as { metaKey?: boolean; ctrlKey?: boolean };
-            if (native.metaKey || native.ctrlKey) openParagraphEditor();
-          }}
+          onPress={pressParagraph}
         >
           {markdown}
         </Pressable>
@@ -727,10 +701,7 @@ function SentReviewCard({
   const t = useReviewTranslation();
   const parsed = useMemo(() => parseReviewMessage(item.data.text), [item.data.text]);
   const [open, setOpen] = useState(false);
-  const header = useRef<View>(null);
-  useLayoutEffect(() => {
-    if (open) return revealExpandedHeader(header.current);
-  }, [open]);
+  const { header, toggle } = useDisclosureHeader(open, setOpen);
   const { ink, muted, background } = useMemo(() => outgoingColors(theme.colors), [theme.colors]);
   const styles = useMemo(
     () => ({
@@ -807,7 +778,7 @@ function SentReviewCard({
   const count = parsed.entries.length;
   return (
     <View testID="inline-review-sent" style={styles.card}>
-      <Pressable ref={header} accessibilityRole="button" aria-expanded={open} onPress={() => setOpen((value) => !value)} style={styles.header}>
+      <Pressable ref={header} accessibilityRole="button" aria-expanded={open} onPress={toggle} style={styles.header}>
         <Icon name="MessageSquareQuote" size={14} color={styles.badge.color} />
         <Text style={styles.title}>{t("sentCard")}</Text>
         <Text style={styles.badge}>{t("commentCount", { count })}</Text>
@@ -1040,7 +1011,9 @@ function ReviewAssistantMessage({
   const toast = useToast();
   const conflict = editing?.original ? editConflict(editing.original) : false;
   const unsaved = conflict || draft !== (editing?.original?.text ?? "");
+  const lastTap = useRef<{ anchor: CommentAnchor; time: number; source: string } | null>(null);
   const openEditor = useCallback(({ draft, ...anchor }: EditorRequest) => {
+    lastTap.current = null;
     if (unsaved) {
       toast.show(t("finishComment"));
       return;
@@ -1056,8 +1029,6 @@ function ReviewAssistantMessage({
     const node = view as unknown as { scrollIntoView?(options: { block: string; behavior: string }): void };
     node.scrollIntoView?.({ block: "center", behavior: "instant" });
   }, [layout.platform]);
-  // Double-tap detection for touch devices (web uses modifier-click).
-  const lastTapRef = useRef<{ index: number; itemIndex: number; at: number } | null>(null);
 
   const styles = useMemo(
     () => {
@@ -1141,52 +1112,51 @@ function ReviewAssistantMessage({
     [theme, layout.compact, finalCardPosition],
   );
 
-  const handleChunkTap = useCallback((chunkIndex: number, itemIndex: number, itemText: string): void => {
-    // Touch: a double-tap on the same chunk (or list item) opens the editor, so
-    // single taps and long-presses stay free for scroll and native selection.
-    const now = Date.now();
-    const last = lastTapRef.current;
-    if (last && last.index === chunkIndex && last.itemIndex === itemIndex && now - last.at < 350) {
-      lastTapRef.current = null;
-      openEditor({
-        paragraphIndex: chunkIndex,
-        itemIndex: itemIndex >= 0 ? itemIndex : null,
-        paragraphText: itemText,
-        draft: "",
-      });
-      return;
-    }
-    lastTapRef.current = { index: chunkIndex, itemIndex, at: now };
-  }, [openEditor]);
-
-  /** List item taps: web opens per-item with Cmd/Ctrl; native uses double-tap. */
-  const handleListItemTap = useCallback((
-    chunkIndex: number,
-    itemIndex: number,
-    itemText: string,
-    event?: unknown,
-  ): void => {
+  // All passages in this reply share one gesture. Two events can arrive
+  // together after a busy frame, so measure the taps on the input clock.
+  const handleCommentPress = useCallback((anchor: CommentAnchor, event?: unknown, explicit = false) => {
     const carrier = event as {
-      preventDefault?: () => void;
-      stopPropagation?: () => void;
-      nativeEvent?: { metaKey?: boolean; ctrlKey?: boolean };
+      preventDefault?(): void;
+      stopPropagation?(): void;
+      timeStamp?: number;
+      nativeEvent?: {
+        metaKey?: boolean; ctrlKey?: boolean; timeStamp?: number; timestamp?: number;
+        pointerType?: string; sourceCapabilities?: { firesTouchEvents?: boolean };
+      };
     } | undefined;
-    const native = event === undefined || event === null ? undefined : carrier?.nativeEvent;
-    if (layout.platform === "web") {
-      if (native?.metaKey || native?.ctrlKey) {
-        carrier?.preventDefault?.();
-        carrier?.stopPropagation?.();
-        openEditor({
-          paragraphIndex: chunkIndex,
-          itemIndex,
-          paragraphText: itemText,
-          draft: "",
-        });
-      } else if (layout.compact) handleChunkTap(chunkIndex, itemIndex, itemText);
-      return;
+    const native = carrier?.nativeEvent;
+    const direct = explicit || native?.metaKey || native?.ctrlKey;
+    if (!direct && layout.platform === "web") {
+      // Tablets can have a wide layout and a mouse can select words in a narrow pane.
+      const touch = native?.pointerType
+        ? native.pointerType === "touch" || native.pointerType === "pen"
+        : native?.sourceCapabilities?.firesTouchEvents ?? hasTouchInput(layout);
+      if (!touch) {
+        lastTap.current = null;
+        return;
+      }
     }
-    handleChunkTap(chunkIndex, itemIndex, itemText);
-  }, [handleChunkTap, layout.platform, layout.compact, openEditor]);
+    if (direct || anchor.target || anchor.codeAnchor) {
+      carrier?.preventDefault?.();
+      carrier?.stopPropagation?.();
+    }
+    if (!direct) {
+      const time = native?.timeStamp ?? native?.timestamp ?? carrier?.timeStamp ?? Date.now();
+      const source = paragraphStream.current!.text;
+      const last = lastTap.current;
+      const previous = last?.anchor;
+      const repeat = last && previous && time >= last.time && time - last.time < 350 &&
+        previous.paragraphIndex === anchor.paragraphIndex && previous.itemIndex === anchor.itemIndex &&
+        sameReviewTarget(previous.target, anchor.target) && sameCodeLineAnchor(previous.codeAnchor, anchor.codeAnchor) &&
+        (anchor.target || anchor.codeAnchor || previous.paragraphText === anchor.paragraphText ||
+          (anchor.paragraphText.startsWith(previous.paragraphText) && source.startsWith(last.source)));
+      if (!repeat) {
+        lastTap.current = { anchor, time, source };
+        return;
+      }
+    }
+    openEditor({ ...anchor, draft: "" });
+  }, [layout.platform, layout.compact, openEditor]);
 
   const editStatus = useReviewReadStatus(editing?.original?.agentId);
   const canSave = Boolean(draft.trim()) && editStatus === "ready";
@@ -1299,8 +1269,7 @@ function ReviewAssistantMessage({
           commentsStyle={styles.comments}
           onRemove={removeSourceComment}
           onSetEditing={openEditor}
-          onChunkTap={handleChunkTap}
-          onListItemTap={handleListItemTap}
+          onCommentPress={handleCommentPress}
           onLocalFilePress={setFilePreview}
         />
       ))}

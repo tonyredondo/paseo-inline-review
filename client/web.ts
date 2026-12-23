@@ -1,24 +1,58 @@
-import { Platform } from "react-native";
+import type { PluginHostProps } from "@getpaseo/plugin/client";
+import { useLayoutEffect, useRef } from "react";
+import { Platform, type View } from "react-native";
+
+/** Use the device for hints and as a fallback for clicks without pointer metadata. */
+export function hasTouchInput(layout: PluginHostProps["layout"]) {
+  if (layout.platform !== "web") return true;
+  const points = (globalThis.navigator as { maxTouchPoints?: number } | undefined)?.maxTouchPoints;
+  return points === undefined ? layout.compact : points > 0;
+}
+
+type ChatPane = EventTarget & { scrollTop: number; scrollHeight: number; clientHeight: number };
+type Header = {
+  isConnected: boolean;
+  ownerDocument: EventTarget;
+  closest(selector: string): ChatPane | null;
+  getAttribute(name: string): string | null;
+  scrollIntoView(options: { block: string; behavior: string }): void;
+};
+
+function chatPane(header: Header) {
+  return header.closest('[data-testid="agent-chat-scroll"]');
+}
+
+function atEnd(pane: ChatPane | null): boolean {
+  return !!pane && pane.scrollHeight - pane.clientHeight - pane.scrollTop <= 1;
+}
+
+/** Expansion changes the scroll height before the host follows the new content. */
+export function useDisclosureHeader(open: boolean, setOpen: (open: boolean) => void) {
+  const header = useRef<View>(null);
+  const pinned = useRef<boolean | null>(null);
+  useLayoutEffect(() => {
+    // Reconnecting to a sender can remount an already expanded row.
+    if (open && pinned.current !== null) return revealExpandedHeader(header.current, pinned.current);
+  }, [open]);
+  function toggle() {
+    if (Platform.OS === "web" && header.current) {
+      pinned.current = open ? null : atEnd(chatPane(header.current as unknown as Header));
+    }
+    setOpen(!open);
+  }
+  return { header, toggle };
+}
 
 /** Keep a newly opened report visible through Paseo's delayed bottom alignment. */
-export function revealExpandedHeader(view: unknown) {
+export function revealExpandedHeader(view: unknown, wasPinned = false) {
   if (Platform.OS !== "web" || !view) return;
-  const header = view as {
-    isConnected: boolean;
-    ownerDocument: EventTarget;
-    closest(selector: string): (EventTarget & {
-      scrollTop: number; scrollHeight: number; clientHeight: number;
-    }) | null;
-    getAttribute(name: string): string | null;
-    scrollIntoView(options: { block: string; behavior: string }): void;
-  };
-  const pane = header.closest('[data-testid="agent-chat-scroll"]');
-  const atEnd = () => pane && pane.scrollHeight - pane.clientHeight - pane.scrollTop <= 1;
+  const header = view as Header;
+  const pane = chatPane(header);
   const input = new AbortController();
   const { signal } = input;
   const reveal = () => {
     if (!signal.aborted && header.isConnected && header.getAttribute("aria-expanded") === "true") {
-      header.scrollIntoView({ block: "nearest", behavior: "instant" });
+      header.scrollIntoView({ block: wasPinned ? "start" : "nearest", behavior: "instant" });
     }
   };
   const stop = () => input.abort();
@@ -26,11 +60,10 @@ export function revealExpandedHeader(view: unknown) {
     header.ownerDocument.addEventListener(event, stop, { capture: true, passive: true, signal });
   }
   requestAnimationFrame(() => {
-    const pinned = atEnd();
+    const pinned = wasPinned || atEnd(pane);
     reveal();
-    // Only a reveal that moved us off the bottom can be undone by follow-output.
-    if (!pinned || atEnd()) return stop();
-    pane?.addEventListener("scroll", () => { if (atEnd()) reveal(); }, { signal, passive: true });
+    if (!pinned || atEnd(pane)) return stop();
+    pane?.addEventListener("scroll", () => { if (atEnd(pane)) reveal(); }, { signal, passive: true });
   });
   return stop;
 }

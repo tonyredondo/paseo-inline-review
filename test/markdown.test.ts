@@ -200,12 +200,37 @@ test("streaming table without separator line yet stays a paragraph", () => {
   assert.deepEqual(kinds(blocks), ["p"]);
 });
 
-test("table cells containing pipes inside code spans", () => {
-  const blocks = parseBlocks("| A | B |\n| --- | --- |\n| `x|y` | plain |");
+test("escaped pipes and inline code stay in the selected table column", () => {
+  const blocks = parseBlocks("| A | B |\n| --- | --- |\n| `x|y` | plain |\n| x\\|y | z\\|\n| `open | next |");
   const block = first(blocks);
   if (block.kind !== "table") throw new Error("expected table");
-  // naive pipe split still splits inside code spans; the cell text keeps both fragments
-  assert.ok(block.rows[0].length >= 2);
+  assert.deepEqual(block.rows.map(row => row.map(cell => cell.text)), [
+    ["`x|y`", "plain"], ["x|y", "z|"], ["`open", "next"],
+  ]);
+  assert.deepEqual(block.rows[0][0].spans, [{ type: "code", text: "x|y" }]);
+});
+
+test("tables accept a single column and optional outer pipes without absorbing the next block", () => {
+  const blocks = parseBlocks("| Host |\n| --- |\n| Alpha |\n\nHost | State\n:--- | ---:\nBeta | OK\n# Notes | Next");
+  assert.deepEqual(kinds(blocks), ["table", "table", "heading"]);
+  const [single, pair] = blocks;
+  if (single.kind !== "table" || pair.kind !== "table") throw new Error("expected tables");
+  assert.deepEqual(single.rows[0].map(cell => cell.text), ["Alpha"]);
+  assert.deepEqual(pair.rows[0].map(cell => [cell.text, cell.align]), [["Beta", "left"], ["OK", "right"]]);
+  assert.deepEqual(kinds(parseBlocks("A | B\n- | -\n1 | 2\n- next | item")), ["table", "bullet"]);
+  assert.deepEqual(kinds(parseBlocks("a | b\n---")), ["heading"]);
+  assert.deepEqual(kinds(parseBlocks("| A | B |\n| --- |")), ["p"]);
+  assert.deepEqual(kinds(parseBlocks("x\\|y\n| --- |")), ["p"]);
+});
+
+test("a rule immediately following a table or pipe-prefixed text always advances the parser", () => {
+  for (const rule of ["---", "***", "___"]) {
+    for (const rows of ["", "\n| Alpha | OK |"]) {
+      const source = `| Host | State |\n| --- | --- |${rows}\n${rule}\nDone`;
+      assert.deepEqual(kinds(parseBlocks(source)), ["table", "hr", "p"]);
+    }
+  }
+  assert.deepEqual(kinds(parseBlocks("| Heading\n___")), ["p", "hr"]);
 });
 
 test("paragraph line with pipe but no separator row stays a paragraph", () => {

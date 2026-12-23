@@ -21,6 +21,7 @@ import { pendingCount, registerReviewSync, subscribeReviewSync } from "./review-
 import { messages, useReviewTranslation } from "./translations";
 import { openReview, useReviewComments, useReviewSender } from "./use-review";
 import { usePreferences } from "./preferences";
+import { hasTouchInput } from "./web";
 
 function useOpenReview(workspaceId: string, agentId: string) {
   const layout = useWorkspaceLayout(workspaceId);
@@ -40,7 +41,7 @@ function ReviewPill({ agentId, workspaceId, layout }: PluginComposerPillItemProp
   return (
     <ComposerPill
       icon="MessageSquareQuote"
-      title={`${label} · ${t(layout.compact || layout.platform !== "web" ? "touchHint" : "desktopHint")}`}
+      title={`${label} · ${t(hasTouchInput(layout) ? "touchHint" : "desktopHint")}`}
       label={label}
       onPress={open}
     />
