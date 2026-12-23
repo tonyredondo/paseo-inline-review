@@ -70,7 +70,7 @@ import { MarkdownText } from "./markdown";
 import { retainUserImages } from "./user-image-store";
 import { subscribeTimelineUsers, timelineUser } from "./timeline-users";
 import { UserImageAttachments } from "./user-image-attachments";
-import { hasTouchInput, useDisclosureHeader } from "./web";
+import { hasTouchInput, messageCardSpacing, useDisclosureHeader } from "./web";
 import { createStableParagraphs, locateDraft } from "./paragraph-stream";
 import { createStreamingTextCoalescer } from "./stream-text";
 import { HostCardController } from "./host-card-controller";
@@ -649,8 +649,11 @@ function UserMessageCard({
   const hasText = Boolean(text.trim());
   const { copied, copy } = useCopy(item.data.text);
   const { ink, muted, background } = useMemo(() => outgoingColors(theme.colors), [theme.colors]);
+  const spacing = messageCardSpacing(layout);
   const styles = useMemo(
     () => ({
+      // Widen the available row, leaving the bubble free to fit a short prompt.
+      row: { marginHorizontal: spacing.margin },
       root: {
         alignSelf: "flex-end",
         maxWidth: "100%",
@@ -662,13 +665,13 @@ function UserMessageCard({
         borderRightWidth: 5,
         borderLeftColor: withAlpha(ink, 0.35),
         borderRightColor: withAlpha(ink, 0.35),
-        paddingHorizontal: 16,
+        paddingHorizontal: spacing.padding,
         paddingBottom: 4,
         marginVertical: 2,
       } as const,
       sender: {
         color: ink, fontSize: theme.fontSize?.sm ?? 12, fontWeight: "600",
-        lineHeight: layout.compact ? 27 : 32, marginLeft: -8,
+        lineHeight: layout.compact ? 27 : 32, marginLeft: 8 - spacing.padding,
       } as const,
       time: {
         color: muted,
@@ -678,22 +681,24 @@ function UserMessageCard({
       // Match the reply's 12px right inset and 18px control, keeping a 32px pressable.
       footer: {
         flexDirection: "row", alignItems: "center", justifyContent: "flex-end",
-        gap: 8, marginRight: 12 - 16, marginBottom: hasText ? (18 - 32) / 2 : 0,
+        gap: 8, marginRight: 12 - spacing.padding, marginBottom: hasText ? (18 - 32) / 2 : 0,
       } as const,
       copy: { minHeight: 32, minWidth: 18, alignItems: "center", justifyContent: "center" } as const,
     }),
-    [theme, ink, muted, background, layout.compact, hasText],
+    [theme, ink, muted, background, layout.compact, hasText, spacing],
   );
   return (
-    <View testID="inline-review-user-message" style={styles.root}>
-      <Text style={styles.sender}>{t("you")}</Text>
-      {images.length > 0 ? <UserImageAttachments images={images} theme={theme} compact={layout.compact} /> : null}
-      {hasText ? <Markdown>{text}</Markdown> : null}
-      <View style={styles.footer}>
-        <Text style={styles.time}>{timestampLabel(timestamp)}</Text>
-        {hasText ? <Pressable accessibilityRole="button" accessibilityLabel={copied ? t("copiedUser") : t("copyUser")} accessibilityLiveRegion="polite" hitSlop={13} onPress={() => void copy()} style={styles.copy}>
-          <Icon name={copied ? "Check" : "Copy"} size={14} color={copied ? ink : styles.time.color} />
-        </Pressable> : null}
+    <View style={styles.row}>
+      <View testID="inline-review-user-message" style={styles.root}>
+        <Text style={styles.sender}>{t("you")}</Text>
+        {images.length > 0 ? <UserImageAttachments images={images} theme={theme} compact={layout.compact} /> : null}
+        {hasText ? <Markdown>{text}</Markdown> : null}
+        <View style={styles.footer}>
+          <Text style={styles.time}>{timestampLabel(timestamp)}</Text>
+          {hasText ? <Pressable accessibilityRole="button" accessibilityLabel={copied ? t("copiedUser") : t("copyUser")} accessibilityLiveRegion="polite" hitSlop={13} onPress={() => void copy()} style={styles.copy}>
+            <Icon name={copied ? "Check" : "Copy"} size={14} color={copied ? ink : styles.time.color} />
+          </Pressable> : null}
+        </View>
       </View>
     </View>
   );
@@ -702,16 +707,19 @@ function UserMessageCard({
 function SentReviewCard({
   item,
   theme,
+  layout,
 }: PluginTimelineItemProps<SentReviewData>) {
   const t = useReviewTranslation();
   const parsed = useMemo(() => parseReviewMessage(item.data.text), [item.data.text]);
   const [open, setOpen] = useState(false);
   const { header, toggle } = useDisclosureHeader(open, setOpen);
   const { ink, muted, background } = useMemo(() => outgoingColors(theme.colors), [theme.colors]);
+  const { margin } = messageCardSpacing(layout);
   const styles = useMemo(
     () => ({
       card: {
         alignSelf: "stretch",
+        marginHorizontal: margin,
         borderColor: theme.colors.border,
         borderWidth: 1,
         borderRadius: 10,
@@ -778,7 +786,7 @@ function SentReviewCard({
       } as const,
       comment: { color: theme.colors.foreground, fontSize: theme.fontSize?.content ?? 14, lineHeight: Math.round((theme.fontSize?.content ?? 14) * 1.5) } as const,
     }),
-    [theme, parsed.entries.length, ink, muted, background],
+    [theme, parsed.entries.length, ink, muted, background, margin],
   );
   const count = parsed.entries.length;
   return (
@@ -1041,6 +1049,7 @@ function ReviewAssistantMessage({
     node.scrollIntoView?.({ block: "center", behavior: "instant" });
   }, [layout.platform]);
 
+  const spacing = messageCardSpacing(layout);
   const styles = useMemo(
     () => {
       const inFinalCard = finalCardPosition !== "none";
@@ -1068,8 +1077,8 @@ function ReviewAssistantMessage({
               borderTopRightRadius: startsFinalCard ? 8 : 0,
               borderBottomLeftRadius: endsFinalCard ? 8 : 0,
               borderBottomRightRadius: endsFinalCard ? 8 : 0,
-              paddingLeft: 16,
-              paddingRight: 16,
+              marginHorizontal: spacing.margin,
+              paddingHorizontal: spacing.padding,
               paddingTop: startsFinalCard ? (layout.compact ? 27 : 32) : 4,
               marginTop: startsFinalCard ? 4 : 0,
               position: "relative" as const,
@@ -1120,7 +1129,7 @@ function ReviewAssistantMessage({
         cancelText: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.content ?? 14 } as const,
       };
     },
-    [theme, layout.compact, finalCardPosition],
+    [theme, layout.compact, finalCardPosition, spacing],
   );
 
   // All passages in this reply share one gesture. Two events can arrive

@@ -21,7 +21,7 @@ export function UserImageAttachments({ images, theme, compact }: { images: UserI
     return () => { for (const release of releases) release(); };
   }, [images, load, scope]);
   return <>
-    <ScrollView horizontal style={{ flexGrow: 0, height: 84, marginBottom: 8 }} contentContainerStyle={{ gap: 8 }}>
+    <ScrollView horizontal style={{ flexGrow: 0, height: 84, marginBottom: 8 }} contentContainerStyle={{ gap: compact ? 6 : 8 }}>
       {images.map((image, index) => <Pressable key={`${index}:${image.path}`} accessibilityRole="imagebutton" accessibilityLabel={t("openAttachmentAt", { index: index + 1 })} onPress={() => setOpened(index)} style={{ width: 80, height: 80, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface0, overflow: "hidden" }}>
         {previews[image.path] ? <Image source={{ uri: previews[image.path] }} resizeMode="cover" style={{ width: "100%", height: "100%" }} /> :
           <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>

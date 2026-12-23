@@ -9,6 +9,19 @@ export function hasTouchInput(layout: PluginHostProps["layout"]) {
   return points === undefined ? layout.compact : points > 0;
 }
 
+// Paseo reserves 8px inside each timeline row in addition to the chat gutter.
+// On compact web the gutter alone is only 8px, so keep 4px of the row inset.
+const desktop = { margin: 0, padding: 16 };
+const tablet = { margin: -8, padding: 12 };
+const phone = { margin: -8, padding: 8 };
+const webPhone = { margin: -4, padding: 8 };
+
+export function messageCardSpacing(layout: PluginHostProps["layout"]) {
+  if (!hasTouchInput(layout)) return desktop;
+  if (!layout.compact) return tablet;
+  return layout.platform === "web" ? webPhone : phone;
+}
+
 type ChatPane = EventTarget & { scrollTop: number; scrollHeight: number; clientHeight: number };
 type Header = {
   isConnected: boolean;
