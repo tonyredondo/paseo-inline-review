@@ -3,6 +3,7 @@ import type { PluginCleanup } from "@getpaseo/plugin";
 import {
   useAgent,
   useAgents,
+  usePaseo,
   useWorkspaceLayout,
   type PluginChatFooterItemProps,
   type PluginClientContext,
@@ -11,8 +12,11 @@ import {
   type PluginWorkspaceRowBadgeItemProps,
 } from "@getpaseo/plugin/client";
 import { ComposerPill, Icon, useToast, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
-import { useSyncExternalStore } from "react";
+import { useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { AppState, Pressable, Text, View } from "react-native";
+import { HostCardController } from "./host-card-controller";
+import type { WideFrameLease } from "./host-cards";
+import { retainTurnIndex, turnFinalScopeKey } from "./turn-final-store";
 import { pendingCount, registerReviewSync, subscribeReviewSync } from "./review-sync";
 import { messages, useReviewTranslation } from "./translations";
 import { openReview, useReviewComments, useReviewSender } from "./use-review";
@@ -83,12 +87,28 @@ function SendPill({ agentId, openPopover }: PluginComposerPillItemProps) {
   );
 }
 
-function Footer({ agentId, theme }: PluginChatFooterItemProps) {
+function Footer({ agentId, theme, layout, host, hostCardLease }: PluginChatFooterItemProps & { hostCardLease: WideFrameLease }) {
   const { showFooter } = usePreferences();
   const workspaceId = useAgent(agentId, agent => agent.workspaceId);
   const { pending } = useReviewComments(agentId);
-  if (!showFooter || !workspaceId || !pending.length) return null;
-  return <FooterButton {...{ workspaceId, agentId, theme }} count={pending.length} />;
+  // The first user upload can precede every assistant row. Anchor to this
+  // chat even when the pending-review action is hidden. Reply rows share
+  // the same timeline index and owner registry as the footer.
+  const anchor = useRef<View>(null);
+  const paseo = usePaseo();
+  useLayoutEffect(() => {
+    if (layout.platform !== "web") return;
+    return retainTurnIndex(turnFinalScopeKey(host.id, agentId), paseo.agents.ref(agentId).timeline);
+  }, [paseo, host.id, agentId, layout.platform]);
+  return <>
+    {layout.platform === "web" && <>
+      <View ref={anchor} style={{ display: "none" }} />
+      <HostCardController {...{ agentId, theme, layout, host, hostCardLease }} anchorRef={anchor} />
+    </>}
+    {showFooter && workspaceId && pending.length > 0
+      ? <FooterButton {...{ workspaceId, agentId, theme }} count={pending.length} />
+      : null}
+  </>;
 }
 
 function FooterButton({ workspaceId, agentId, theme, count }: Pick<PluginComposerPillItemProps, "workspaceId" | "agentId" | "theme"> & { count: number }) {
@@ -113,11 +133,14 @@ function ReviewBadge({ workspaceId, host }: PluginWorkspaceRowBadgeItemProps) {
     accessibilityLabel={t("pendingCount", { count })} />;
 }
 
-export function registerPills(client: PluginClientContext, cleanups: PluginCleanup[]) {
+export function registerPills(client: PluginClientContext, cleanups: PluginCleanup[], hostCardLease: WideFrameLease) {
   const catalog = messages();
   cleanups.push(client.addComposerPillItem({ id: "review", title: catalog.message("review"), Component: ReviewPill }));
   cleanups.push(client.addComposerPillItem({ id: "review-send", title: catalog.message("sendReview"), Component: SendPill }));
-  cleanups.push(client.addChatFooterItem({ id: "pending", Component: Footer }));
+  cleanups.push(client.addChatFooterItem({
+    id: "pending",
+    Component: props => <Footer key={turnFinalScopeKey(props.host.id, props.agentId)} {...props} hostCardLease={hostCardLease} />,
+  }));
   cleanups.push(client.addWorkspaceRowBadgeItem({
     id: "pending-review", title: catalog.message("reviews"), icon: "MessageSquareQuote", Component: ReviewBadge,
   }));

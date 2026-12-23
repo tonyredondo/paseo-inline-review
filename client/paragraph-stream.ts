@@ -1,3 +1,5 @@
+import { appendReviewParagraph } from "../shared/review.ts";
+
 export type StableParagraphDiagnostics = {
   updates: number;
   fullRebuilds: number;
@@ -15,6 +17,7 @@ export function createStableParagraphs() {
   let previousText = "";
   let processedOffset = 0;
   let committed: string[] = [];
+  let previousImages = false;
   let currentLines: string[] = [];
   let inFence = false;
   let fenceLength = 3;
@@ -31,6 +34,7 @@ export function createStableParagraphs() {
   function reset(): void {
     processedOffset = 0;
     committed = [];
+    previousImages = false;
     currentLines = [];
     inFence = false;
     fenceLength = 3;
@@ -40,7 +44,7 @@ export function createStableParagraphs() {
   function commitCurrent(): void {
     if (currentLines.length === 0) return;
     const chunk = currentLines.join("\n").trim();
-    if (chunk.length > 0) committed.push(chunk);
+    if (chunk.length > 0) previousImages = appendReviewParagraph(committed, chunk, previousImages);
     currentLines = [];
   }
 
@@ -89,7 +93,8 @@ export function createStableParagraphs() {
     const pendingLines = suffix.length > 0 ? [...currentLines, suffix] : currentLines;
     const pending = pendingLines.length > 0 ? pendingLines.join("\n").trim() : "";
     diagnostics.materializedCharacters += pending.length;
-    lastResult = pending.length > 0 ? [...committed, pending] : [...committed];
+    lastResult = [...committed];
+    if (pending.length > 0) appendReviewParagraph(lastResult, pending, previousImages);
     previousText = text;
     return lastResult;
   }

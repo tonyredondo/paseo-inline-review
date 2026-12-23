@@ -30,11 +30,11 @@ export default function contribute(client: PluginClientContext) {
 
   try {
     registerTimeline(client, hostCardLease, cleanups);
-    const userCardStyles = retainUserCardStyles();
+    const catalog = messages();
+    const userCardStyles = retainUserCardStyles(client.i18n.t(catalog, "you"));
     cleanups.push(() => releaseUserCardStyles(userCardStyles),
       disposeTurnIndexes, disposeImagePreviews, disposeUserImages, clearMarkdownCache);
 
-    const catalog = messages();
     cleanups.push(client.addAgentPanel({
       id: "review", title: catalog.message("title"), icon: "MessageSquareQuote",
       Component: props => (
@@ -61,7 +61,7 @@ export default function contribute(client: PluginClientContext) {
       cleanups.push(client.addAction({ id: action, context: "global", title: catalog.message(title) }));
       cleanups.push(client.addKeybinding({ action, combo, when: { scope } }));
     }
-    registerPills(client, cleanups);
+    registerPills(client, cleanups, hostCardLease);
     return dispose;
   } catch (error) {
     void dispose().catch(() => {});

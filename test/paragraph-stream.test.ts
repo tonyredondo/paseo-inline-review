@@ -2,7 +2,35 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { createStableParagraphs } from "../client/paragraph-stream.ts";
-import { splitParagraphs } from "../shared/review.ts";
+import { locateReviewComment, splitParagraphs } from "../shared/review.ts";
+
+test("standalone photos across blank lines form one gallery as the answer streams", () => {
+  const first = "![A](file:///a.jpg)";
+  const second = "[![B](/b.jpg)](https://example.com)";
+  const last = "![C](/c.jpg) ![D](/d.jpg)";
+  const group = [first, second, last].join("\n");
+  const stream = createStableParagraphs();
+  for (const gap of ["\n\n", "\n \t\n\n", "\r\n\r\n"]) {
+    const text = ["Photos", first, second, last, "Caption", first].join(gap);
+    for (let i = 1; i < text.length; i++) {
+      assert.deepEqual(stream.update(text.slice(0, i)), splitParagraphs(text.slice(0, i)));
+    }
+    const expected = ["Photos", group, "Caption", first];
+    assert.deepEqual(stream.update(text), expected);
+    assert.deepEqual(splitParagraphs(text), expected);
+    const old = {
+      paragraphIndex: 2, paragraphText: second,
+      target: { kind: "image" as const, path: [0], imageIndex: 0, url: "/b.jpg", alt: "B" },
+    };
+    const resolved = locateReviewComment(old, stream.update(text));
+    assert.equal(resolved?.paragraphIndex, 1);
+    assert.equal(resolved?.target.imageIndex, 1);
+  }
+  for (const middle of ["Caption", "![C](/c.jpg) caption", "[Link](/c.jpg)", "![unfinished](/c", "```md\n" + first + "\n```", "<details>\n" + second + "\n</details>"]) {
+    const parts = [first, middle, last];
+    assert.deepEqual(stream.update(parts.join("\n\n")), parts);
+  }
+});
 
 test("incremental paragraphs match the canonical splitter at every append boundary", () => {
   const paragraphs = createStableParagraphs();

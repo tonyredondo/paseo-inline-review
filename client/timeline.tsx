@@ -1,4 +1,4 @@
-import { readableInk, withAlpha } from "./colors";
+import { outgoingColors, readableInk, withAlpha } from "./colors";
 import { targetLabel, useReviewTranslation } from "./translations";
 import type { PluginClientContext, PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import type { PluginCleanup, PluginTheme } from "@getpaseo/plugin";
@@ -10,6 +10,7 @@ import {
 import { useAgent, usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { classifyLocalFileLink, type LocalFileTarget } from "../shared/markdown-parse";
 import { CommentInput } from "./comment-input";
+import { AgentMessageCard, agentMessageSchema } from "./agent-message";
 import { FileRequest } from "./panel";
 import { useCopy } from "./use-copy";
 import { useReviewAgent, useReviewReadStatus } from "./use-review";
@@ -673,46 +674,51 @@ function UserMessageCard({
   }, [provider, host.id, agentId, user, text, loadImages]);
   const images = user?.images?.length ? user.images : media && media.identity === user ? media.result.images : [];
   const { copied, copy } = useCopy(item.data.text);
-
+  const { ink, muted, background } = useMemo(() => outgoingColors(theme.colors), [theme.colors]);
   const styles = useMemo(
     () => ({
       root: {
-        // Flex-based Markdown rows need the timeline's width to measure text.
-        alignSelf: "stretch",
+        alignSelf: "flex-end",
         maxWidth: "100%",
-        backgroundColor: theme.colors.surface2,
+        backgroundColor: background,
         borderRadius: 8,
-        borderTopWidth: 1,
-        borderRightWidth: 1,
-        borderBottomWidth: 1,
-        borderTopColor: theme.colors.border,
-        borderRightColor: theme.colors.border,
-        borderBottomColor: theme.colors.border,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
         borderLeftWidth: 5,
-        borderLeftColor: withAlpha(theme.colors.accent, 0.35),
-        paddingHorizontal: 10,
-        paddingTop: 12,
-        paddingBottom: 2,
+        borderRightWidth: 5,
+        borderLeftColor: withAlpha(ink, 0.35),
+        borderRightColor: withAlpha(ink, 0.35),
+        paddingHorizontal: 16,
+        paddingBottom: 4,
         marginVertical: 2,
       } as const,
+      sender: {
+        color: ink, fontSize: theme.fontSize?.sm ?? 12, fontWeight: "600",
+        lineHeight: layout.compact ? 27 : 32, marginLeft: -8,
+      } as const,
       time: {
-        color: theme.colors.foregroundMuted,
-        fontSize: theme.fontSize?.sm ?? 11,
+        color: muted,
+        fontSize: theme.fontSize?.sm ?? 12,
         textAlign: "right",
       } as const,
-      footer: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 } as const,
+      // Match the reply's 12px right inset and 18px control, keeping a 32px pressable.
+      footer: {
+        flexDirection: "row", alignItems: "center", justifyContent: "flex-end",
+        gap: 8, marginRight: 12 - 16, marginBottom: (18 - 32) / 2,
+      } as const,
       copy: { minHeight: 32, minWidth: 18, alignItems: "center", justifyContent: "center" } as const,
     }),
-    [theme],
+    [theme, ink, muted, background, layout.compact],
   );
   return (
     <View testID="inline-review-user-message" style={styles.root}>
       {images.length > 0 ? <UserImageAttachments images={images} theme={theme} compact={layout.compact} /> : null}
+      <Text style={styles.sender}>{t("you")}</Text>
       <Markdown>{item.data.text}</Markdown>
       <View style={styles.footer}>
         <Text style={styles.time}>{timestampLabel(timestamp)}</Text>
         <Pressable accessibilityRole="button" accessibilityLabel={copied ? t("copiedUser") : t("copyUser")} accessibilityLiveRegion="polite" hitSlop={13} onPress={() => void copy()} style={styles.copy}>
-          <Icon name={copied ? "Check" : "Copy"} size={14} color={copied ? readableInk(theme.colors.accent, theme.colors.surface2) : theme.colors.foregroundMuted} />
+          <Icon name={copied ? "Check" : "Copy"} size={14} color={copied ? ink : styles.time.color} />
         </Pressable>
       </View>
     </View>
@@ -726,17 +732,19 @@ function SentReviewCard({
   const t = useReviewTranslation();
   const parsed = useMemo(() => parseReviewMessage(item.data.text), [item.data.text]);
   const [open, setOpen] = useState(false);
+  const { ink, muted, background } = useMemo(() => outgoingColors(theme.colors), [theme.colors]);
   const styles = useMemo(
     () => ({
       card: {
+        alignSelf: "stretch",
         borderColor: theme.colors.border,
         borderWidth: 1,
         borderRadius: 10,
-        backgroundColor: theme.colors.surface1,
+        backgroundColor: background,
       } as const,
       header: { flexDirection: "row", alignItems: "center", gap: 8, padding: 10 } as const,
       title: { color: theme.colors.foreground, fontWeight: "600", fontSize: theme.fontSize?.base ?? 13, flex: 1 } as const,
-      badge: { color: readableInk(theme.colors.accent, theme.colors.surface1), fontSize: theme.fontSize?.sm ?? 11, fontWeight: "600" } as const,
+      badge: { color: ink, fontSize: theme.fontSize?.sm ?? 11, fontWeight: "600" } as const,
       note: {
         color: theme.colors.foreground,
         fontSize: theme.fontSize?.content ?? 14,
@@ -746,9 +754,9 @@ function SentReviewCard({
       } as const,
       entry: { paddingHorizontal: 10, paddingVertical: 8, gap: 3 } as const,
       entryBorder: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.border } as const,
-      quote: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, fontStyle: "italic" } as const,
+      quote: { color: muted, fontSize: theme.fontSize?.sm ?? 12, fontStyle: "italic" } as const,
       codeHeader: {
-        color: theme.colors.foregroundMuted,
+        color: muted,
         fontSize: theme.fontSize?.sm ?? 11,
         fontWeight: "600",
         marginBottom: 4,
@@ -769,8 +777,8 @@ function SentReviewCard({
         minHeight: 22,
       } as const,
       codeSelectedRow: {
-        backgroundColor: withAlpha(theme.colors.accent, 0.16),
-        borderLeftColor: theme.colors.accent,
+        backgroundColor: background,
+        borderLeftColor: ink,
       } as const,
       codeLineNumber: {
         color: theme.colors.foregroundMuted,
@@ -781,7 +789,7 @@ function SentReviewCard({
         textAlign: "right",
         userSelect: "none",
       } as const,
-      codeSelectedLineNumber: { color: readableInk(theme.colors.accent, theme.colors.surface1) } as const,
+      codeSelectedLineNumber: { color: ink } as const,
       codeLineText: {
         color: theme.colors.foreground,
         fontFamily: Platform.OS === "ios"
@@ -795,16 +803,16 @@ function SentReviewCard({
       } as const,
       comment: { color: theme.colors.foreground, fontSize: theme.fontSize?.content ?? 14, lineHeight: Math.round((theme.fontSize?.content ?? 14) * 1.5) } as const,
     }),
-    [theme, parsed.entries.length],
+    [theme, parsed.entries.length, ink, muted, background],
   );
   const count = parsed.entries.length;
   return (
     <View testID="inline-review-sent" style={styles.card}>
-      <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} onPress={() => setOpen((value) => !value)} style={styles.header}>
+      <Pressable accessibilityRole="button" aria-expanded={open} onPress={() => setOpen((value) => !value)} style={styles.header}>
         <Icon name="MessageSquareQuote" size={14} color={styles.badge.color} />
         <Text style={styles.title}>{t("sentCard")}</Text>
         <Text style={styles.badge}>{t("commentCount", { count })}</Text>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 11 }}>{open ? "▼" : "▶"}</Text>
+        <Text style={{ color: muted, fontSize: theme.fontSize?.sm ?? 11 }}>{open ? "▼" : "▶"}</Text>
       </Pressable>
       {open || count === 0 ? (
         <View>
@@ -1319,6 +1327,14 @@ export function registerTimeline(
     Component: SentReviewCard,
   }));
   cleanups.push(client.addTimelineRenderer({
+    kind: "inline-review-agent-message",
+    version: 1,
+    schema: agentMessageSchema,
+    Component: props => (
+      <AgentMessageCard key={JSON.stringify([props.host.id, props.agentId, props.item.data.callId])} {...props} />
+    ),
+  }));
+  cleanups.push(client.addTimelineRenderer({
     kind: "user-message-card",
     version: 1,
     schema: userMessageCardSchema,
@@ -1354,6 +1370,24 @@ export function registerTimeline(
             },
           },
         ],
+      };
+    },
+  }));
+  // Paseo delivers peer messages as tool calls. Lifecycle notifications
+  // can carry the same tool name, so only claim an actual message event.
+  cleanups.push(client.addTimelineTransformer({
+    id: "inline-review-agent-message",
+    query: { itemType: "tool_call" },
+    transform({ item }) {
+      const message = item.agentMessage;
+      if (message?.event !== "message" || item.status !== "completed") return undefined;
+      return {
+        items: [{
+          type: "plugin",
+          kind: "inline-review-agent-message",
+          version: 1,
+          data: { callId: item.callId, sender: message.sender, text: message.text },
+        }],
       };
     },
   }));

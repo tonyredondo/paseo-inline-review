@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
+import { messageColors } from "../client/colors.ts";
 
 type Element = { type: string | ((props: Record<string, unknown>) => unknown); props: Record<string, unknown> };
 type Slot = { value?: unknown; cleanup?: () => void };
@@ -14,6 +15,7 @@ const bridge = {
   errors: [] as string[],
   copy: (_text: string): Promise<void> => Promise.reject(new Error("Missing fixture")),
   provider: "claude",
+  agents: [] as { id: string; hostId: string; title: string }[],
   loadImages: async (_input: unknown) => ({ status: "ready", images: [{ path: "/daemon/photo.png", alt: "Image" }] }),
 };
 const hostModules: Record<string, string> = {
@@ -25,25 +27,44 @@ const hostModules: Record<string, string> = {
   "react-native": `export const View='View', Text='Text', Pressable='Pressable', Image='Image', ScrollView='ScrollView', Modal='Modal', SafeAreaView='SafeAreaView', ActivityIndicator='ActivityIndicator';
     export const Platform=__bridge.platform, StyleSheet={hairlineWidth:1,create:v=>v}, PanResponder={create:v=>({panHandlers:v})}, Linking={openURL:()=>{}};`,
   "@getpaseo/plugin": "export const defineRpc=v=>v, defineSettings=v=>v, defineSubscription=v=>v;",
-  "@getpaseo/plugin/client": "export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null, useTabState=()=>[], defineTranslations=v=>v, useTranslation=({resources})=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources.en[key]??resources.en[key+(args.count===1?'_one':'_other')])}); export const useRpc=contract=>contract.name==='review.user-images'?__bridge.loadImages:()=>{}, usePaseo=()=>({agents:{ref:()=>({timeline:{subscribe:()=>Object.assign(()=>{},{ready:new Promise(()=>{})})}})}}), useAgent=(_id,selector)=>selector({provider:__bridge.provider}), useSettings=()=>{};",
+  "@getpaseo/plugin/client": `export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null, useTabState=()=>[], defineTranslations=v=>v, useTranslation=({resources})=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources.en[key]??resources.en[key+(args.count===1?'_one':'_other')])}); export const useRpc=contract=>contract.name==='review.user-images'?__bridge.loadImages:()=>{}, usePaseo=()=>({agents:{ref:()=>({timeline:{subscribe:()=>Object.assign(()=>{},{ready:new Promise(()=>{})})}})}}), useSettings=()=>{};
+    export const useHosts=()=>[{serverId:"remote",label:"Build Mac"}],
+      useAgents=({hosts,where})=>__bridge.agents.filter(a=>hosts.includes(a.hostId)&&where(a)),
+      useAgent=(ref,selector)=>selector({provider:__bridge.provider,...(typeof ref==="string"
+        ?__bridge.agents.find(a=>a.hostId==="host"&&a.id===ref):ref)});`,
   "@getpaseo/plugin/client/ui": `export const ScrollView='ScrollView', Loading='Loading', SettingsRow='SettingsRow', SettingsSection='SettingsSection', SettingsSwitch='SettingsSwitch', Shortcut='Shortcut', Markdown='Markdown'; export const copyText=text=>__bridge.copy(text), useToast=()=>({error:message=>__bridge.errors.push(message)});
     export const Icon='Icon', Modal='Modal', TextInput='TextInput', FlatList='FlatList';`,
 };
 const bundle = await build({
-  stdin: { contents: 'export { UserMessageCard } from "./client/timeline"; export { publishTimelineUsers } from "./client/timeline-users"; export { disposeTurnIndexes } from "./client/turn-final-store";', resolveDir: process.cwd(), loader: "tsx" },
+  stdin: { contents: `
+    export { AgentMessageCard } from "./client/agent-message";
+    export { UserMessageCard, SentReviewCard } from "./client/timeline";
+    export { publishTimelineUsers } from "./client/timeline-users";
+    export { disposeTurnIndexes } from "./client/turn-final-store";
+    export { revealExpandedHeader } from "./client/web";
+  `, resolveDir: process.cwd(), loader: "tsx" },
   bundle: true, write: false, format: "cjs", platform: "node", jsx: "automatic",
   plugins: [{ name: "user-copy-host", setup(builder) {
-    // Export the private component only in this test bundle.
+    // Export the private components only in this test bundle.
     builder.onLoad({ filter: /client\/timeline\.tsx$/ }, args => ({
-      contents: readFileSync(args.path, "utf8").replace("function UserMessageCard(", "export function UserMessageCard("), loader: "tsx",
+      contents: readFileSync(args.path, "utf8").replace(/function (UserMessageCard|SentReviewCard)\(/g, "export function $1("), loader: "tsx",
     }));
     builder.onResolve({ filter: /^(react|react-native|@getpaseo\/plugin)(\/.*)?$/ }, args => ({ path: args.path, namespace: "host" }));
     builder.onLoad({ filter: /.*/, namespace: "host" }, args => ({ contents: hostModules[args.path], loader: "js" }));
   } }],
 });
-const module = { exports: {} as { UserMessageCard(props: Record<string, unknown>): unknown; publishTimelineUsers(scope: string, rows: unknown[]): void; disposeTurnIndexes(): void } };
+type Card = (props: Record<string, unknown>) => Element;
+const module = { exports: {} as {
+  AgentMessageCard: Card;
+  UserMessageCard: Card;
+  SentReviewCard: Card;
+  revealExpandedHeader(view: unknown): (() => void) | undefined;
+  publishTimelineUsers(scope: string, rows: unknown[]): void;
+  disposeTurnIndexes(): void;
+} };
 runInNewContext(`(function(module,exports){${bundle.outputFiles[0].text}})(module,module.exports);`, {
-  module, __bridge: bridge, URL,
+  module, __bridge: bridge, URL, AbortController,
+  requestAnimationFrame: (fn: () => void) => fn(),
   setTimeout(callback: () => void, delay: number) { const id = ++nextTimer; timers.set(id, { callback, delay }); return id; },
   clearTimeout(id: number) { timers.delete(id); },
 });
@@ -59,11 +80,15 @@ class Fixture {
   tree: unknown;
   requests: Array<{ text: string; resolve(): void; reject(error: Error): void }> = [];
   props: Record<string, unknown>;
-  constructor(text: string, compact = true) {
+  readonly card: Card;
+  constructor(text: string, compact = true, sender?: { id: string; title?: string; serverId?: string } | "review") {
+    this.card = sender === "review" ? module.exports.SentReviewCard
+      : sender ? module.exports.AgentMessageCard : module.exports.UserMessageCard;
     bridge.errors = []; timers.clear();
     bridge.copy = text => new Promise<void>((resolve, reject) => this.requests.push({ text, resolve, reject }));
     this.props = { host: { id: "host" }, agentId: "agent", item: { data: { messageId: "m", text } }, timestamp: new Date(0), layout: { platform: bridge.platform.OS, compact }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } };
-    module.exports.publishTimelineUsers("4:hostagent", [{ user: { messageId: "m", timestamp: 0, text } }]);
+    if (sender && sender !== "review") this.props.item = { data: { callId: "delivery", sender, text } };
+    if (!sender) module.exports.publishTimelineUsers("4:hostagent", [{ user: { messageId: "m", timestamp: 0, text } }]);
     this.render();
   }
   state(initial: unknown): [unknown, (value: unknown) => void] {
@@ -77,7 +102,11 @@ class Fixture {
   }
   render(): void {
     this.cursor = 0; bridge.current = this;
-    try { this.tree = module.exports.UserMessageCard(this.props); } finally { bridge.current = null; }
+    try {
+      let node = this.card(this.props);
+      while (typeof node.type === "function") node = node.type(node.props) as Element;
+      this.tree = node;
+    } finally { bridge.current = null; }
   }
   button(): Element { return descendants(this.tree).find(node => node.props.accessibilityRole === "button")!; }
   copied(): boolean { return descendants(this.button()).some(node => node.type === "Icon" && node.props.name === "Check"); }
@@ -93,6 +122,19 @@ test("phone and tablet user cards copy the original Markdown and confirm only cl
     const fixture = new Fixture(text, compact);
     try {
       assert.ok(fixture.button());
+      const card = (fixture.tree as Element).props.style as Record<string, unknown>;
+      assert.equal(card.alignSelf, "flex-end");
+      assert.equal(card.maxWidth, "100%");
+      assert.equal(card.borderLeftWidth, 5);
+      assert.equal(card.borderRightWidth, 5);
+      assert.equal(card.borderRightColor, card.borderLeftColor);
+      const footer = descendants(fixture.tree).find(node => Array.isArray(node.props.children) && node.props.children.includes(fixture.button()));
+      const layout = footer?.props.style as Record<string, number>;
+      assert.equal(layout.gap, 8);
+      assert.equal(layout.marginRight + Number(card.paddingHorizontal), 12);
+      assert.equal(layout.marginBottom + Number(card.paddingBottom) + (fixture.button().props.style as { minHeight: number }).minHeight / 2, 13);
+      assert.ok(descendants(fixture.tree).some(node => node.type === "Text" && node.props.children === "You"));
+      assert.equal(descendants(fixture.tree).find(node => node.type === "Markdown")?.props.children, text);
       assert.equal(fixture.button().props.accessibilityLabel, "Copy user message");
       const target = fixture.button().props.style as { minHeight: number; minWidth: number };
       const hitSlop = (fixture.button().props.hitSlop as number | undefined) ?? 0;
@@ -166,4 +208,104 @@ test("mobile uses public attachment metadata for every provider before session r
       assert.equal((rail.props.images as Array<{ path: string }>)[0].path, "/paseo/attachment.png");
     } finally { fixture.dispose(); }
   }
+});
+
+test("sent reviews keep a full-width disclosure in the user's blue palette", () => {
+  const { background, ink } = messageColors("user", "#aaaaaa");
+  for (const compact of [false, true]) {
+    const fixture = new Fixture('Review:\n\n[1] On: "Code block 1, line 1:\\n>>> example"\nComment: "Review this"', compact, "review");
+    try {
+      for (const open of [false, true, false]) {
+        const card = fixture.tree as Element;
+        const style = card.props.style as Record<string, unknown>;
+        assert.equal(style.alignSelf, "stretch");
+        assert.equal(style.borderRadius, 10);
+        assert.equal(style.borderWidth, 1);
+        assert.equal(style.backgroundColor, background);
+        assert.equal(descendants(card).find(node => node.props.name === "MessageSquareQuote")?.props.color, ink);
+        assert.equal(fixture.button().props["aria-expanded"], open);
+        assert.equal(descendants(card).some(node => node.props.children === "Review this"), open);
+        if (open) {
+          const line = descendants(card).find(node => Array.isArray(node.props.style) && node.props.style[1]?.borderLeftColor);
+          const selected = (line?.props.style as Record<string, string>[])[1];
+          assert.equal(selected.backgroundColor, background);
+          assert.equal(selected.borderLeftColor, ink);
+        }
+        fixture.press(); fixture.render();
+      }
+    } finally { fixture.dispose(); }
+  }
+});
+
+test("incoming messages default to a labeled disclosure and copy the full original report", async () => {
+  const text = "Results\n\n  log.txt\n" + "x".repeat(4096);
+  for (const os of ["ios", "android", "web"]) {
+    bridge.platform.OS = os;
+    const fixture = new Fixture(text, os !== "web", { id: "peer", title: "Test runner" });
+    const body = () => descendants(fixture.tree).find(node => node.props.selectable);
+    try {
+      assert.match(String(fixture.button().props.accessibilityLabel), /^Message from agent Test runner at /);
+      assert.equal(fixture.button().props["aria-expanded"], false);
+      assert.equal(body(), undefined);
+      fixture.press(); fixture.render();
+      assert.equal(fixture.button().props["aria-expanded"], true);
+      assert.equal(body()?.props.children, text);
+      const [, copy, collapse] = descendants(fixture.tree).filter(node => node.props.accessibilityRole === "button");
+      (copy.props.onPress as () => void)();
+      assert.equal(fixture.requests[0].text, text);
+      fixture.requests[0].resolve(); await fixture.settle();
+      assert.ok(descendants(fixture.tree).some(node => node.props.children === "Copied"));
+      (collapse.props.onPress as () => void)(); fixture.render();
+      assert.equal(fixture.button().props["aria-expanded"], false);
+      assert.equal(body(), undefined);
+    } finally { fixture.dispose(); }
+  }
+});
+
+test("only a pinned transcript follows an opened report until the reader interacts", () => {
+  bridge.platform.OS = "web";
+  for (const action of ["wheel", "pointerdown", "keydown", "unmount", "unpinned"]) {
+    let reveals = 0;
+    const ownerDocument = new EventTarget();
+    const atEnd = 700;
+    const pane = Object.assign(new EventTarget(), {
+      scrollTop: action === "unpinned" ? 350 : atEnd, scrollHeight: 1300, clientHeight: 600,
+    });
+    const header = {
+      ownerDocument, isConnected: true, getAttribute: () => "true", closest: () => pane,
+      scrollIntoView() { reveals++; pane.scrollTop = 90; },
+    };
+    const scroll = (top: number) => {
+      pane.scrollTop = top;
+      pane.dispatchEvent(new Event("scroll"));
+    };
+    const release = module.exports.revealExpandedHeader(header);
+    scroll(90);
+    assert.equal(reveals, 1);
+    scroll(atEnd);
+    const expected = action === "unpinned" ? 1 : 2;
+    assert.equal(reveals, expected, "only correct Paseo's return to the bottom");
+    if (action === "unmount") release?.();
+    else ownerDocument.dispatchEvent(new Event(action));
+    scroll(atEnd);
+    assert.equal(reveals, expected, "stop correcting once the reader takes over");
+    release?.();
+  }
+});
+
+test("remote sender lookup is scoped to its host and missing metadata never borrows a local title", () => {
+  bridge.agents = [
+    { hostId: "host", id: "same", title: "Local title" },
+    { hostId: "remote", id: "other", title: "Another build" },
+    { hostId: "remote", id: "same", title: "Remote title" },
+  ];
+  const fixture = new Fixture("Report", true, { id: "same", serverId: "remote" });
+  try {
+    assert.match(String(fixture.button().props.accessibilityLabel), /Build Mac · Remote title/);
+    fixture.press(); fixture.render();
+    bridge.agents.pop(); fixture.render();
+    assert.match(String(fixture.button().props.accessibilityLabel), /Build Mac · same/);
+    assert.equal(fixture.button().props["aria-expanded"], true);
+    assert.ok(descendants(fixture.tree).some(node => node.props.children === "Report"));
+  } finally { fixture.dispose(); bridge.agents = []; }
 });

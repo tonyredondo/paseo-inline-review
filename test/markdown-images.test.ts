@@ -32,7 +32,7 @@ const hostModules: Record<string, string> = {
     export const Linking = { openURL: () => {} };
   `,
   "@getpaseo/plugin": "export const defineRpc = v=>v, defineSettings=v=>v, defineSubscription=v=>v;",
-  "@getpaseo/plugin/client": "export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null, useTabState=()=>[], defineTranslations=v=>v, useTranslation=({resources})=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources[__hooks.locale][key]??resources[__hooks.locale][key+(args.count===1?'_one':'_other')])}); export const useRpc = contract => __hooks.rpc(contract.name), usePaseo = () => null, useAgent=()=>null, useSettings=()=>({status:\"ready\",values:{}});",
+  "@getpaseo/plugin/client": "export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null, useTabState=()=>[], defineTranslations=v=>v, useTranslation=({resources})=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources[__hooks.locale][key]??resources[__hooks.locale][key+(args.count===1?'_one':'_other')])}); export const useRpc = contract => __hooks.rpc(contract.name), usePaseo = () => __hooks.paseo, useAgent=()=>null, useSettings=()=>({status:\"ready\",values:{}});",
   "@getpaseo/plugin/client/ui": "export const ScrollView='ScrollView', Loading='Loading', SettingsRow='SettingsRow', SettingsSection='SettingsSection', SettingsSwitch='SettingsSwitch', Shortcut='Shortcut', Markdown='Markdown'; export const copyText = () => {}; export const Modal='Modal', Icon = 'Icon', TextInput = 'TextInput', useToast = () => __hooks.toast; export const FlatList = props => props.data.slice(0, props.initialNumToRender).map((item, index) => props.renderItem({ item, index }));",
 };
 
@@ -68,6 +68,7 @@ const module = { exports: {} as { MarkdownText: Component; FileCodeBlock: Compon
 const openedUrls: string[] = [];
 const keys = new Set<(event: Record<string, unknown>) => void>();
 const hooks = {
+  paseo: {},
   locale: "en",
   toast: { show: (message: string) => notices.push(message), error: (message: string) => errors.push(message) },
   filePicker: async (_options: { suggestedName: string }): Promise<unknown> => { throw new Error("Unexpected download picker"); },
@@ -80,7 +81,9 @@ const hooks = {
 };
 const notices: string[] = [], errors: string[] = [];
 runInNewContext(`(function(module, exports) {\n${bundle.outputFiles[0].text}\n})(module, exports);`, {
-  module, exports: module.exports, setTimeout, clearTimeout, URL, Error, atob,
+  module, exports: module.exports, URL, Error, atob,
+  setTimeout: (callback: () => void, delay: number) => setTimeout(callback, delay),
+  clearTimeout: (timer: ReturnType<typeof setTimeout>) => clearTimeout(timer),
   showSaveFilePicker: (options: { suggestedName: string }) => hooks.filePicker(options),
   __hooks: hooks,
   addEventListener: (_name: string, listener: (event: Record<string, unknown>) => void) => keys.add(listener),
@@ -525,6 +528,59 @@ test("gallery downloads match file-preview support and require a local target", 
   hooks.platform.OS = "web";
 });
 
+test("the strip positions the selected thumbnail after layout, including the first image", () => {
+  const fixture = new GalleryFixture(true);
+  try {
+    const positions: number[] = [];
+    const thumbLayout = () => {
+      const { props } = descendants(fixture.tree).find(element => element.props.renderItem)!;
+      (props.ref as { current: unknown }).current = {
+        scrollToIndex: ({ index, viewPosition }: { index: number; viewPosition: number }) => {
+          positions.push(index * 84 + 84 * viewPosition);
+        },
+      };
+      assert.equal(typeof props.onLayout, "function");
+      (props.onLayout as () => void)();
+    };
+    thumbLayout();
+    assert.equal(positions.at(-1), 0);
+    fixture.press("Next image");
+    fixture.press("Enlarge image");
+    thumbLayout();
+    assert.equal(positions.at(-1), 126);
+  } finally { fixture.dispose(); }
+});
+
+test("identical thumbnail paths on different installations never reuse the other host's bytes", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fixture = new GalleryFixture();
+  const preview = descendants(fixture.tree).find(element =>
+    typeof element.type === "function" && element.type.name === "ImagePreview")!;
+  const calls: string[] = [];
+  const first = {}, second = {};
+  try {
+    for (const host of [first, second, first]) {
+      hooks.paseo = host;
+      const bytes = host === first ? "AQ==" : "Ag==";
+      const load = async () => {
+        calls.push(bytes);
+        return { ok: true, base64: bytes, mimeType: "image/png", fileVersion: "1" };
+      };
+      hooks.rpc = () => load;
+      const scope = new HookScope();
+      const renderPreview = () => scope.render(preview.type as Component, preview.props);
+      renderPreview();
+      t.mock.timers.tick(80);
+      await new Promise(resolve => setImmediate(resolve));
+      const img = descendants(renderPreview()).find(el => el.props.source);
+      assert.ok(img);
+      assert.equal((img.props.source as { uri: string }).uri, "data:image/png;base64," + bytes);
+      scope.dispose();
+    }
+    assert.deepEqual(calls, ["AQ==", "Ag=="]);
+  } finally { hooks.paseo = {}; fixture.dispose(); }
+});
+
 test("carousel selection, thumbnails and shrinking streamed groups retain a valid current image", () => {
   const fixture = new GalleryFixture(true);
   try {
@@ -626,6 +682,25 @@ test("returning to a loaded full image and reopening it reuses the cached payloa
     assert.equal(fixture.requests.length, 2);
     assert.equal(descendants(fixture.fullTree)[0].props.uri, "data:image/png;base64,FIRST");
   } finally { fixture.dispose(); }
+});
+
+test("the viewer explains missing images without rendering the daemon's filesystem paths", async () => {
+  for (const [locale, expected] of [["es", "No se encontró la imagen."], ["en", "Image not found."]]) {
+    hooks.locale = locale;
+    const fixture = new GalleryFixture();
+    try {
+      fixture.press(locale === "es" ? "Ampliar imagen" : "Enlarge image");
+      fixture.requests[0].resolve({ ok: false, error: "ENOENT: no such file or directory, open '/remote/private.jpg'" });
+      await fixture.settle();
+      assert.ok(visibleText(fixture.fullTree).includes(expected));
+      assert.doesNotMatch(visibleText(fixture.fullTree), /ENOENT|private\.jpg/);
+      fixture.press(locale === "es" ? "Reintentar imagen completa" : "Retry full image", fixture.fullTree);
+      fixture.requests[1].resolve({ ok: false, error: "EACCES: permission denied, open '/remote/private.jpg'" });
+      await fixture.settle();
+      assert.doesNotMatch(visibleText(fixture.fullTree), /EACCES|private\.jpg/);
+      assert.match(visibleText(fixture.fullTree), /No se pudo mostrar|Could not display/);
+    } finally { fixture.dispose(); hooks.locale = "en"; }
+  }
 });
 
 test("full-image errors support retry, decode errors, and the existing file-preview fallback", async () => {

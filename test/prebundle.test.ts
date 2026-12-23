@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 
 import { build } from "esbuild";
+import type { PluginTimelineTransformerContribution } from "@getpaseo/plugin/client";
 
 import { buildClientBundle } from "../scripts/build-client.mjs";
 
@@ -144,6 +145,36 @@ test("the manifest and the pinned client SDK target the same Paseo release", () 
   assert.equal(packageJson.devDependencies["@getpaseo/plugin"], "0.22.3");
 });
 
+function checkAgentMessages(
+  { transform }: PluginTimelineTransformerContribution<"tool_call">,
+  schemas: Map<string, { parse(input: unknown): unknown }>,
+) {
+  const tool = {
+    type: "tool_call" as const, callId: "paseo-agent-message:delivery", name: "agent_message",
+    status: "completed" as const, error: null, detail: { type: "plain_text" as const, text: "tool summary" },
+  };
+  const message = {
+    event: "message" as const, sender: { id: "agent", serverId: "remote", title: "Test runner" },
+    text: "Results\n\n  log.txt\n" + "x".repeat(4096),
+  };
+  const project = (item: Parameters<typeof transform>[0]["item"]) => transform({ item, phase: "complete" });
+  assert.equal(project(tool), undefined, "a tool name alone cannot identify a sender");
+  for (const status of ["running", "canceled", "failed"] as const) {
+    assert.equal(project({ ...tool, status, agentMessage: message }), undefined);
+  }
+  for (const event of ["finished", "errored", "permission-required", "closed"] as const) {
+    assert.equal(project({ ...tool, agentMessage: { ...message, event } }), undefined);
+  }
+  for (const sender of [message.sender, { id: "untitled" }]) {
+    const result = project({ ...tool, agentMessage: { ...message, sender } });
+    assert.equal(result?.items.length, 1);
+    const row = result.items[0];
+    assert.equal(row.kind, "inline-review-agent-message");
+    const data = schemas.get(row.kind)?.parse(JSON.parse(JSON.stringify(row.data)));
+    assert.deepEqual(data, { callId: tool.callId, sender, text: message.text });
+  }
+}
+
 test("the compiled plugin registers timeline first and releases partial and complete installations", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { createRequire } = await import("node:module");
@@ -158,6 +189,8 @@ test("the compiled plugin registers timeline first and releases partial and comp
     const registered: string[] = [];
     const live = new Set<string>();
     const titles: string[] = [];
+    const tools: PluginTimelineTransformerContribution<"tool_call">[] = [];
+    const schemas = new Map<string, { parse(input: unknown): unknown }>();
     function track(key: string) {
       if (key === failAt) throw new Error(failAt);
       registered.push(key);
@@ -166,12 +199,17 @@ test("the compiled plugin registers timeline first and releases partial and comp
       return () => { assert.ok(live.delete(id), "double cleanup " + id); };
     }
     const host = new Proxy({
+      i18n: translations,
       subscribe: () => Object.assign(track("subscribe"), { ready: Promise.resolve() }),
     } as Record<string, unknown>, {
       get(target, key: string) {
         if (key in target) return target[key];
         assert.match(key, /^add/);
-        return (value: { title?: string }) => {
+        return (value: { title?: string; query?: { itemType: string }; kind?: string; schema?: { parse(input: unknown): unknown } }) => {
+          if (key === "addTimelineRenderer" && value.kind && value.schema) schemas.set(value.kind, value.schema);
+          if (key === "addTimelineTransformer" && value.query?.itemType === "tool_call") {
+            tools.push(value as PluginTimelineTransformerContribution<"tool_call">);
+          }
           if (value.title) titles.push(translations.resolve(value.title));
           return track(key);
         };
@@ -191,8 +229,10 @@ test("the compiled plugin registers timeline first and releases partial and comp
     });
     if (failAt === "success") {
       const dispose = module.exports.default(host);
-      assert.deepEqual(registered.slice(0, 7), [
-        ...Array(4).fill("addTimelineRenderer"), ...Array(3).fill("addTimelineTransformer"),
+      assert.equal(tools.length, 1, "register one transformer for incoming agent messages");
+      checkAgentMessages(tools[0], schemas);
+      assert.deepEqual(registered.slice(0, 9), [
+        ...Array(5).fill("addTimelineRenderer"), ...Array(4).fill("addTimelineTransformer"),
       ]);
       assert.equal(registered.filter(key => key === "subscribe").length, 1);
       assert.ok(titles.includes("Resumen de revisión"));

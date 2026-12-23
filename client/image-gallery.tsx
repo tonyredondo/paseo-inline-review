@@ -1,7 +1,7 @@
 import { readableInk } from "./colors";
 import { useReviewTranslation } from "./translations";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useRpc } from "@getpaseo/plugin/client";
+import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { FlatList, Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -54,6 +54,9 @@ function ImagePreview({ image, target, theme, compact, enabled, thumbnail, onLoa
   onOpen(): void;
 }) {
   const t = useReviewTranslation();
+  // The installation API is shared by the main preview and its thumbnail
+  // strip, while identical paths on other daemons have a different owner.
+  const scope = usePaseo();
   const loadThumbnail = useRpc(localImagePreviewRpc);
   const [state, setState] = useState<ThumbnailState>({ status: "idle" });
   const [remoteError, setRemoteError] = useState(false);
@@ -63,9 +66,9 @@ function ImagePreview({ image, target, theme, compact, enabled, thumbnail, onLoa
   useEffect(() => {
     if (!target) return;
     return retainImagePreview(target.path, loadThumbnail, setState, {
-      autoLoad: enabled, maxEdge, quality,
+      autoLoad: enabled, maxEdge, quality, scope,
     });
-  }, [enabled, loadThumbnail, maxEdge, quality, target?.path]);
+  }, [enabled, loadThumbnail, maxEdge, quality, scope, target?.path]);
 
   const label = imageLabel(image, t);
   const uri = remoteError ? null : target
@@ -96,7 +99,7 @@ function ImagePreview({ image, target, theme, compact, enabled, thumbnail, onLoa
           onLoad();
           setRemoteError(false);
           setAttempt((value) => value + 1);
-          if (target) retryImagePreview(target.path, { maxEdge, quality });
+          if (target) retryImagePreview(target.path, { maxEdge, quality, scope });
         }} style={{ paddingVertical: 8, paddingHorizontal: 14, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
           <Text style={{ color: readableInk(theme.colors.accent, theme.colors.surface1), fontSize: 13 }}>{t(error ? "retry" : "loadPreviews")}</Text>
         </Pressable>
@@ -137,10 +140,15 @@ export function FullImage({ image, target, theme, compact, openFile, onOpenFile,
   if (state.uri) {
     return <ZoomableImage key={attempt} uri={state.uri} label={imageLabel(image, t)} theme={theme} onNavigate={onNavigate} onError={() => setState({ error: t("fullImageError") })} />;
   }
+  // Filesystem errors can include the daemon's absolute path. Keep specific
+  // viewer guidance such as size limits, but don't print system diagnostics.
+  const message = state.error ?? t("loadingImage");
+  const detail = /^(ENOENT|ENOTDIR):/.test(message) ? t("imageMissing")
+    : /^E[A-Z0-9_]+:/.test(message) ? t("fullImageError") : message;
   return (
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 16, padding: 20 }}>
       {state.error ? <Icon name="ImageOff" size={32} color={theme.colors.foregroundMuted} /> : <ActivityIndicator color={theme.colors.foregroundMuted} />}
-      <Text style={{ color: state.error ? theme.colors.statusDanger : theme.colors.foregroundMuted, textAlign: "center" }}>{state.error ?? t("loadingImage")}</Text>
+      <Text style={{ color: state.error ? theme.colors.statusDanger : theme.colors.foregroundMuted, textAlign: "center" }}>{detail}</Text>
       {state.error ? <Pressable accessibilityRole="button" accessibilityLabel={t("retryFull")} onPress={() => {
         if (target) retryFullImage(target.path, openFile, imageMaxBytes);
         setAttempt((value) => value + 1);
@@ -178,10 +186,15 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   const thumbnails = useRef<NativeFlatList<GalleryImage>>(null);
   const select = (next: number): void => { setSelected(Math.max(0, Math.min(next, images.length - 1))); };
   const close = (): void => { setExpanded(false); onViewerClose?.(); };
+  // A newly mounted strip can still have zero measured width. Keep its
+  // first item at the start and recenter later selections after layout.
+  const revealThumbnail = (): void => {
+    if (images.length > 1) thumbnails.current?.scrollToIndex({ index, viewPosition: index === 0 ? 0 : 0.5, animated: false });
+  };
   useEffect(() => {
     if (selected !== index) setSelected(index);
     if (images.length === 0) setExpanded(false);
-    if (images.length > 1) thumbnails.current?.scrollToIndex({ index, viewPosition: 0.5, animated: false });
+    revealThumbnail();
   }, [index, images.length, selected, expanded]);
   useEffect(() => {
     if (!expanded || images.length === 0) return;
@@ -218,6 +231,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   const strip = images.length > 1 ? (
     <FlatList
       ref={thumbnails}
+      onLayout={revealThumbnail}
       horizontal
       data={images}
       showsHorizontalScrollIndicator={false}

@@ -1,5 +1,40 @@
 import { Platform } from "react-native";
 
+/** Keep a newly opened report visible through Paseo's delayed bottom alignment. */
+export function revealExpandedHeader(view: unknown) {
+  if (Platform.OS !== "web" || !view) return;
+  const header = view as {
+    isConnected: boolean;
+    ownerDocument: EventTarget;
+    closest(selector: string): (EventTarget & {
+      scrollTop: number; scrollHeight: number; clientHeight: number;
+    }) | null;
+    getAttribute(name: string): string | null;
+    scrollIntoView(options: { block: string; behavior: string }): void;
+  };
+  const pane = header.closest('[data-testid="agent-chat-scroll"]');
+  const atEnd = () => pane && pane.scrollHeight - pane.clientHeight - pane.scrollTop <= 1;
+  const input = new AbortController();
+  const { signal } = input;
+  const reveal = () => {
+    if (!signal.aborted && header.isConnected && header.getAttribute("aria-expanded") === "true") {
+      header.scrollIntoView({ block: "nearest", behavior: "instant" });
+    }
+  };
+  const stop = () => input.abort();
+  for (const event of ["pointerdown", "wheel", "keydown", "focusin", "visibilitychange"]) {
+    header.ownerDocument.addEventListener(event, stop, { capture: true, passive: true, signal });
+  }
+  requestAnimationFrame(() => {
+    const pinned = atEnd();
+    reveal();
+    // Only a reveal that moved us off the bottom can be undone by follow-output.
+    if (!pinned || atEnd()) return stop();
+    pane?.addEventListener("scroll", () => { if (atEnd()) reveal(); }, { signal, passive: true });
+  });
+  return stop;
+}
+
 interface WritableFile {
   write(data: Uint8Array): Promise<void>;
   close(): Promise<void>;

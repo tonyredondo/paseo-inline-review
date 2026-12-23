@@ -6,6 +6,12 @@ A [Paseo](https://paseo.sh) plugin for commenting on agent responses inline and 
 the 0.22.3 plugin SDK. Enable plugins on the daemon and allow the plugin in
 each app where you want to use it.
 
+Your messages appear in blue on the right, sized to fit their text. Sent
+reviews use the same blue in a full-width row that starts collapsed.
+Replies from the agent you’re chatting with keep the usual review controls. Messages
+from other agents start collapsed in a violet row. Select the sender to read
+the full message, copy it or collapse it again.
+
 ## Review a response
 
 1. **Pick a passage.** Cmd-click on macOS, Ctrl-click on Windows or Linux, or
@@ -68,11 +74,15 @@ stay in the editor while you wait.
   desktop. macOS daemons can generate smaller previews without changing
   the original. On hosts without thumbnail support, you can still open
   recovered attachments within the viewer limit.
-- User cards keep Paseo’s native attachments when available. The plugin
-  also checks the public timeline for missing images. For Codex, it can
-  recover an attachment from the corresponding local session on the
-  daemon when there is a unique match. Older or ambiguous images may be
-  unavailable.
+- On the web and desktop, select **View gallery** next to a message with
+  two or more attached images to browse them together. You can still open
+  individual attachments in Paseo’s viewer.
+- In an agent’s reply, consecutive images share a gallery even across blank
+  lines. Text between images starts a new group. On compact screens, select
+  **Load previews** to see the photos. Comments follow the selected image.
+- For missing attachments, the plugin checks the public timeline first.
+  For Codex, it can recover an image from the local session on the daemon
+  when there is a unique match. Older or ambiguous images may be unavailable.
 - The daemon stores comments, passage snapshots, statuses and deleted IDs in
   `$PASEO_HOME/plugin-data/inline-review/comments.json`. The default home is
   `~/.paseo`. If a save fails, the panel shows a warning and retries

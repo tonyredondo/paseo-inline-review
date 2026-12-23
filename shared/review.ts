@@ -1,6 +1,6 @@
 import { defineRpc, defineSubscription, type SubscriptionEvent } from "@getpaseo/plugin";
 import { z } from "zod";
-import { parseBlocks, type InlineToken } from "./markdown-parse.ts";
+import { parseBlocks, parseInline, type InlineToken } from "./markdown-parse.ts";
 import { locateReviewTarget, reviewTargetQuote, reviewTargetSchema, sameReviewTarget } from "./review-target.ts";
 export { blockReviewTarget, imageReviewTarget, locateReviewTarget, reviewTargetLabel, sameReviewTarget, tableCellReviewTarget } from "./review-target.ts";
 export type { ReviewTarget } from "./review-target.ts";
@@ -489,11 +489,24 @@ export function looksLikeSentReview(text: string): boolean {
   return text.includes("Review:") && parseReviewMessage(text).entries.length > 0;
 }
 
+/** Adjacent image-only paragraphs share one gallery and one set of image
+ * indices. Inspect only the new chunk, never the growing gallery prefix. */
+export function appendReviewParagraph(chunks: string[], chunk: string, previousImages: boolean): boolean {
+  const images = (chunk.startsWith("![") || chunk.startsWith("[![")) && chunk.endsWith(")") &&
+    chunk.split("\n").every(line => parseInline(line).every(token =>
+      token.type === "image" || (token.type === "text" && !token.text.trim()),
+    ));
+  if (images && previousImages) chunks[chunks.length - 1] += "\n" + chunk;
+  else chunks.push(chunk);
+  return images;
+}
+
 /** Splits comment-anchorable chunks while keeping fences and details whole,
  * including their internal blank lines and nested Markdown. */
 export function splitParagraphs(text: string): string[] {
   const chunks: string[] = [];
   let current: string[] = [];
+  let previousImages = false;
   let inFence = false;
   let fenceLength = 3;
   let inDetails = false;
@@ -516,7 +529,7 @@ export function splitParagraphs(text: string): string[] {
     if (!inFence && !inDetails && line.trim().length === 0) {
       if (current.length > 0) {
         const chunk = current.join("\n").trim();
-        if (chunk.length > 0) chunks.push(chunk);
+        if (chunk.length > 0) previousImages = appendReviewParagraph(chunks, chunk, previousImages);
         current = [];
       }
       continue;
@@ -525,7 +538,7 @@ export function splitParagraphs(text: string): string[] {
   }
   if (current.length > 0) {
     const chunk = current.join("\n").trim();
-    if (chunk.length > 0) chunks.push(chunk);
+    if (chunk.length > 0) appendReviewParagraph(chunks, chunk, previousImages);
   }
   return chunks;
 }

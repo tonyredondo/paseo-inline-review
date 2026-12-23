@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import * as path from "node:path";
-import { readableInk, withAlpha } from "../client/colors.ts";
+import { messageColors, readableInk, withAlpha } from "../client/colors.ts";
 const rendererSource = String(readFileSync(path.resolve("client/markdown.tsx"), "utf8"));
 const gallerySource = String(readFileSync(path.resolve("client/image-gallery.tsx"), "utf8"));
 const imageStoreSource = String(readFileSync(path.resolve("client/image-preview-store.ts"), "utf8"));
@@ -288,6 +288,14 @@ test("timeline rows use scoped agent state and shared host-card styling", () => 
   assert.match(entrySource, /return dispose;/);
 });
 
+test("the first upload can open its gallery before a reply or pending review exists", () => {
+  const pills = readFileSync(path.resolve("client/pills.tsx"), "utf8");
+  const footer = pills.slice(pills.indexOf("function Footer("), pills.indexOf("function FooterButton("));
+  assert.match(footer, /retainTurnIndex\(turnFinalScopeKey\(host\.id, agentId\)/);
+  assert.match(footer, /<View ref=\{anchor\}[^>]*display: "none"[\s\S]*<HostCardController[^>]*anchorRef=\{anchor\}/);
+  assert.doesNotMatch(footer, /if \([^)]*(?:showFooter|pending\.length)[^)]*\) return null/);
+});
+
 test("turn finality subscriptions and fragment mounts run before paint", () => {
   const timelineSource = String(readFileSync(path.resolve("client/timeline.tsx")));
   const assistant = timelineSource.slice(
@@ -484,4 +492,19 @@ test("accent text adapts to both Paseo surfaces without altering readable colors
   assert.equal(readableInk("#aaaaaa", "transparent"), "#aaaaaa");
   assert.equal(withAlpha("#20744a", 0.35), "rgba(32, 116, 74, 0.35)");
   assert.equal(withAlpha("transparent", 0.5), "transparent");
+  for (const surface of ["#181b1a", "#1e2120", "#ffffff", "#fafafa"]) {
+    const user = messageColors("user", surface);
+    const peer = messageColors("peer", surface);
+    const channels = (color: string) => color.slice(1).match(/../g)!.map(hex => parseInt(hex, 16));
+    const [red, green, blue] = channels(user.background);
+    const [r, g, b] = channels(peer.background);
+    assert.ok(blue > green && green > red, "outgoing messages are blue");
+    assert.ok(b > r && r > g, "incoming agent messages are violet");
+    for (const { ink, background, badge } of [user, peer]) {
+      for (const fill of [background, badge]) {
+        const ratio = light(ink) / light(fill);
+        assert.ok(Math.max(ratio, 1 / ratio) >= 4.5, `${ink} on ${fill}`);
+      }
+    }
+  }
 });

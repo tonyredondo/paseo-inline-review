@@ -6,7 +6,7 @@ import { publishTimelineUsers } from "../client/timeline-users.ts";
 import { turnFinalScopeKey } from "../client/turn-final-store.ts";
 import { disposeImagePreviews } from "../client/image-preview-store.ts";
 
-const labels = { open: "Abrir adjunto", alt: "Adjunto" };
+const labels = { open: "Abrir adjunto", alt: "Adjunto", gallery: "Ver galería" };
 
 class Node {
   dataset: Record<string, string> = {};
@@ -100,6 +100,72 @@ test("existing native attachment rails remain untouched and do not trigger recov
   disposeUserImages(); const f = fixture(); const native = new Node("button"); native.setAttribute("aria-label", "Abrir imagen adjunta"); native.appendChild(new Node("img")); f.bubble.appendChild(native);
   let calls = 0; const media = createDesktopUserImages({ labels, hostId: "host", agentId: "agent", border: "#333", surface: "#222", load: async () => { calls++; return { status: "ready", images: [] }; }, loadPreview: async () => ({ ok: false }), open: () => {} });
   media.setRoot(f.root); t.mock.timers.tick(16); await flush(); media.dispose(); assert.equal(calls, 0); assert.equal(native.parentElement, f.bubble);
+});
+
+test("multiple public photos share one gallery beside Paseo's attachment line, even without text", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture("");
+  f.text.remove();
+  const line = new Node();
+  line.dataset.testid = "attachment-line";
+  const native = new Node("button");
+  native.appendChild(new Node("img"));
+  line.appendChild(native);
+  f.bubble.appendChild(line);
+  const scope = turnFinalScopeKey("host", "agent");
+  const images = ["one", "two", "three"].map(alt => ({ path: "/p/" + alt + ".jpg", alt }));
+  const user = { messageId: "client", timestamp: 5, text: "", images };
+  const opened: string[][] = [];
+  const media = createDesktopUserImages({
+    labels, hostId: "host", agentId: "agent", border: "#333", surface: "#222",
+    load: async () => assert.fail("public images must not use Codex recovery"),
+    loadPreview: async () => assert.fail("wait for the user to open the gallery"),
+    open: (group, index) => {
+      assert.equal(index, 0);
+      opened.push(group.map(image => image.alt));
+    },
+  });
+  const gallery = () => f.bubble.querySelectorAll('[data-inline-review-gallery="1"]');
+  try {
+    media.setRoot(f.root);
+    publishTimelineUsers(scope, [{ user: { ...user, images: images.slice(0, 1) } }]);
+    t.mock.timers.tick(16);
+    assert.equal(gallery().length, 0);
+    publishTimelineUsers(scope, [{ user }]);
+    t.mock.timers.tick(16);
+    assert.equal(gallery().length, 1);
+    const [button] = gallery();
+    assert.equal(button.tag, "button");
+    assert.equal(button.textContent, labels.gallery);
+    assert.equal(button.parentElement, line.parentElement);
+    assert.equal(native.parentElement, line);
+    publishTimelineUsers(scope, [{ user: { ...user, images: images.map(image => ({ ...image })) } }]);
+    t.mock.timers.tick(16);
+    assert.ok(gallery()[0] === button, "preserve the focus target when the timeline refreshes");
+    button.listeners.get("click")!();
+    assert.deepEqual(opened, [["one", "two", "three"]]);
+    publishTimelineUsers(scope, [{ user: { ...user, images: images.slice(1) } }]);
+    button.listeners.get("click")!();
+    assert.equal(opened.length, 1, "an older button must not open images that disappeared");
+    t.mock.timers.tick(16);
+    const [current] = gallery();
+    current.listeners.get("click")!();
+    assert.deepEqual(opened[1], ["two", "three"]);
+    f.root.dataset.messageId = "recycled";
+    current.listeners.get("click")!();
+    assert.equal(opened.length, 2);
+    f.root.dataset.messageId = "client";
+    publishTimelineUsers(scope, [{ user }, { user: { ...user, timestamp: 6 } }]);
+    t.mock.timers.tick(16);
+    assert.equal(gallery().length, 0, "a reused ID must never expose another message's images");
+    publishTimelineUsers(scope, [{ user }]);
+    t.mock.timers.tick(16);
+    assert.equal(gallery().length, 1);
+  } finally {
+    media.dispose();
+  }
+  assert.equal(gallery().length, 0);
+  assert.equal(native.parentElement, line);
 });
 
 test("metadata subscriptions share requests, isolate hosts and ignore completions after disposal", async () => {

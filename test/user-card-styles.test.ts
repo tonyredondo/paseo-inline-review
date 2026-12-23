@@ -4,6 +4,7 @@ import { test } from "node:test";
 import {
   releaseUserCardStyles,
   retainUserCardStyles,
+  updateUserCardStyles,
 } from "../client/user-card-styles.ts";
 
 type FakeStyle = {
@@ -43,18 +44,55 @@ function fakeDocument() {
   };
 }
 
+test("the native picker and gallery stay on one row with a full touch target", () => {
+  const document = fakeDocument();
+  const host = { document };
+  const owner = retainUserCardStyles("Tú", host);
+  try {
+    const css = document.head.children[0].textContent;
+    assert.match(css, /:has\(> \[data-inline-review-gallery="1"\]\)\s*\{[^}]*flex-wrap: nowrap/);
+    assert.match(css, /\[data-testid="attachment-line"\]\s*\{[^}]*align-self: center/);
+    assert.match(css, /\[data-inline-review-gallery="1"\]\s*\{[^}]*min-height: 44px/);
+    assert.match(css, /\[data-inline-review-gallery="1"\]:focus-visible\s*\{[^}]*outline-offset: -2px/);
+    assert.match(css, /:has\(> \[data-testid="user-message"\] \[data-inline-review-gallery="1"\]\)\s*\{[^}]*container: inline-review-attachments \/ inline-size/);
+    assert.match(css, /@container inline-review-attachments \(max-width: 432px\)[\s\S]*attachment-summary"\][^}]*display: none/);
+    assert.match(css, /@container inline-review-attachments \(max-width: 312px\)[\s\S]*attachment-summary"\]\s*\{[^}]*gap: 4px/);
+    assert.match(css, /attachment-summary"\] > \[dir="auto"\]\s*\{[^}]*font-size: 12px/);
+    assert.match(css, /:not\(:has\(\[data-message-text="true"\]\)\)[^{]*user-message-trailing-row[^}]*margin-top: 0/);
+  } finally { releaseUserCardStyles(owner, host); }
+});
+
 test("user cards do not depend on timeline ownership or widening", () => {
   const document = fakeDocument();
   const host = { document };
 
-  const first = retainUserCardStyles(host);
+  const first = retainUserCardStyles("Tú", host);
   assert.equal(document.head.children.length, 1);
+  assert.match(document.head.children[0].textContent, /content: "Tú"/, "the first prompt precedes the first assistant card");
   assert.match(document.head.children[0].textContent, /\[data-testid="user-message"\]/);
-  assert.match(document.head.children[0].textContent, /border-left-width:\s*5px\s*!important/);
+  assert.match(document.head.children[0].textContent, /border-width:\s*1px 5px\s*!important/);
+  assert.match(document.head.children[0].textContent, /width: fit-content !important/);
+  assert.match(document.head.children[0].textContent, /margin-left: auto !important/);
+  assert.match(document.head.children[0].textContent, /max-width: 100% !important/);
   assert.match(document.head.children[0].textContent, /background-color:.*!important/);
 
-  const second = retainUserCardStyles(host);
+  const second = retainUserCardStyles("Tú", host);
   assert.equal(document.head.children.length, 1, "independent daemon bundles share one stylesheet");
+  updateUserCardStyles({ label: "Tú", accent: "#8cc0ff", raised: "#192d45", border: "#345677", muted: "#aabbcc" }, host);
+  const [style] = document.head.children;
+  assert.match(style.textContent, /background-color: #192d45 !important/);
+  assert.match(style.textContent, /user-backdrop="1"\]::before\s*\{\s*content: "Tú"/);
+  assert.match(style.textContent, /color: #8cc0ff/);
+  assert.match(style.textContent, /user-message-timestamp"\][^}]*color: #aabbcc !important/);
+  assert.match(style.textContent, /user-message-timestamp"\]\s*\{[^}]*font-size: 12px !important/);
+  assert.match(style.textContent, /user-message-trailing-row"\]\s*\{[^}]*gap: 8px !important/);
+  assert.match(style.textContent, /@media \(hover: none\)[\s\S]*min-width: 44px !important;\s*min-height: 44px !important/);
+  assert.match(style.textContent, /edge-fade-"\] stop\s*\{\s*stop-color: #192d45/);
+  assert.match(style.textContent, /data-message-text="true"[^}]*\+ button [^}]*color: #aabbcc !important/);
+  updateUserCardStyles({ label: "You" }, host);
+  assert.match(style.textContent, /content: "You"/);
+  assert.doesNotMatch(style.textContent, /Tú/);
+  assert.equal(document.head.children.length, 1);
 
   releaseUserCardStyles(first, host);
   assert.equal(document.head.children.length, 1, "one daemon cannot remove another daemon's cards");
