@@ -536,6 +536,26 @@ test("a stale delete button cannot erase a remote edit or a comment that was jus
   assert.equal(getCommentsForAgent(agentId)[0].status, "sent");
 });
 
+test("a stale delete does not erase the same text after a reopen or a concurrent anchor change", () => {
+  for (const change of ["reopen", "anchor"]) {
+    const agentId = "delete-after-" + change;
+    const original = addComment({ agentId, messageId: "m", paragraphIndex: 0, paragraphText: "body", text: "same" });
+    if (change === "reopen") {
+      markCommentsSent([original]);
+      reopenComment(getCommentsForAgent(agentId)[0]);
+    } else {
+      hydrate(agentId, [{ ...original, paragraphIndex: 1 }]);
+    }
+    const [current] = getCommentsForAgent(agentId);
+    assert.notEqual(current, original);
+    assert.equal(current.status, "pending");
+    removeComment(original);
+    assert.deepEqual(getCommentsForAgent(agentId), [current], change);
+    removeComment(current);
+    assert.deepEqual(getCommentsForAgent(agentId), []);
+  }
+});
+
 test("a same-clock anchor correction during delivery leaves the new version pending", () => {
   const agentId = "equal-clock-send";
   const first = {

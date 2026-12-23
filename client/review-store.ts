@@ -336,8 +336,8 @@ export function reopenComment(displayed: ReviewComment): void {
 
 export function removeComment(displayed: ReviewComment): void {
   const removed = findComment(displayed);
-  // The host can deliver a press from an older render after a remote edit.
-  if (!removed || removed.status !== "pending" || removed.text !== displayed.text) return;
+  // Reopening or moving a comment can change its version without changing its text.
+  if (!removed || removed.status !== "pending" || compareReviewCommentVersions(removed, displayed) !== 0) return;
   comments = comments.filter(comment => comment !== removed);
   emit();
   addTombstones(removed.agentId, [removed.id]);

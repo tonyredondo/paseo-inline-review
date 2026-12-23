@@ -24,12 +24,13 @@ function contact(event: GestureResponderEvent): { point: Point; distance: number
 }
 
 /** One loaded image owns its zoom. Navigation/remount resets it to fit. */
-export function ZoomableImage({ uri, label, theme, onError, onNavigate }: {
+export function ZoomableImage({ uri, label, theme, onError, onNavigate, sideControlWidth }: {
   uri: string;
   label: string;
   theme: PluginTheme;
   onError(): void;
   onNavigate?(direction: -1 | 1): void;
+  sideControlWidth?: number;
 }) {
   const t = useReviewTranslation();
   const [frame, setFrame] = useState<Size>({ width: 0, height: 0 });
@@ -108,7 +109,7 @@ export function ZoomableImage({ uri, label, theme, onError, onNavigate }: {
   }), [frame.width, frame.height, fitted.width, fitted.height, onNavigate]);
   const buttonStyle = { width: 44, height: 44, borderRadius: 8, alignItems: "center" as const, justifyContent: "center" as const, backgroundColor: theme.colors.surface2 };
   return (
-    <View style={{ flex: 1, minHeight: 0 }}>
+    <View style={{ flex: 1, minHeight: 0, flexDirection: sideControlWidth ? "row-reverse" : "column", gap: 8 }}>
       <View
         {...responder.panHandlers}
         accessibilityLabel={t("zoomable")}
@@ -125,7 +126,7 @@ export function ZoomableImage({ uri, label, theme, onError, onNavigate }: {
           <Image source={{ uri }} accessibilityLabel={label} resizeMode="contain" style={{ width: "100%", height: "100%" }} onError={onError} />
         </View>
       </View>
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 10, paddingTop: 8 }}>
+      <View style={{ width: sideControlWidth, flexDirection: sideControlWidth ? "column-reverse" : "row", alignItems: "center", justifyContent: "center", gap: 10 }}>
         <Pressable accessibilityRole="button" accessibilityLabel={t("zoomOut")} accessibilityState={{ disabled: position.scale === 1 }} disabled={position.scale === 1} onPress={() => update({ ...current.current, scale: current.current.scale - 1 })} style={[buttonStyle, { opacity: position.scale === 1 ? 0.3 : 1 }]}><Icon name="ZoomOut" size={20} color={theme.colors.foreground} /></Pressable>
         <Pressable accessibilityRole="button" accessibilityLabel={t("zoomReset")} onPress={() => update(FIT)} style={[buttonStyle, { width: 70 }]}><Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{`${Math.round(position.scale * 100)}%`}</Text></Pressable>
         <Pressable accessibilityRole="button" accessibilityLabel={t("zoomIn")} accessibilityState={{ disabled: position.scale === MAX_ZOOM }} disabled={position.scale === MAX_ZOOM} onPress={() => update({ ...current.current, scale: current.current.scale + 1 })} style={[buttonStyle, { opacity: position.scale === MAX_ZOOM ? 0.3 : 1 }]}><Icon name="ZoomIn" size={20} color={theme.colors.foreground} /></Pressable>

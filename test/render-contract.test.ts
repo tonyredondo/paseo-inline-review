@@ -167,7 +167,7 @@ test("plain user messages use native cards without replacing web or attachment r
     /if \(userMessageHasHostAttachments\(item\)\) return undefined[\s\S]*if \(Platform\.OS === "web"\) return undefined/,
   );
   assert.match(transformer, /kind: "user-message-card"/);
-  assert.match(timelineSource, /kind: "user-message-card"[\s\S]{0,180}Component: UserMessageCard/);
+  assert.match(timelineSource, /kind: "user-message-card"[\s\S]{0,180}Component: props => \(\s*<UserMessageCard key=/);
   assert.match(sharedSource, /export const userMessageCardSchema/);
   assert.match(sharedSource, /export function userMessageHasHostAttachments/);
 });

@@ -6,6 +6,7 @@ import {
   Icon,
   Markdown,
   Shortcut,
+  useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useAgent, usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { classifyLocalFileLink, type LocalFileTarget } from "../shared/markdown-parse";
@@ -69,6 +70,7 @@ import { MarkdownText } from "./markdown";
 import { retainUserImages } from "./user-image-store";
 import { subscribeTimelineUsers, timelineUser } from "./timeline-users";
 import { UserImageAttachments } from "./user-image-attachments";
+import { revealExpandedHeader } from "./web";
 import { createStableReferenceDefinitions } from "./markdown-stream";
 import { createStableParagraphs } from "./paragraph-stream";
 import { createStreamingTextCoalescer } from "./stream-text";
@@ -166,7 +168,7 @@ function CommentCard({
   theme: PluginTheme;
   targetLabel?: string;
   onEdit(comment: ReviewComment): void;
-  onRemove(): void;
+  onRemove(comment: ReviewComment): void;
 }) {
   const t = useReviewTranslation();
   const sent = comment.status === "sent";
@@ -212,7 +214,7 @@ function CommentCard({
           {/* Sent comments are part of the conversation: no delete. */}
           {!sent ? (
             <Pressable accessibilityRole="button" accessibilityLabel={t("deleteComment")} disabled={stale}
-              onPress={() => { if (readStatus(comment.agentId) === "ready") onRemove(); }}
+              onPress={() => { if (readStatus(comment.agentId) === "ready") onRemove(comment); }}
               style={[styles.action, stale && { opacity: 0.5 }]} hitSlop={4}>
               <Text style={styles.delete}>{t("delete")}</Text>
             </Pressable>
@@ -239,6 +241,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
   editing,
   editorNode,
   commentsStyle,
+  onRemove,
   onSetEditing,
   onChunkTap,
   onListItemTap,
@@ -258,7 +261,8 @@ const ReviewParagraph = memo(function ReviewParagraph({
   editing: EditingTarget | null;
   editorNode: ReactNode;
   commentsStyle: object;
-  onSetEditing(next: EditingTarget | null): void;
+  onRemove(comment: ReviewComment): void;
+  onSetEditing(next: EditingTarget): void;
   onChunkTap(chunkIndex: number, itemIndex: number, itemText: string): void;
   onListItemTap(chunkIndex: number, itemIndex: number, itemText: string, event?: unknown): void;
   onLocalFilePress(target: LocalFileTarget): void;
@@ -289,7 +293,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
       {resolvedTargets.filter(entry => isReviewTargetAtPath(entry.target, path)).map(({ comment, target }) => (
         <CommentCard key={comment.id} comment={comment} theme={theme} targetLabel={targetLabel(target, t)}
           onEdit={() => onSetEditing({ paragraphIndex: index, paragraphText: paragraph, target, draft: comment.text, original: comment })}
-          onRemove={() => removeComment(comment)} />
+          onRemove={onRemove} />
       ))}
     </>
   );
@@ -334,7 +338,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
               original: comment,
             })
           }
-          onRemove={() => removeComment(comment)}
+          onRemove={onRemove}
         />
       ))}
     </>
@@ -370,7 +374,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
                 original: comment,
               })
             }
-            onRemove={() => removeComment(comment)}
+            onRemove={onRemove}
           />
         ))}
       </View>
@@ -436,14 +440,13 @@ const ReviewParagraph = memo(function ReviewParagraph({
               original: comment,
             })
           }
-          onRemove={() => removeComment(comment)}
+          onRemove={onRemove}
         />
       ))}
     </View>
   );
 });
 
-/** Compact card replacing the raw review text in the timeline. */
 /** Dotted-line divider for compaction markers (replaces the host hairline). */
 const NATIVE_COMPACTION_DOTS = "● ".repeat(160);
 
@@ -673,6 +676,7 @@ function UserMessageCard({
       loadImages, result => setMedia({ identity: user, result }));
   }, [provider, host.id, agentId, user, text, loadImages]);
   const images = user?.images?.length ? user.images : media && media.identity === user ? media.result.images : [];
+  const hasText = Boolean(text.trim());
   const { copied, copy } = useCopy(item.data.text);
   const { ink, muted, background } = useMemo(() => outgoingColors(theme.colors), [theme.colors]);
   const styles = useMemo(
@@ -704,22 +708,22 @@ function UserMessageCard({
       // Match the reply's 12px right inset and 18px control, keeping a 32px pressable.
       footer: {
         flexDirection: "row", alignItems: "center", justifyContent: "flex-end",
-        gap: 8, marginRight: 12 - 16, marginBottom: (18 - 32) / 2,
+        gap: 8, marginRight: 12 - 16, marginBottom: hasText ? (18 - 32) / 2 : 0,
       } as const,
       copy: { minHeight: 32, minWidth: 18, alignItems: "center", justifyContent: "center" } as const,
     }),
-    [theme, ink, muted, background, layout.compact],
+    [theme, ink, muted, background, layout.compact, hasText],
   );
   return (
     <View testID="inline-review-user-message" style={styles.root}>
-      {images.length > 0 ? <UserImageAttachments images={images} theme={theme} compact={layout.compact} /> : null}
       <Text style={styles.sender}>{t("you")}</Text>
-      <Markdown>{item.data.text}</Markdown>
+      {images.length > 0 ? <UserImageAttachments images={images} theme={theme} compact={layout.compact} /> : null}
+      {hasText ? <Markdown>{text}</Markdown> : null}
       <View style={styles.footer}>
         <Text style={styles.time}>{timestampLabel(timestamp)}</Text>
-        <Pressable accessibilityRole="button" accessibilityLabel={copied ? t("copiedUser") : t("copyUser")} accessibilityLiveRegion="polite" hitSlop={13} onPress={() => void copy()} style={styles.copy}>
+        {hasText ? <Pressable accessibilityRole="button" accessibilityLabel={copied ? t("copiedUser") : t("copyUser")} accessibilityLiveRegion="polite" hitSlop={13} onPress={() => void copy()} style={styles.copy}>
           <Icon name={copied ? "Check" : "Copy"} size={14} color={copied ? ink : styles.time.color} />
-        </Pressable>
+        </Pressable> : null}
       </View>
     </View>
   );
@@ -732,6 +736,10 @@ function SentReviewCard({
   const t = useReviewTranslation();
   const parsed = useMemo(() => parseReviewMessage(item.data.text), [item.data.text]);
   const [open, setOpen] = useState(false);
+  const header = useRef<View>(null);
+  useLayoutEffect(() => {
+    if (open) return revealExpandedHeader(header.current);
+  }, [open]);
   const { ink, muted, background } = useMemo(() => outgoingColors(theme.colors), [theme.colors]);
   const styles = useMemo(
     () => ({
@@ -808,7 +816,7 @@ function SentReviewCard({
   const count = parsed.entries.length;
   return (
     <View testID="inline-review-sent" style={styles.card}>
-      <Pressable accessibilityRole="button" aria-expanded={open} onPress={() => setOpen((value) => !value)} style={styles.header}>
+      <Pressable ref={header} accessibilityRole="button" aria-expanded={open} onPress={() => setOpen((value) => !value)} style={styles.header}>
         <Icon name="MessageSquareQuote" size={14} color={styles.badge.color} />
         <Text style={styles.title}>{t("sentCard")}</Text>
         <Text style={styles.badge}>{t("commentCount", { count })}</Text>
@@ -992,6 +1000,12 @@ function ReviewAssistantMessage({
     if (commentKey !== sourceKey) finishStreamingComments(agentId, sourceKey, commentKey, data.messageId);
   }, [agentId, sourceKey, commentKey, data.messageId]);
   const sourceComments = useMessageComments(agentId, data, commentKey);
+  // The rendered anchor can be relative to a fragment. A delete must compare
+  // the stored version from this render, before projecting it onto that fragment.
+  const removeSourceComment = useCallback((displayed: ReviewComment) => {
+    const source = sourceComments.find(comment => comment.id === displayed.id);
+    if (source) removeComment(source);
+  }, [sourceComments]);
   const fragmentRole = reviewFragmentRole(turnScopeId, sourceKey);
   const { byParagraph, responseComments, unattachedComments } = useMemo(() => {
     const byParagraph = new Map<number, ReviewComment[]>();
@@ -1029,6 +1043,16 @@ function ReviewAssistantMessage({
     }
   }, [byParagraph, responseComments, unattachedComments, data.messageId, data.phase, fragmentRole]);
   const [editing, setEditing] = useState<EditingTarget | null>(null);
+  const toast = useToast();
+  const conflict = editing?.original ? editConflict(editing.original) : false;
+  const unsaved = conflict || (editing !== null && editing.draft !== (editing.original?.text ?? ""));
+  const openEditor = useCallback((next: EditingTarget) => {
+    if (unsaved) {
+      toast.show(t("finishComment"));
+      return;
+    }
+    setEditing(next);
+  }, [unsaved, toast, t]);
   // Reveal the mounted editor before the next paint. A delayed scroll can
   // move Save under a user's finger and steal focus from a different target.
   const editorRef = useCallback((view: View | null) => {
@@ -1128,7 +1152,7 @@ function ReviewAssistantMessage({
     const last = lastTapRef.current;
     if (last && last.index === chunkIndex && last.itemIndex === itemIndex && now - last.at < 350) {
       lastTapRef.current = null;
-      setEditing({
+      openEditor({
         paragraphIndex: chunkIndex,
         itemIndex: itemIndex >= 0 ? itemIndex : null,
         paragraphText: itemText,
@@ -1137,7 +1161,7 @@ function ReviewAssistantMessage({
       return;
     }
     lastTapRef.current = { index: chunkIndex, itemIndex, at: now };
-  }, []);
+  }, [openEditor]);
 
   /** List item taps: web opens per-item with Cmd/Ctrl; native uses double-tap. */
   const handleListItemTap = useCallback((
@@ -1156,7 +1180,7 @@ function ReviewAssistantMessage({
       if (native?.metaKey || native?.ctrlKey) {
         carrier?.preventDefault?.();
         carrier?.stopPropagation?.();
-        setEditing({
+        openEditor({
           paragraphIndex: chunkIndex,
           itemIndex,
           paragraphText: itemText,
@@ -1166,9 +1190,8 @@ function ReviewAssistantMessage({
       return;
     }
     handleChunkTap(chunkIndex, itemIndex, itemText);
-  }, [handleChunkTap, layout.platform, layout.compact]);
+  }, [handleChunkTap, layout.platform, layout.compact, openEditor]);
 
-  const conflict = editing?.original ? editConflict(editing.original) : false;
   const editStatus = useReviewReadStatus(editing?.original?.agentId);
   const canSave = Boolean(editing?.draft.trim()) && editStatus === "ready";
   function save() {
@@ -1242,7 +1265,7 @@ function ReviewAssistantMessage({
         compact={layout.compact}
       >
         {finalCardPosition === "single" || finalCardPosition === "start" ? <Pressable accessibilityRole="button" accessibilityLabel={t("commentResponse")}
-          onPress={() => setEditing({ paragraphIndex: -1, paragraphText: shortenQuote(data.text), target: { kind: "response" }, draft: "" })}
+          onPress={() => openEditor({ paragraphIndex: -1, paragraphText: shortenQuote(data.text), target: { kind: "response" }, draft: "" })}
           style={{ position: "absolute", top: 0, left: 4, minHeight: layout.compact ? 27 : 32, paddingTop: layout.compact ? 5 : 0, paddingHorizontal: 4, flexDirection: "row", alignItems: "center", gap: 6 }}>
           <Icon name="MessageSquare" size={14} color={theme.colors.foregroundMuted} />
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>{t("onResponse")}</Text>
@@ -1251,8 +1274,8 @@ function ReviewAssistantMessage({
         {editing?.target?.kind === "response" ? editorNode : null}
         {responseComments.map(comment => (
           <CommentCard key={comment.id} comment={comment} theme={theme} targetLabel={t("entireResponse")}
-            onEdit={() => setEditing({ paragraphIndex: -1, paragraphText: comment.paragraphText, target: comment.target, draft: comment.text, original: comment })}
-            onRemove={() => removeComment(comment)} />
+            onEdit={() => openEditor({ paragraphIndex: -1, paragraphText: comment.paragraphText, target: comment.target, draft: comment.text, original: comment })}
+            onRemove={removeComment} />
         ))}
       </View> : null}
       {paragraphs.map((paragraph, index) => (
@@ -1272,7 +1295,8 @@ function ReviewAssistantMessage({
           editing={editing?.paragraphIndex === index ? editing : null}
           editorNode={editing?.paragraphIndex === index ? editorNode : null}
           commentsStyle={styles.comments}
-          onSetEditing={setEditing}
+          onRemove={removeSourceComment}
+          onSetEditing={openEditor}
           onChunkTap={handleChunkTap}
           onListItemTap={handleListItemTap}
           onLocalFilePress={setFilePreview}
@@ -1282,8 +1306,8 @@ function ReviewAssistantMessage({
       {unattachedComments.map(comment => (
         <CommentCard key={comment.id} comment={comment} theme={theme}
           targetLabel={comment.target ? `${targetLabel(comment.target, t)} · ${t("sourceChanged")}` : t("sourceChanged")}
-          onEdit={() => setEditing({ paragraphIndex: -2, paragraphText: comment.paragraphText, target: comment.target, draft: comment.text, original: comment })}
-          onRemove={() => removeComment(comment)} />
+          onEdit={() => openEditor({ paragraphIndex: -2, paragraphText: comment.paragraphText, target: comment.target, draft: comment.text, original: comment })}
+          onRemove={removeComment} />
       ))}
       {finalCardPosition === "start" || finalCardPosition === "middle" ? (
         <View pointerEvents="none" style={styles.cardBridge} />
@@ -1316,15 +1340,27 @@ export function registerTimeline(
     kind: "inline-review",
     version: 1,
     schema: reviewItemSchema,
-    Component: (props) => (
-      <ReviewAssistantMessage {...props} hostCardLease={hostCardLease} />
-    ),
+    Component(props) {
+      // Reusing a host cell must not rebind an editor to another reply.
+      // Assigning a provider ID to the same live row is not a replacement.
+      const id = props.item.data.messageId;
+      const time = props.timestamp.getTime();
+      const [row, setRow] = useState({ id, time, generation: 0 });
+      if (row.id !== id || (id === null && row.time !== time)) {
+        const assigned = row.id === null && id !== null && row.time === time;
+        setRow({ id, time, generation: assigned ? row.generation : row.generation + 1 });
+      }
+      const key = JSON.stringify([props.host.id, props.agentId, row.generation]);
+      return <ReviewAssistantMessage key={key} {...props} hostCardLease={hostCardLease} />;
+    },
   }));
   cleanups.push(client.addTimelineRenderer({
     kind: "inline-review-sent",
     version: 1,
     schema: sentReviewSchema,
-    Component: SentReviewCard,
+    Component: props => (
+      <SentReviewCard key={JSON.stringify([props.host.id, props.agentId, props.item.data.messageId ?? props.timestamp.getTime()])} {...props} />
+    ),
   }));
   cleanups.push(client.addTimelineRenderer({
     kind: "inline-review-agent-message",
@@ -1338,7 +1374,9 @@ export function registerTimeline(
     kind: "user-message-card",
     version: 1,
     schema: userMessageCardSchema,
-    Component: UserMessageCard,
+    Component: props => (
+      <UserMessageCard key={JSON.stringify([props.host.id, props.agentId, props.item.data.clientMessageId ?? props.item.data.messageId ?? props.timestamp.getTime()])} {...props} />
+    ),
   }));
   cleanups.push(client.addTimelineRenderer({
     kind: "compaction-divider",

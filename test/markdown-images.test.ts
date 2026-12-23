@@ -245,6 +245,20 @@ test("gallery labels for generated image names follow the host language", () => 
   } finally { hooks.locale = "en"; }
 });
 
+test("gallery captions decode fallback filenames once without touching paths or custom alt text", () => {
+  for (const [url, label] of [
+    ["file:///demo/Gu%C3%ADa%20(2).jpg", "Guía (2).jpg"],
+    ["/demo/Planet%20%232.jpg", "Planet #2.jpg"],
+    ["/demo/100%.png", "100%.png"],
+    ["/demo/100%2520.png", "100%20.png"],
+  ]) {
+    const output = render(`![Image](${url})`);
+    assert.ok(output.elements.some(el => el.props.accessibilityLabel === label), output.text);
+    assert.ok(output.images.includes(url));
+  }
+  assert.match(render("![Use %23](/demo/Planet%20%232.jpg)").text, /Use %23/);
+});
+
 test("long filenames keep their extension and full accessible name in desktop and compact captions", () => {
   const name = "Screenshot-of-the-home-screen-with-a-very-long-descriptive-file-name.png";
   for (const compact of [false, true]) {
@@ -526,6 +540,31 @@ test("gallery downloads match file-preview support and require a local target", 
     } finally { fixture.dispose(); }
   }
   hooks.platform.OS = "web";
+});
+
+test("the viewer moves its controls to the sides on short landscape screens without losing the selection", async () => {
+  const fixture = new GalleryFixture(true);
+  try {
+    fixture.press("Next image");
+    fixture.press("Enlarge image");
+    fixture.requests[0].resolve({ ok: true, mimeType: "image/png", base64: "PHOTO" });
+    await fixture.settle();
+    for (const [width, height, side] of [[320, 568, false], [380, 300, true], [568, 320, true], [844, 390, true], [390, 844, false]] as const) {
+      const screen = descendants(fixture.tree).find(element => element.type === "SafeAreaView")!;
+      assert.equal(typeof screen.props.onLayout, "function");
+      (screen.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width, height } } });
+      fixture.render();
+      const strip = descendants(fixture.tree).find(element => element.props.renderItem)!;
+      assert.equal(strip.props.horizontal, !side);
+      const layout = (strip.props.getItemLayout as (rows: null, index: number) => { length: number; offset: number })(null, 2);
+      assert.equal(layout.length, side ? 66 : 84);
+      assert.equal(layout.offset, layout.length * 2);
+      const photo = descendants(fixture.fullTree).find(element => element.type === module.exports.ZoomableImage)!;
+      assert.equal(photo.props.sideControlWidth, side ? 76 : undefined);
+      assert.match(visibleText(fixture.tree), /2 \/ 3/);
+      assert.equal(fixture.requests.length, 1, "rotation must not re-download the photo");
+    }
+  } finally { fixture.dispose(); }
 });
 
 test("the strip positions the selected thumbnail after layout, including the first image", () => {

@@ -4,6 +4,21 @@ import { test } from "node:test";
 import { createStableParagraphs } from "../client/paragraph-stream.ts";
 import { locateReviewComment, splitParagraphs } from "../shared/review.ts";
 
+test("an image with an escaped name stays in the gallery and keeps its comment target", () => {
+  const first = '![A](</My photos/Blue (1).png> "After")';
+  const second = "[![B](/Blue\\(2\\).jpg)](</Full size/Blue.jpg>)";
+  const text = first + "\n\n" + second;
+  const stream = createStableParagraphs();
+  for (let i = 0; i < text.length; i++) stream.update(text.slice(0, i));
+  const paragraphs = stream.update(text);
+  assert.deepEqual(paragraphs, [first + "\n" + second]);
+  const located = locateReviewComment({
+    paragraphIndex: 1, paragraphText: second,
+    target: { kind: "image" as const, path: [0], imageIndex: 0, url: "/Blue(2).jpg", alt: "B" },
+  }, paragraphs);
+  assert.equal(located?.target.imageIndex, 1);
+});
+
 test("standalone photos across blank lines form one gallery as the answer streams", () => {
   const first = "![A](file:///a.jpg)";
   const second = "[![B](/b.jpg)](https://example.com)";

@@ -5,14 +5,15 @@ import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 import { messageColors } from "../client/colors.ts";
 
-type Element = { type: string | ((props: Record<string, unknown>) => unknown); props: Record<string, unknown> };
-type Slot = { value?: unknown; cleanup?: () => void };
+type Element = { type: string | ((props: Record<string, unknown>) => unknown); props: Record<string, unknown>; key?: string };
+type Slot = { value?: unknown; cleanup?: () => void; deps?: unknown[] };
 const timers = new Map<number, { callback(): void; delay: number }>();
 let nextTimer = 0;
 const bridge = {
-  current: null as Fixture | null,
+  current: null as HookScope | null,
   platform: { OS: "ios" },
   errors: [] as string[],
+  notices: [] as string[],
   copy: (_text: string): Promise<void> => Promise.reject(new Error("Missing fixture")),
   provider: "claude",
   agents: [] as { id: string; hostId: string; title: string }[],
@@ -21,9 +22,9 @@ const bridge = {
 const hostModules: Record<string, string> = {
   react: `export const Fragment='Fragment', memo=fn=>fn, useMemo=fn=>fn(), useCallback=fn=>fn;
     export const useState=value=>__bridge.current.state(value), useRef=value=>__bridge.current.ref(value);
-    export const useEffect=effect=>__bridge.current.effect(effect), useLayoutEffect=useEffect;
+    export const useEffect=(effect,deps)=>__bridge.current.effect(effect,deps), useLayoutEffect=useEffect;
     export const useSyncExternalStore=(_subscribe,snapshot)=>snapshot();`,
-  "react/jsx-runtime": "export const Fragment='Fragment', jsx=(type,props)=>({type,props}), jsxs=jsx;",
+  "react/jsx-runtime": "export const Fragment='Fragment', jsx=(type,props,key)=>({type,props,key}), jsxs=jsx;",
   "react-native": `export const View='View', Text='Text', Pressable='Pressable', Image='Image', ScrollView='ScrollView', Modal='Modal', SafeAreaView='SafeAreaView', ActivityIndicator='ActivityIndicator';
     export const Platform=__bridge.platform, StyleSheet={hairlineWidth:1,create:v=>v}, PanResponder={create:v=>({panHandlers:v})}, Linking={openURL:()=>{}};`,
   "@getpaseo/plugin": "export const defineRpc=v=>v, defineSettings=v=>v, defineSubscription=v=>v;",
@@ -32,13 +33,13 @@ const hostModules: Record<string, string> = {
       useAgents=({hosts,where})=>__bridge.agents.filter(a=>hosts.includes(a.hostId)&&where(a)),
       useAgent=(ref,selector)=>selector({provider:__bridge.provider,...(typeof ref==="string"
         ?__bridge.agents.find(a=>a.hostId==="host"&&a.id===ref):ref)});`,
-  "@getpaseo/plugin/client/ui": `export const ScrollView='ScrollView', Loading='Loading', SettingsRow='SettingsRow', SettingsSection='SettingsSection', SettingsSwitch='SettingsSwitch', Shortcut='Shortcut', Markdown='Markdown'; export const copyText=text=>__bridge.copy(text), useToast=()=>({error:message=>__bridge.errors.push(message)});
+  "@getpaseo/plugin/client/ui": `export const ScrollView='ScrollView', Loading='Loading', SettingsRow='SettingsRow', SettingsSection='SettingsSection', SettingsSwitch='SettingsSwitch', Shortcut='Shortcut', Markdown='Markdown'; export const copyText=text=>__bridge.copy(text), useToast=()=>({error:message=>__bridge.errors.push(message),show:message=>__bridge.notices.push(message)});
     export const Icon='Icon', Modal='Modal', TextInput='TextInput', FlatList='FlatList';`,
 };
 const bundle = await build({
   stdin: { contents: `
     export { AgentMessageCard } from "./client/agent-message";
-    export { UserMessageCard, SentReviewCard } from "./client/timeline";
+    export { UserMessageCard, SentReviewCard, registerTimeline } from "./client/timeline";
     export { publishTimelineUsers } from "./client/timeline-users";
     export { disposeTurnIndexes } from "./client/turn-final-store";
     export { revealExpandedHeader } from "./client/web";
@@ -56,6 +57,7 @@ const bundle = await build({
 type Card = (props: Record<string, unknown>) => Element;
 const module = { exports: {} as {
   AgentMessageCard: Card;
+  registerTimeline(client: object, lease: symbol, cleanups: unknown[]): void;
   UserMessageCard: Card;
   SentReviewCard: Card;
   revealExpandedHeader(view: unknown): (() => void) | undefined;
@@ -74,9 +76,40 @@ function descendants(tree: unknown): Element[] {
   const node = tree as Element;
   return [node, ...descendants(node.props.children)];
 }
-class Fixture {
+class HookScope {
   slots: Slot[] = [];
   cursor = 0;
+  changed = false;
+  state(initial: unknown): [unknown, (value: unknown) => void] {
+    const slot = this.slots[this.cursor++] ??= { value: initial };
+    return [slot.value, value => {
+      const next = typeof value === "function" ? value(slot.value) : value;
+      if (!Object.is(slot.value, next)) { slot.value = next; this.changed = true; }
+    }];
+  }
+  ref(initial: unknown): unknown { return (this.slots[this.cursor++] ??= { value: { current: initial } }).value; }
+  effect(effect: () => (() => void) | undefined, deps?: unknown[]): void {
+    const index = this.cursor++;
+    const previous = this.slots[index];
+    if (deps && previous?.deps?.length === deps.length && deps.every((value, i) => Object.is(value, previous.deps![i]))) return;
+    previous?.cleanup?.();
+    this.slots[index] = { deps, cleanup: effect() };
+  }
+  run(render: () => Element): Element {
+    for (let pass = 0; pass < 10; pass++) {
+      this.cursor = 0; this.changed = false; bridge.current = this;
+      try {
+        const node = render();
+        if (!this.changed) return node;
+      } finally { bridge.current = null; }
+    }
+    throw new Error("Component did not settle");
+  }
+  dispose(): void { this.slots.forEach(slot => slot.cleanup?.()); }
+}
+
+class Fixture {
+  scope = new HookScope();
   tree: unknown;
   requests: Array<{ text: string; resolve(): void; reject(error: Error): void }> = [];
   props: Record<string, unknown>;
@@ -91,28 +124,18 @@ class Fixture {
     if (!sender) module.exports.publishTimelineUsers("4:hostagent", [{ user: { messageId: "m", timestamp: 0, text } }]);
     this.render();
   }
-  state(initial: unknown): [unknown, (value: unknown) => void] {
-    const slot = this.slots[this.cursor++] ??= { value: initial };
-    return [slot.value, value => { slot.value = typeof value === "function" ? value(slot.value) : value; }];
-  }
-  ref(initial: unknown): unknown { return (this.slots[this.cursor++] ??= { value: { current: initial } }).value; }
-  effect(effect: () => () => void): void {
-    const index = this.cursor++;
-    if (!this.slots[index]) this.slots[index] = { cleanup: effect() };
-  }
   render(): void {
-    this.cursor = 0; bridge.current = this;
-    try {
+    this.tree = this.scope.run(() => {
       let node = this.card(this.props);
       while (typeof node.type === "function") node = node.type(node.props) as Element;
-      this.tree = node;
-    } finally { bridge.current = null; }
+      return node;
+    });
   }
   button(): Element { return descendants(this.tree).find(node => node.props.accessibilityRole === "button")!; }
   copied(): boolean { return descendants(this.button()).some(node => node.type === "Icon" && node.props.name === "Check"); }
   press(): void { (this.button().props.onPress as () => void)(); }
   async settle(): Promise<void> { await new Promise<void>(resolve => setImmediate(resolve)); this.render(); }
-  dispose(): void { this.slots.forEach(slot => slot.cleanup?.()); module.exports.disposeTurnIndexes(); }
+  dispose(): void { this.scope.dispose(); module.exports.disposeTurnIndexes(); }
 }
 
 test("phone and tablet user cards copy the original Markdown and confirm only clipboard success", async () => {
@@ -210,6 +233,88 @@ test("mobile uses public attachment metadata for every provider before session r
   }
 });
 
+function registeredCards() {
+  const cards = new Map<string, Card>();
+  module.exports.registerTimeline({
+    addTimelineRenderer({ kind, Component }: { kind: string; Component: Card }) { cards.set(kind, Component); },
+    addTimelineTransformer() {},
+  }, Symbol(), []);
+  return cards;
+}
+
+test("recycled rows isolate drafts, galleries and disclosures while a stream can acquire its ID", () => {
+  const cards = registeredCards();
+  for (const kind of ["inline-review", "inline-review-sent", "user-message-card"]) {
+    const render = cards.get(kind)!;
+    const scope = new HookScope();
+    function key(id: string | null, agentId = "agent", hostId = "host", time = 1) {
+      const props = { agentId, host: { id: hostId }, timestamp: new Date(time),
+        item: { data: { messageId: id, text: "same text", phase: id ? "complete" : "streaming" } } };
+      return scope.run(() => render(props)).key;
+    }
+    const stream = key(null);
+    const original = key("one");
+    if (kind === "inline-review") assert.equal(original, stream, "keep a live draft through ID assignment");
+    assert.equal(key("one"), original);
+    const second = key("two");
+    assert.notEqual(second, original, kind + " changed message");
+    const agent = key("two", "another");
+    assert.notEqual(agent, second, kind + " changed agent");
+    assert.notEqual(key("two", "another", "remote"), agent, kind + " changed host");
+    assert.notEqual(key(null), key(null, "agent", "host", 2), kind + " different anonymous rows");
+    scope.dispose();
+  }
+});
+
+test("a second comment gesture preserves unsaved text at its original paragraph", () => {
+  const scope = new HookScope();
+  const render = registeredCards().get("inline-review")!;
+  const props = {
+    agentId: "agent", host: { id: "host" }, timestamp: new Date(0),
+    item: { data: { messageId: "reply", text: "First\n\nSecond", phase: "complete" } },
+    layout: { platform: "web", compact: false }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) },
+  };
+  function paragraphs() {
+    const row = scope.run(() => {
+      const card = render(props);
+      return (card.type as Card)(card.props);
+    });
+    return descendants(row).filter(node => node.props.onSetEditing).map(node => node.props);
+  }
+  function start(index: number) {
+    const paragraph = paragraphs()[index];
+    (paragraph.onSetEditing as (next: object) => void)({ paragraphIndex: index, paragraphText: paragraph.paragraph, draft: "" });
+  }
+  function input() {
+    return descendants(paragraphs()[0].editorNode).find(node => node.props.onChangeText)?.props;
+  }
+  bridge.notices = [];
+  try {
+    start(1);
+    start(0); // Untouched editors can move.
+    (input()!.onChangeText as (text: string) => void)("Still typing");
+    start(1);
+    assert.equal(input()?.value, "Still typing");
+    assert.equal(paragraphs()[1].editing, null);
+    assert.equal(bridge.notices.length, 1);
+    (input()!.cancel as () => void)();
+    start(1);
+    assert.ok(paragraphs()[1].editorNode);
+  } finally { scope.dispose(); module.exports.disposeTurnIndexes(); }
+});
+
+test("a photo-only message has no empty copy action", () => {
+  const fixture = new Fixture("");
+  try {
+    module.exports.publishTimelineUsers("4:hostagent", [{ user: { messageId: "m", timestamp: 0, text: "",
+      images: [{ path: "/p/one.jpg", alt: "one" }] } }]);
+    fixture.render();
+    assert.ok(descendants(fixture.tree).some(node => node.props.images));
+    assert.equal(fixture.button(), undefined);
+    assert.equal(descendants(fixture.tree).some(node => node.type === "Markdown"), false);
+  } finally { fixture.dispose(); }
+});
+
 test("sent reviews keep a full-width disclosure in the user's blue palette", () => {
   const { background, ink } = messageColors("user", "#aaaaaa");
   for (const compact of [false, true]) {
@@ -260,6 +365,27 @@ test("incoming messages default to a labeled disclosure and copy the full origin
       assert.equal(body(), undefined);
     } finally { fixture.dispose(); }
   }
+});
+
+test("expanding a sent review reveals its header once and collapsing stops following it", () => {
+  bridge.platform.OS = "web";
+  const fixture = new Fixture('Review:\n\n[1] On: "First"\nComment: "Review this"', true, "review");
+  let reveals = 0;
+  const pane = Object.assign(new EventTarget(), { scrollTop: 700, scrollHeight: 1300, clientHeight: 600 });
+  try {
+    const ref = fixture.button().props.ref as { current: unknown };
+    assert.ok(ref);
+    ref.current = {
+      ownerDocument: new EventTarget(), isConnected: true, getAttribute: () => "true", closest: () => pane,
+      scrollIntoView() { reveals++; pane.scrollTop = 90; },
+    };
+    fixture.press(); fixture.render(); fixture.render();
+    assert.equal(reveals, 1);
+    fixture.press(); fixture.render();
+    pane.scrollTop = 700;
+    pane.dispatchEvent(new Event("scroll"));
+    assert.equal(reveals, 1);
+  } finally { fixture.dispose(); }
 });
 
 test("only a pinned transcript follows an opened report until the reader interacts", () => {

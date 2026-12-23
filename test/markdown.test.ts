@@ -778,9 +778,28 @@ test("image inside a link parses as a clickable image", () => {
   assert.ok(image.type === "image" && image.linkUrl === "https://x.com" && image.url === "https://i.png");
 });
 
-test("angle-bracket destinations work", () => {
-  const link = parseInline("[text](<https://example.com/my page>)").find((tk) => tk.type === "link");
-  assert.ok(link && link.type === "link" && link.url === "https://example.com/my page");
+test("images and links preserve whole destinations, optional titles and escaped punctuation", () => {
+  const image = (url: string) => ({ type: "image", alt: "A", url });
+  assert.deepEqual(parseInline('![A](</My photos/Blue (1).png> "After")'), [image("/My photos/Blue (1).png")]);
+  assert.deepEqual(parseInline("![A](file:///Blue%20(1).png)![A](/Two(1(2)).jpg)"),
+    [image("file:///Blue%20(1).png"), image("/Two(1(2)).jpg")]);
+  assert.deepEqual(parseInline('[![A](/Blue\\(1\\).jpg "Before")](</My images/Full (1).jpg>)'),
+    [{ ...image("/Blue(1).jpg"), linkUrl: "/My images/Full (1).jpg" }]);
+  const [link] = parseInline("[code](src/module(1)/main.ts#L11)");
+  assert.ok(link.type === "link" && link.url === "src/module(1)/main.ts#L11");
+  assert.ok(!parseInline("![A](file:///Blue(1)").some(token => token.type === "image"));
+});
+
+test("escaped local destinations are decoded once, independently of the line fragment", () => {
+  const root = { workspaceRoot: "/demo" };
+  assert.equal(classifyLocalFileLink("photos/Blue%20Day.png", root)?.path, "/demo/photos/Blue Day.png");
+  assert.equal(classifyLocalFileLink("./Planet%20%232.jpg", root)?.path, "/demo/Planet #2.jpg");
+  assert.equal(classifyLocalFileLink("./Planet%2523.jpg", root)?.path, "/demo/Planet%23.jpg");
+  assert.equal(classifyLocalFileLink("/photos/Blue%20Day.png")?.path, "/photos/Blue Day.png");
+  assert.equal(classifyLocalFileLink("file:///photos/Blue%2520Day.png")?.path, "/photos/Blue%20Day.png");
+  assert.equal(classifyLocalFileLink("photos/100%.png", root)?.path, "/demo/photos/100%.png");
+  assert.deepEqual(classifyLocalFileLink("~/My%20Guide.md#L1-L4"),
+    { path: "~/My Guide.md", lineStart: 1, lineEnd: 4 });
 });
 
 // --- local file link classifier ---
