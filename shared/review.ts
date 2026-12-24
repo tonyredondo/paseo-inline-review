@@ -497,11 +497,16 @@ export function looksLikeSentReview(text: string): boolean {
 
 /** Inspect one chunk, never the growing gallery prefix. Track reference
  * labels so the stream can revisit a chunk when a definition arrives. */
-export function isImageParagraph(chunk: string, refs?: Map<string, string>, imageRefs?: Set<string>): boolean {
+export function isImageParagraph(
+  chunk: string, refs?: Map<string, string>, imageRefs?: Set<string>,
+  images?: Extract<InlineToken, { type: "image" }>[],
+): boolean {
   return (chunk.startsWith("![") || chunk.startsWith("[![")) && (chunk.endsWith(")") || chunk.endsWith("]")) &&
-    chunk.split("\n").every(line => parseInline(line, refs, imageRefs).every(token =>
-      token.type === "image" || (token.type === "text" && !token.text.trim()),
-    ));
+    chunk.split("\n").every(line => parseInline(line, refs, imageRefs).every(token => {
+      if (token.type !== "image") return token.type === "text" && !token.text.trim();
+      images?.push(token);
+      return true;
+    }));
 }
 
 /** Adjacent image-only paragraphs share one gallery and one set of image indices. */

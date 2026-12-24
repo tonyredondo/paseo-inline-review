@@ -66,12 +66,19 @@ function stylesheet(colors: UserCardStyleColors): string {
   const plain = `${card}:not(:has(${images}))`;
   const grouped = `${plain}:has(${gallery})`;
   const footer = `${card} [data-testid="user-message-trailing-row"]`;
-  return `${card} {
+  // The host wraps each plugin row in two display:contents providers.
+  // Drop the detail gutter only while the marker is the entire row.
+  return `[data-testid="agent-chat-scroll"] div:has(> :only-child > :only-child > [data-testid="inline-review-gallery-continuation"]:only-child) {
+  padding-bottom: 0 !important;
+}
+${card} {
+  --inline-review-padding: 16px;
   border-radius: 8px !important;
   box-sizing: border-box !important;
   width: fit-content !important;
   margin-left: auto !important;
   max-width: 100% !important;
+  padding-inline: var(--inline-review-padding) !important;
   overflow: visible !important;
   position: relative !important;
 }
@@ -80,7 +87,7 @@ ${plain} {
   border-style: solid !important;
   border-width: 1px 5px !important;
   border-color: ${border} ${side} !important;
-  padding: 32px 16px 4px !important;
+  padding-block: 32px 4px !important;
 }
 ${plain} > *:first-child > *:first-child {
   background-color: transparent !important;
@@ -93,14 +100,12 @@ ${card} ${images} {
 /* The gallery's 44px target already adds 8px above and below the
    28px picker. Use that space for the label and the caption gap. */
 ${grouped} {
-  padding: 17px 12px 4px !important;
+  --inline-review-padding: 12px;
+  padding-top: 17px !important;
 }
 ${grouped}::before {
   line-height: 24px !important;
-  left: 12px !important;
-}
-${grouped} [data-testid="user-message-trailing-row"] {
-  margin-right: 0 !important;
+  left: var(--inline-review-padding) !important;
 }
 ${grouped}:not(:has([data-message-text="true"])) [data-testid="user-message-trailing-row"] {
   margin-top: 0 !important;
@@ -174,7 +179,7 @@ ${plain}::before, ${card} [data-inline-review-user-backdrop="1"]::before {
   pointer-events: none;
 }
 ${footer} {
-  margin: 6px -4px 0 0 !important;
+  margin: 6px calc(12px - var(--inline-review-padding)) 0 0 !important;
   height: auto !important;
   min-height: 18px !important;
   gap: 8px !important;
@@ -202,6 +207,26 @@ ${card} :has([data-message-text="true"]) + button [dir="auto"] {
 ${card}:focus-within [data-testid="user-message-trailing-row"] {
   opacity: 1 !important;
   pointer-events: auto !important;
+}
+/* Match messageCardSpacing on Paseo's own web rows, including the first
+   prompt. Only the bubble may grow into the gutter, never the chat column. */
+@media (any-pointer: coarse) {
+  ${card} {
+    --inline-review-margin: -8px;
+    --inline-review-padding: 12px !important;
+    align-self: flex-end !important;
+    margin-inline: var(--inline-review-margin) !important;
+    max-width: calc(100% - 2 * var(--inline-review-margin)) !important;
+  }
+}
+@media (any-pointer: coarse) and (width < 600px) {
+  ${card} {
+    --inline-review-margin: -4px;
+    --inline-review-padding: 8px !important;
+  }
+  ${card} ${images} {
+    gap: 6px !important;
+  }
 }
 @media (hover: none), (pointer: coarse) {
   ${footer} {

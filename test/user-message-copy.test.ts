@@ -44,7 +44,7 @@ const bundle = await build({
     export { hydrate } from "./client/review-store";
     export { UserMessageCard, SentReviewCard, registerTimeline } from "./client/timeline";
     export { publishTimelineUsers } from "./client/timeline-users";
-    export { disposeTurnIndexes } from "./client/turn-final-store";
+    export { disposeTurnIndexes, retainTurnIndex } from "./client/turn-final-store";
     export { revealExpandedHeader } from "./client/web";
   `, resolveDir: process.cwd(), loader: "tsx" },
   bundle: true, write: false, format: "cjs", platform: "node", jsx: "automatic",
@@ -67,6 +67,7 @@ const module = { exports: {} as {
   SentReviewCard: Card;
   revealExpandedHeader(view: unknown): (() => void) | undefined;
   publishTimelineUsers(scope: string, rows: unknown[]): void;
+  retainTurnIndex: typeof import("../client/turn-final-store.ts").retainTurnIndex;
   disposeTurnIndexes(): void;
 } };
 runInNewContext(`(function(module,exports){${bundle.outputFiles[0].text}})(module,module.exports);`, {
@@ -158,7 +159,13 @@ test("phone and tablet user cards copy the original Markdown and confirm only cl
     const fixture = new Fixture(text, compact);
     try {
       assert.ok(fixture.button());
-      const card = (fixture.tree as Element).props.style as Record<string, unknown>;
+      const bubble = descendants(fixture.tree).find(node => node.props.testID === "inline-review-user-message");
+      assert.ok(bubble);
+      const card = bubble.props.style as Record<string, number | string>;
+      assert.equal(card.paddingHorizontal, compact ? 8 : 12);
+      assert.equal(((fixture.tree as Element).props.style as { marginHorizontal: number }).marginHorizontal, -8);
+      const sender = descendants(bubble).find(node => node.props.children === "You");
+      assert.equal((sender?.props.style as { marginLeft: number }).marginLeft + card.paddingHorizontal, 8);
       assert.equal(card.alignSelf, "flex-end");
       assert.equal(card.maxWidth, "100%");
       assert.equal(card.borderLeftWidth, 5);
@@ -188,6 +195,30 @@ test("phone and tablet user cards copy the original Markdown and confirm only cl
       assert.equal(fixture.copied(), false);
     } finally { fixture.dispose(); }
   }
+});
+
+test("folded rows follow the native and web touch gutters without widening mouse layouts", () => {
+  const previous = bridge.platform.OS;
+  try {
+    for (const [platform, touch, phone, tablet] of [
+      ["ios", 0, -8, -8], ["android", 0, -8, -8], ["web", 5, -4, -8], ["web", 0, 0, 0],
+    ] as const) {
+      bridge.platform.OS = platform;
+      device.maxTouchPoints = touch;
+      for (const sender of ["review", { id: "peer", title: "Test runner" }] as const) {
+        const fixture = new Fixture('Review:\n\n[1] On: "Text"\nComment: "Keep it"', true, sender);
+        try {
+          for (const compact of [true, false, true]) {
+            fixture.props.layout = { platform, compact };
+            fixture.render();
+            const style = (fixture.tree as Element).props.style as Record<string, unknown>;
+            assert.equal(style.marginHorizontal, compact ? phone : tablet);
+            assert.equal(fixture.button().props["aria-expanded"], false);
+          }
+        } finally { fixture.dispose(); }
+      }
+    }
+  } finally { bridge.platform.OS = previous; delete device.maxTouchPoints; }
 });
 
 test("clipboard rejection keeps the copy action available and reports the failure", async () => {
@@ -227,6 +258,36 @@ test("native user cards recover daemon image metadata omitted by the public tran
     assert.ok(rail, "the recovered attachment must be visible inside our card");
     assert.equal((rail.props.images as Array<{ path: string }>)[0].path, "/daemon/photo.png");
   } finally { fixture.dispose(); bridge.provider = "claude"; }
+});
+
+test("four 80px thumbnails fit a 390px phone while tablets keep the wider gap", () => {
+  const railScope = new HookScope();
+  const fixture = new Fixture("Four photos");
+  try {
+    module.exports.publishTimelineUsers("4:hostagent", [{ user: {
+      text: "Four photos", messageId: "m", timestamp: 0,
+      images: Array.from({ length: 4 }, (_, n) => ({ path: "/paseo/" + n + ".png", alt: "Photo" })),
+    } }]);
+    for (const compact of [true, false]) {
+      fixture.props.layout = { platform: "ios", compact };
+      fixture.render();
+      const rail = descendants(fixture.tree).find(node => node.props.images)!;
+      const content = railScope.run(() => (rail.type as Card)(rail.props));
+      const scroll = descendants(content).find(node => node.type === "ScrollView")!;
+      const gap = (scroll.props.contentContainerStyle as { gap: number }).gap;
+      const tiles = descendants(scroll).filter(node => node.props.accessibilityRole === "imagebutton");
+      assert.equal(tiles.length, 4);
+      assert.ok(tiles.every(tile => (tile.props.style as { width: number }).width === 80));
+      assert.equal(gap, compact ? 6 : 8);
+      if (compact) {
+        const row = (fixture.tree as Element).props.style as { marginHorizontal: number };
+        const bubble = descendants(fixture.tree).find(node => node.props.testID === "inline-review-user-message")!;
+        const card = bubble.props.style as Record<string, number>;
+        const inset = 20 + row.marginHorizontal + card.borderLeftWidth + card.paddingHorizontal;
+        assert.ok(4 * 80 + 3 * gap <= 390 - 2 * inset);
+      }
+    }
+  } finally { railScope.dispose(); fixture.dispose(); }
 });
 
 test("mobile uses public attachment metadata for every provider before session recovery", () => {
@@ -305,7 +366,7 @@ function draftFixture(compact = false) {
     return descendants(paragraphs()[index].editorNode).find(node => node.props.onChangeText);
   }
   return {
-    elements, paragraphs, start,
+    elements, paragraphs, start, layout: props.layout,
     markdown(index = 0) {
       const chunk = nodes()[index];
       const child = chunks.get(index) ?? new HookScope();
@@ -331,6 +392,32 @@ function draftFixture(compact = false) {
     dispose() { chunks.forEach(child => child.dispose()); scope.dispose(); module.exports.disposeTurnIndexes(); },
   };
 }
+
+test("only final replies expand into the touch gutter, including after a resize", async () => {
+  const release = module.exports.retainTurnIndex("4:hostagent", {
+    subscribe: () => () => {},
+    refetch: async () => ({
+      agent: { status: "idle" },
+      entries: [{ item: { type: "assistant_message", messageId: "reply", text: "First\n\nSecond" }, turnId: "t", seqEnd: 1 }],
+    }),
+  });
+  const f = draftFixture(true);
+  const style = () => f.elements().find(node => "hoverKey" in node.props)!.props.style as Record<string, number>;
+  try {
+    device.maxTouchPoints = 5;
+    assert.equal(style().marginHorizontal, undefined);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    for (const [touch, compact, margin, padding] of [
+      [5, true, -4, 8], [5, false, -8, 12], [0, false, 0, 16], [0, true, 0, 16],
+    ] as const) {
+      device.maxTouchPoints = touch;
+      f.layout.compact = compact;
+      const card = style();
+      assert.equal(card.marginHorizontal, margin);
+      assert.equal(card.paddingHorizontal, padding);
+    }
+  } finally { delete device.maxTouchPoints; release(); f.dispose(); }
+});
 
 test("web double taps follow the input device while mouse selection stays available at every width", () => {
   for (const compact of [false, true]) {

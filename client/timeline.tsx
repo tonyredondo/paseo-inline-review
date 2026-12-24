@@ -18,12 +18,14 @@ import { useReviewAgent, useReviewReadStatus } from "./use-review";
 import { readStatus, retryRead } from "./review-sync";
 import {
   getTurnFinalCardPosition,
+  getTimelineGallery,
   reviewFragmentRole,
   getTurnFinalCardText,
   mountTurnFinalFragment,
   retainTurnIndex,
   retainTimelineUser,
   subscribeTurnIndex,
+  subscribeTimelineGallery,
   subscribeTurnFinalFragments,
   turnFinalScopeKey,
   turnFinalFragmentVersion,
@@ -58,7 +60,9 @@ import {
 import {
   addComment,
   finishStreamingComments,
+  getCommentsForAgent,
   getCommentsForSource,
+  subscribe as subscribeComments,
   relocateComment,
   removeComment,
   subscribeCommentsForSource,
@@ -70,13 +74,14 @@ import { MarkdownText } from "./markdown";
 import { retainUserImages } from "./user-image-store";
 import { subscribeTimelineUsers, timelineUser } from "./timeline-users";
 import { UserImageAttachments } from "./user-image-attachments";
-import { hasTouchInput, useDisclosureHeader } from "./web";
+import { hasTouchInput, messageCardSpacing, useDisclosureHeader } from "./web";
 import { createStableParagraphs, locateDraft } from "./paragraph-stream";
 import { createStreamingTextCoalescer } from "./stream-text";
 import { HostCardController } from "./host-card-controller";
 import type { HostCardAnchorRef, WideFrameLease } from "./host-cards";
 import { isReviewTargetAtPath } from "../shared/review-target";
 import { finalCardHoverStore } from "./final-card-hover";
+import { gallerySource, type TimelineGallery } from "./timeline-gallery";
 
 /** Data for the dotted compaction divider replacing the host's hairline. */
 const compactionDividerSchema = z.object({
@@ -88,6 +93,7 @@ const compactionDividerSchema = z.object({
 type CompactionDividerData = z.output<typeof compactionDividerSchema>;
 
 type EditingTarget = CommentAnchor & {
+  galleryId?: string;
   /** When set, the editor updates an existing comment instead of adding one. */
   original?: ReviewComment;
 };
@@ -97,17 +103,32 @@ type EditorRequest = EditingTarget & { draft: string; trigger?: EditorButton };
 type CodeLineComment = ReviewComment & { codeAnchor: CodeLineAnchor };
 const NO_COMMENTS: ReviewComment[] = [];
 
-function useMessageComments(agentId: string, data: ReviewItemData, sourceKey: string) {
+function useMessageComments(agentId: string, data: ReviewItemData, sourceKey: string, gallery?: TimelineGallery) {
+  const owner = gallery?.owner.id === data.messageId;
   const subscribeToSource = useCallback(
-    (listener: () => void) =>
-      subscribeCommentsForSource(agentId, data.messageId, sourceKey, listener),
-    [agentId, data.messageId, sourceKey],
+    (listener: () => void) => owner ? subscribeComments(listener)
+      : subscribeCommentsForSource(agentId, data.messageId, sourceKey, listener),
+    [agentId, data.messageId, sourceKey, owner],
   );
   const getSourceSnapshot = useCallback(
-    () => getCommentsForSource(agentId, data.messageId, sourceKey),
-    [agentId, data.messageId, sourceKey],
+    () => owner ? getCommentsForAgent(agentId) : getCommentsForSource(agentId, data.messageId, sourceKey),
+    [agentId, data.messageId, sourceKey, owner],
   );
-  return useSyncExternalStore(subscribeToSource, getSourceSnapshot, getSourceSnapshot);
+  const comments = useSyncExternalStore(subscribeToSource, getSourceSnapshot, getSourceSnapshot);
+  return useMemo(() => !gallery ? comments : owner
+    ? comments.filter(comment => comment.messageId && gallery.byId.has(comment.messageId))
+    : NO_COMMENTS, [comments, gallery, owner]);
+}
+
+function useTimelineGallery(scope: string, id: string | null, text: string, paragraphs: string[], refs: Map<string, string>) {
+  // The host can leave the last photo streaming until the next activity.
+  // Only the text actually displayed can match the timeline's snapshot.
+  const source = useMemo(() => id ? gallerySource(id, text, paragraphs, refs) : undefined,
+    [id, text, paragraphs, refs]);
+  const subscribe = useCallback((listener: () => void) =>
+    source ? subscribeTimelineGallery(scope, source, listener) : () => {}, [scope, source]);
+  const read = useCallback(() => source && getTimelineGallery(scope, source), [scope, source]);
+  return useSyncExternalStore(subscribe, read, read);
 }
 
 let nextMessageSourceKey = 1;
@@ -222,6 +243,7 @@ function CommentCard({
 
 const ReviewParagraph = memo(function ReviewParagraph({
   paragraph,
+  gallery,
   index,
   messageId,
   phase,
@@ -241,6 +263,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
   onLocalFilePress,
 }: {
   paragraph: string;
+  gallery?: TimelineGallery;
   index: number;
   messageId: string | null;
   phase: ReviewItemData["phase"];
@@ -282,8 +305,8 @@ const ReviewParagraph = memo(function ReviewParagraph({
     <>
       {activeTarget && isReviewTargetAtPath(activeTarget, path) ? editorNode : null}
       {resolvedTargets.filter(entry => isReviewTargetAtPath(entry.target, path)).map(({ comment, target }) => (
-        <CommentCard key={comment.id} comment={comment} theme={theme} targetLabel={targetLabel(target, t)}
-          onEdit={trigger => onSetEditing({ paragraphIndex: index, paragraphText: paragraph, target, draft: comment.text, original: comment, trigger })}
+        <CommentCard key={comment.id} comment={comment} theme={theme} targetLabel={targetLabel(target, t, gallery?.byId.get(comment.messageId ?? "")?.offset)}
+          onEdit={trigger => onSetEditing({ paragraphIndex: index, paragraphText: gallery ? comment.paragraphText : paragraph, target, draft: comment.text, original: comment, trigger })}
           onRemove={onRemove} />
       ))}
     </>
@@ -359,8 +382,12 @@ const ReviewParagraph = memo(function ReviewParagraph({
     if (editing?.codeAnchor?.blockIndex === blockIndex) lines.add(editing.codeAnchor.lineIndex);
     return lines;
   };
-  const markdown = (
+  const markdown = gallery && gallery.owner.id !== messageId ? targetExtras([0]) : (
     <MarkdownText
+      gallery={gallery && { images: gallery.images, comment: selected => {
+        const anchor = gallery.anchor(selected);
+        if (anchor) onSetEditing({ ...anchor, draft: "" });
+      } }}
       text={paragraph}
       cacheKey={phase === "complete" ? `${messageId ?? sourceKey}:${index}` : undefined}
       theme={theme}
@@ -649,8 +676,11 @@ function UserMessageCard({
   const hasText = Boolean(text.trim());
   const { copied, copy } = useCopy(item.data.text);
   const { ink, muted, background } = useMemo(() => outgoingColors(theme.colors), [theme.colors]);
+  const spacing = messageCardSpacing(layout);
   const styles = useMemo(
     () => ({
+      // Widen the available row, leaving the bubble free to fit a short prompt.
+      row: { marginHorizontal: spacing.margin },
       root: {
         alignSelf: "flex-end",
         maxWidth: "100%",
@@ -662,13 +692,13 @@ function UserMessageCard({
         borderRightWidth: 5,
         borderLeftColor: withAlpha(ink, 0.35),
         borderRightColor: withAlpha(ink, 0.35),
-        paddingHorizontal: 16,
+        paddingHorizontal: spacing.padding,
         paddingBottom: 4,
         marginVertical: 2,
       } as const,
       sender: {
         color: ink, fontSize: theme.fontSize?.sm ?? 12, fontWeight: "600",
-        lineHeight: layout.compact ? 27 : 32, marginLeft: -8,
+        lineHeight: layout.compact ? 27 : 32, marginLeft: 8 - spacing.padding,
       } as const,
       time: {
         color: muted,
@@ -678,22 +708,24 @@ function UserMessageCard({
       // Match the reply's 12px right inset and 18px control, keeping a 32px pressable.
       footer: {
         flexDirection: "row", alignItems: "center", justifyContent: "flex-end",
-        gap: 8, marginRight: 12 - 16, marginBottom: hasText ? (18 - 32) / 2 : 0,
+        gap: 8, marginRight: 12 - spacing.padding, marginBottom: hasText ? (18 - 32) / 2 : 0,
       } as const,
       copy: { minHeight: 32, minWidth: 18, alignItems: "center", justifyContent: "center" } as const,
     }),
-    [theme, ink, muted, background, layout.compact, hasText],
+    [theme, ink, muted, background, layout.compact, hasText, spacing],
   );
   return (
-    <View testID="inline-review-user-message" style={styles.root}>
-      <Text style={styles.sender}>{t("you")}</Text>
-      {images.length > 0 ? <UserImageAttachments images={images} theme={theme} compact={layout.compact} /> : null}
-      {hasText ? <Markdown>{text}</Markdown> : null}
-      <View style={styles.footer}>
-        <Text style={styles.time}>{timestampLabel(timestamp)}</Text>
-        {hasText ? <Pressable accessibilityRole="button" accessibilityLabel={copied ? t("copiedUser") : t("copyUser")} accessibilityLiveRegion="polite" hitSlop={13} onPress={() => void copy()} style={styles.copy}>
-          <Icon name={copied ? "Check" : "Copy"} size={14} color={copied ? ink : styles.time.color} />
-        </Pressable> : null}
+    <View style={styles.row}>
+      <View testID="inline-review-user-message" style={styles.root}>
+        <Text style={styles.sender}>{t("you")}</Text>
+        {images.length > 0 ? <UserImageAttachments images={images} theme={theme} compact={layout.compact} /> : null}
+        {hasText ? <Markdown>{text}</Markdown> : null}
+        <View style={styles.footer}>
+          <Text style={styles.time}>{timestampLabel(timestamp)}</Text>
+          {hasText ? <Pressable accessibilityRole="button" accessibilityLabel={copied ? t("copiedUser") : t("copyUser")} accessibilityLiveRegion="polite" hitSlop={13} onPress={() => void copy()} style={styles.copy}>
+            <Icon name={copied ? "Check" : "Copy"} size={14} color={copied ? ink : styles.time.color} />
+          </Pressable> : null}
+        </View>
       </View>
     </View>
   );
@@ -702,16 +734,19 @@ function UserMessageCard({
 function SentReviewCard({
   item,
   theme,
+  layout,
 }: PluginTimelineItemProps<SentReviewData>) {
   const t = useReviewTranslation();
   const parsed = useMemo(() => parseReviewMessage(item.data.text), [item.data.text]);
   const [open, setOpen] = useState(false);
   const { header, toggle } = useDisclosureHeader(open, setOpen);
   const { ink, muted, background } = useMemo(() => outgoingColors(theme.colors), [theme.colors]);
+  const { margin } = messageCardSpacing(layout);
   const styles = useMemo(
     () => ({
       card: {
         alignSelf: "stretch",
+        marginHorizontal: margin,
         borderColor: theme.colors.border,
         borderWidth: 1,
         borderRadius: 10,
@@ -778,7 +813,7 @@ function SentReviewCard({
       } as const,
       comment: { color: theme.colors.foreground, fontSize: theme.fontSize?.content ?? 14, lineHeight: Math.round((theme.fontSize?.content ?? 14) * 1.5) } as const,
     }),
-    [theme, parsed.entries.length, ink, muted, background],
+    [theme, parsed.entries.length, ink, muted, background, margin],
   );
   const count = parsed.entries.length;
   return (
@@ -959,7 +994,9 @@ function ReviewAssistantMessage({
   useLayoutEffect(() => {
     if (commentKey !== sourceKey) finishStreamingComments(agentId, sourceKey, commentKey, data.messageId);
   }, [agentId, sourceKey, commentKey, data.messageId]);
-  const sourceComments = useMessageComments(agentId, data, commentKey);
+  const gallery = useTimelineGallery(turnScopeId, data.messageId, revealed, paragraphs, refs);
+  const follower = gallery && gallery.owner.id !== data.messageId;
+  const sourceComments = useMessageComments(agentId, data, commentKey, gallery);
   // The rendered anchor can be relative to a fragment. A delete must compare
   // the stored version from this render, before projecting it onto that fragment.
   const removeSourceComment = useCallback((displayed: ReviewComment) => {
@@ -978,7 +1015,9 @@ function ReviewAssistantMessage({
         continue;
       }
       if (fragmentRole !== "only" && comment.sourceKey && comment.sourceKey !== commentKey) continue;
-      const resolved = locateReviewComment(comment, paragraphs, refs);
+      const source = gallery?.byId.get(comment.messageId ?? "");
+      const resolved = source ? locateReviewComment(comment, [source.paragraph], source.refs)
+        : locateReviewComment(comment, paragraphs, refs);
       if (!resolved) {
         // Another fragment of the same message may own this passage.
         if (fragmentRole === "only") unattachedComments.push(comment);
@@ -989,7 +1028,7 @@ function ReviewAssistantMessage({
       byParagraph.set(resolved.paragraphIndex, bucket);
     }
     return { byParagraph, responseComments, unattachedComments };
-  }, [sourceComments, paragraphs, refs, fragmentRole, commentKey]);
+  }, [sourceComments, paragraphs, refs, fragmentRole, commentKey, gallery]);
 
   // A fragment's local paragraph numbers cannot replace positions in the
   // completed message. Wait until the consolidated row owns the anchors.
@@ -997,7 +1036,7 @@ function ReviewAssistantMessage({
     if (data.messageId === null || data.phase !== "complete" || fragmentRole !== "only") return;
     for (const group of [...byParagraph.values(), responseComments, unattachedComments]) {
       for (const comment of group) {
-        relocateComment(comment, data.messageId, comment.paragraphIndex,
+        relocateComment(comment, comment.messageId ?? data.messageId, comment.paragraphIndex,
           comment.codeAnchor, comment.target, comment.itemIndex ?? undefined);
       }
     }
@@ -1008,9 +1047,14 @@ function ReviewAssistantMessage({
   const [focusEditor, setFocusEditor] = useState(true);
   const editorSelection = useRef<TextInputProps["selection"]>(undefined);
   const { anchor, atOpen, draft = "" } = editor ?? {};
-  const resolved = useMemo(() => anchor && atOpen !== undefined
-    ? locateDraft(anchor, anchor.original ? null : atOpen, revealed, paragraphs, refs)
-    : null, [anchor, atOpen, revealed, paragraphs, refs]);
+  const editingId = anchor?.galleryId ?? anchor?.original?.messageId ?? data.messageId;
+  const editingSource = gallery?.byId.get(editingId ?? "");
+  const resolved = useMemo(() => {
+    if (!anchor || atOpen === undefined) return null;
+    if (editingSource) return locateDraft(anchor, null, editingSource.text, [editingSource.paragraph], editingSource.refs);
+    if (editingId !== data.messageId) return null;
+    return locateDraft(anchor, anchor.original ? null : atOpen, revealed, paragraphs, refs);
+  }, [anchor, atOpen, editingSource, editingId, data.messageId, revealed, paragraphs, refs]);
   // If the passage vanishes, keep one editable copy below the answer. Save
   // still quotes the original passage, never the text now occupying its slot.
   const editing = resolved ?? anchor;
@@ -1041,6 +1085,7 @@ function ReviewAssistantMessage({
     node.scrollIntoView?.({ block: "center", behavior: "instant" });
   }, [layout.platform]);
 
+  const spacing = messageCardSpacing(layout);
   const styles = useMemo(
     () => {
       const inFinalCard = finalCardPosition !== "none";
@@ -1068,8 +1113,8 @@ function ReviewAssistantMessage({
               borderTopRightRadius: startsFinalCard ? 8 : 0,
               borderBottomLeftRadius: endsFinalCard ? 8 : 0,
               borderBottomRightRadius: endsFinalCard ? 8 : 0,
-              paddingLeft: 16,
-              paddingRight: 16,
+              marginHorizontal: spacing.margin,
+              paddingHorizontal: spacing.padding,
               paddingTop: startsFinalCard ? (layout.compact ? 27 : 32) : 4,
               marginTop: startsFinalCard ? 4 : 0,
               position: "relative" as const,
@@ -1120,7 +1165,7 @@ function ReviewAssistantMessage({
         cancelText: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.content ?? 14 } as const,
       };
     },
-    [theme, layout.compact, finalCardPosition],
+    [theme, layout.compact, finalCardPosition, spacing],
   );
 
   // All passages in this reply share one gesture. Two events can arrive
@@ -1179,7 +1224,7 @@ function ReviewAssistantMessage({
     } else {
       addComment({
         agentId,
-        messageId: data.messageId,
+        messageId: editingId,
         paragraphIndex: editing.paragraphIndex,
         itemIndex: editing.itemIndex ?? null,
         codeAnchor: editing.codeAnchor ?? null,
@@ -1199,7 +1244,7 @@ function ReviewAssistantMessage({
       {!resolved && <Text style={styles.cancelText} numberOfLines={3}>
         {t("sourceChanged")} · {shortenQuote(editing.codeAnchor?.lineText ?? editing.paragraphText)}
       </Text>}
-      {editing.target ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 11 }}>{targetLabel(editing.target, t)}</Text> : null}
+      {editing.target ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 11 }}>{targetLabel(editing.target, t, editingSource?.offset)}</Text> : null}
       {editing.codeAnchor ? (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 11 }}>
           {t("codeLine", { block: editing.codeAnchor.blockIndex + 1, line: editing.codeAnchor.lineIndex + 1 })}
@@ -1235,13 +1280,18 @@ function ReviewAssistantMessage({
     </View>
   ) : null;
 
+  // Paseo keeps the previous measurement when a virtualized row disappears.
+  // Give the host a real, small measurement and retain each source's editor.
+  if (follower && !editor && !filePreview) {
+    return <View testID="inline-review-gallery-continuation" collapsable={false} style={{ height: 1 }} />;
+  }
   return (
     <>
       <FinalCardShell
         rootRef={hostCardAnchor.attach}
         style={styles.root}
         timestamp={timestamp}
-        text={finalCardText}
+        text={finalCardText && gallery ? gallery.sources.map(row => row.text).join("\n\n") : finalCardText}
         theme={theme}
         platform={layout.platform}
         hoverKey={finalCardHoverKey}
@@ -1265,6 +1315,7 @@ function ReviewAssistantMessage({
         <ReviewParagraph
           key={index}
           paragraph={paragraph}
+          gallery={gallery}
           index={index}
           messageId={data.messageId}
           phase={data.phase}

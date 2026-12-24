@@ -62,6 +62,25 @@ test("the native picker and gallery stay on one row with a full touch target", (
   } finally { releaseUserCardStyles(owner, host); }
 });
 
+test("touch prompts expand within the host row while the copy control keeps its inset", () => {
+  const document = fakeDocument();
+  const host = { document };
+  const owner = retainUserCardStyles("You", host);
+  try {
+    const css = document.head.children[0].textContent;
+    const touch = css.slice(css.indexOf("@media (any-pointer: coarse)"));
+    assert.match(touch, /--inline-review-margin: -8px/);
+    assert.match(touch, /--inline-review-padding: 12px/);
+    assert.match(touch, /align-self: flex-end !important/);
+    assert.match(touch, /margin-inline: var\(--inline-review-margin\) !important/);
+    assert.match(touch, /max-width: calc\(100% - 2 \* var\(--inline-review-margin\)\)/);
+    assert.match(touch, /width < 600px[\s\S]*--inline-review-margin: -4px/);
+    assert.match(touch, /--inline-review-padding: 8px/);
+    assert.match(touch, /data-inline-review-user-images="1"\]\s*\{[^}]*gap: 6px !important/);
+    assert.match(css, /margin: 6px calc\(12px - var\(--inline-review-padding\)\) 0 0/);
+  } finally { releaseUserCardStyles(owner, host); }
+});
+
 test("user cards do not depend on timeline ownership or widening", () => {
   const document = fakeDocument();
   const host = { document };

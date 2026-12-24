@@ -27,28 +27,31 @@ const fakeProcessor = (buffer = Buffer.from("thumbnail")): ImageProcessor => asy
   buffer, mimeType: "image/webp", originalWidth: 1200, originalHeight: 800, width: 640, height: 427,
 });
 
-async function waitFor(predicate: () => boolean): Promise<void> {
-  for (let attempt = 0; attempt < 50 && !predicate(); attempt += 1) {
-    await new Promise<void>((resolve) => setTimeout(resolve, 1));
-  }
+// File metadata and signature reads run before the processor. Synchronize on
+// the processor itself so filesystem latency cannot exhaust a polling budget.
+function signal() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(ready => { resolve = ready; });
+  return { promise, resolve };
 }
 
-test("thumbnail requests are singleflight, cached, and bounded", async () => {
+test("thumbnail requests are singleflight, cached, and bounded", { timeout: 10_000 }, async () => {
   const path = imageFile("singleflight.png");
   let calls = 0;
-  let release: (() => void) | null = null;
+  const started = signal(), release = signal();
   const service = createImagePreviewService({
     processor: async (...args) => {
       calls += 1;
-      await new Promise<void>((resolve) => { release = resolve; });
+      started.resolve();
+      await release.promise;
       return fakeProcessor()(...args);
     },
   });
   const first = service.request({ path });
   const second = service.request({ path });
-  await waitFor(() => calls === 1);
+  await started.promise;
   assert.equal(calls, 1);
-  (release as unknown as () => void)();
+  release.resolve();
   const [one, two] = await Promise.all([first, second]);
   assert.equal(one.thumbnailSize, Buffer.byteLength("thumbnail"));
   assert.deepEqual(two, one);
@@ -60,28 +63,26 @@ test("thumbnail requests are singleflight, cached, and bounded", async () => {
   service.dispose();
 });
 
-test("server thumbnail processing concurrency never exceeds two", async () => {
+test("server thumbnail processing concurrency never exceeds two", { timeout: 10_000 }, async () => {
   let active = 0;
   let maxActive = 0;
-  const releases: Array<() => void> = [];
-  const processor: ImageProcessor = () => new Promise((resolve) => {
+  const bothStarted = signal(), release = signal();
+  const processor: ImageProcessor = async () => {
     active += 1;
     maxActive = Math.max(maxActive, active);
-    releases.push(() => {
-      active -= 1;
-      resolve({ buffer: Buffer.from("x"), mimeType: "image/webp", originalWidth: 1, originalHeight: 1, width: 1, height: 1 });
-    });
-  });
+    if (active === 2) bothStarted.resolve();
+    await release.promise;
+    active -= 1;
+    return { buffer: Buffer.from("x"), mimeType: "image/webp", originalWidth: 1, originalHeight: 1, width: 1, height: 1 };
+  };
   const service = createImagePreviewService({ processor, concurrency: 2 });
   const requests = [0, 1, 2, 3].map((index) => service.request({ path: imageFile(`${index}.png`) }));
-  await waitFor(() => maxActive === 2);
+  await bothStarted.promise;
   assert.equal(maxActive, 2);
-  for (let index = 0; index < requests.length; index += 1) {
-    await waitFor(() => releases.length > 0);
-    releases.shift()?.();
-  }
-  await Promise.all(requests);
+  release.resolve();
+  for (const result of await Promise.all(requests)) assert.equal(result.ok, true);
   assert.equal(maxActive, 2);
+  assert.equal(service.diagnostics().maxActive, 2);
   service.dispose();
 });
 

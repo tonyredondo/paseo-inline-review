@@ -6,7 +6,7 @@ import { z } from "zod";
 import { messageColors, readableInk, withAlpha } from "./colors";
 import { useReviewTranslation } from "./translations";
 import { useCopy } from "./use-copy";
-import { useDisclosureHeader } from "./web";
+import { messageCardSpacing, useDisclosureHeader } from "./web";
 
 export const agentMessageSchema = z.object({
   callId: z.string(),
@@ -69,7 +69,8 @@ function Message({ name, from, open, setOpen, item, timestamp, theme, layout }: 
   const action = { flexDirection: "row", alignItems: "center", gap: 5, minHeight: layout.compact ? 44 : 36 } as const;
   return (
     <View testID="inline-review-agent-message" style={{
-      alignSelf: "stretch", minWidth: 0, borderRadius: 10, backgroundColor: background,
+      alignSelf: "stretch", marginHorizontal: messageCardSpacing(layout).margin,
+      minWidth: 0, borderRadius: 10, backgroundColor: background,
       borderWidth: 1, borderColor: focused ? ink : border,
     }}>
       <Pressable

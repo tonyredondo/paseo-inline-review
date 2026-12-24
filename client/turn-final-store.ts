@@ -1,4 +1,5 @@
 import { disposeTimelineUsers, forgetTimelineUsers, hasTimelineUser, publishTimelineUsers, type TimelineUser } from "./timeline-users.ts";
+import { createTimelineGalleries, type GallerySource } from "./timeline-gallery.ts";
 
 /**
  * Turn-finality index backed by the client timeline. A final card belongs to
@@ -68,6 +69,7 @@ type Entry = {
   turnId: string | null;
   seqStart: number;
   seq: number;
+  previousSeq: number | null;
   text: string | null;
 };
 
@@ -165,6 +167,7 @@ async function refetchWithTimeout(
 
 interface AgentTurnIndex {
   readonly version: number;
+  readonly galleries: ReturnType<typeof createTimelineGalleries>;
   start(): void;
   pause(): void;
   resume(): void;
@@ -187,6 +190,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
   let finalTextByCanonicalText = new Map<string, string>();
   const olderEntries = new Map<number, Entry>();
   const tailEntries = new Map<number, Entry>();
+  const galleries = createTimelineGalleries(seq => tailEntries.get(seq) ?? olderEntries.get(seq));
   const liveEntries = new Map<number, Entry | null>();
   let orderedEntries: Entry[] | null = null;
   let knownAssistantIds = new Set<string>();
@@ -253,6 +257,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       turnId: turnId ?? null,
       seqStart: seq,
       seq,
+      previousSeq: seq - 1,
       text: item.text ?? null,
       timestamp: Number.isFinite(time) ? time : undefined,
       user: type === "user_message" && Number.isFinite(time) ? {
@@ -303,10 +308,17 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
 
   function parseEntries(page: TimelinePage): Entry[] {
     const entries: Entry[] = [];
-    for (const entry of page.entries) {
+    for (const [i, entry] of page.entries.entries()) {
       const parsed = parseEntry(entry.item, entry.turnId, entry.seqEnd, entry.timestamp);
-      if (parsed) parsed.seqStart = entry.seqStart ?? entry.seqEnd;
-      if (parsed) entries.push(parsed);
+      if (!parsed) continue;
+      parsed.seqStart = entry.seqStart ?? entry.seqEnd;
+      // A projected tool can finish later than the images below it. Read
+      // neighbors before filtering or sorting. At a page boundary only
+      // contiguous sequence numbers can establish adjacency.
+      const previous = page.entries[i - 1];
+      parsed.previousSeq = !previous ? parsed.seqStart - 1
+        : previous.item.type === "assistant_message" ? previous.seqEnd : null;
+      entries.push(parsed);
     }
     return entries;
   }
@@ -418,10 +430,10 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     const deduped = allEntries();
     earliestTime = deduped.find(entry => entry.timestamp !== undefined)?.timestamp ?? 0;
     publishTimelineUsers(scope, deduped);
-    const idCounts = new Map<string, number>();
+    const messages = new Map<string, Entry | null>();
     for (const entry of deduped) {
       if (entry.kind === "assistant" && entry.id) {
-        idCounts.set(entry.id, (idCounts.get(entry.id) ?? 0) + 1);
+        messages.set(entry.id, messages.has(entry.id) ? null : entry);
       }
     }
 
@@ -437,7 +449,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       const visible = stripTrailingHiddenAssistantMetadata(entry.text);
       if (canonical) nextTextByCanonicalText.set(canonical, visible);
       if (!entry.id) continue;
-      if (entry.idSafe && idCounts.get(entry.id) === 1) {
+      if (entry.idSafe && messages.get(entry.id) === entry) {
         nextTextById.set(entry.id, visible);
       } else if (canonical) {
         const matches = nextTextByReusedId.get(entry.id) ?? new Map<string, string>();
@@ -445,6 +457,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
         nextTextByReusedId.set(entry.id, matches);
       }
     }
+    galleries.publish(messages, nextTextById);
     const changed = !(
       sameSet(finalTexts, nextTexts) &&
       sameMap(finalTextById, nextTextById) &&
@@ -937,6 +950,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
   }
 
   return {
+    galleries,
     get version(): number {
       return version;
     },
@@ -1351,6 +1365,14 @@ function disposeStoredIndex(agentId: string, stored: StoredIndex): void {
 /** Register a visible user row after retaining its agent's shared timeline. */
 export function retainTimelineUser(scope: string, id: string | null, timestamp: number): () => void {
   return stores.get(scope)?.index.watchUser(id, timestamp) ?? (() => {});
+}
+
+export function subscribeTimelineGallery(scope: string, source: GallerySource, listener: () => void) {
+  return stores.get(scope)?.index.galleries.subscribe(source, listener) ?? (() => {});
+}
+
+export function getTimelineGallery(scope: string, source: GallerySource) {
+  return stores.get(scope)?.index.galleries.get(source);
 }
 
 /** Retains one shared index per agent and keeps it warm across virtualized remounts. */
