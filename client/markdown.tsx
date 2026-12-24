@@ -946,6 +946,7 @@ function useStyles(theme: PluginTheme, compact: boolean) {
 }
 
 export function MarkdownText({
+  gallery,
   text,
   theme,
   compact,
@@ -967,6 +968,8 @@ export function MarkdownText({
   annotatedTargets,
 }: {
   text: string;
+  /** A verified run of adjacent image-only messages. */
+  gallery?: { images: GalleryImage[]; comment(index: number): void };
   theme: PluginTheme;
   compact: boolean;
   /** Reference link definitions extracted from the full message. */
@@ -1283,12 +1286,13 @@ export function MarkdownText({
                 content.push(
                   <ImageGallery
                     key={galleryKey}
-                    images={pendingImages}
+                    images={gallery?.images ?? pendingImages}
                     theme={theme}
                     compact={compact}
                     resolveFile={localFileResolver}
                     onLocalFilePress={onLocalFilePress}
-                    onImageComment={onTargetPress ? (selectedImage, selectedIndex) => onTargetPress(imageReviewTarget(selectedImage, path, offset + selectedIndex), undefined, true) : undefined}
+                    onImageComment={gallery ? (_, index) => gallery.comment(index)
+                      : onTargetPress ? (selectedImage, selectedIndex) => onTargetPress(imageReviewTarget(selectedImage, path, offset + selectedIndex), undefined, true) : undefined}
                     onLinkPress={(href) => {
                       const target = localFileResolver?.(href) ?? null;
                       if (target) onLocalFilePress?.(target);

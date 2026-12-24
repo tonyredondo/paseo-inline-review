@@ -154,6 +154,8 @@ test("grouped local images retain thumbnail and full-image targets", () => {
     typeof element.type === "function" && element.type.name === "ImagePreview" && element.props.thumbnail,
   );
   assert.equal(previews.length, 3, output.text);
+  assert.equal(output.elements.some(element => element.props.accessibilityLabel === "Load image previews"), false,
+    "auto-loading previews must not flash a manual load action while waiting in the queue");
   const gallery = output.elements.find((element) => typeof element.type === "function" && element.type.name === "ImageGallery")!;
   for (const preview of previews) (gallery.props.onLocalFilePress as (target: unknown) => void)(preview.props.target);
   assert.deepEqual(opened, paths);
@@ -222,6 +224,20 @@ test("table cells and structured text expose precise comment targets on native a
     events.length = 0;
   }
   hooks.platform.OS = "web";
+});
+
+test("a projected gallery uses the whole selection and delegates the selected index to the source map", () => {
+  const images = urls.map(url => ({ type: "image", url, alt: "Image" }));
+  const selected: number[] = [];
+  const output = render(markdown[2], {
+    gallery: { images, comment: (index: number) => selected.push(index) },
+    onTargetPress: () => assert.fail("the last message cannot own every image"),
+  });
+  const galleries = output.elements.filter(element => typeof element.type === "function" && element.type.name === "ImageGallery");
+  assert.equal(galleries.length, 1);
+  assert.equal(galleries[0].props.images, images);
+  (galleries[0].props.onImageComment as (image: unknown, index: number) => void)(images[1], 1);
+  assert.deepEqual(selected, [1]);
 });
 
 test("image comment buttons identify the selected image and distinct gallery runs", () => {
@@ -691,6 +707,39 @@ test("carousel selection, thumbnails and shrinking streamed groups retain a vali
     fixture.props.images = [];
     fixture.render();
     assert.equal(fixture.tree, null);
+  } finally { fixture.dispose(); }
+});
+
+test("a late timeline group starts at the first photo unless the user already opened one", () => {
+  for (const opened of [false, true]) {
+    const fixture = new GalleryFixture();
+    try {
+      const all = fixture.props.images as unknown[];
+      fixture.props.images = [all[2]];
+      fixture.render();
+      if (opened) fixture.press("Enlarge image");
+      fixture.props.images = all;
+      fixture.render();
+      assert.match(visibleText(fixture.tree), opened ? /3 \/ 3/ : /1 \/ 3/);
+    } finally { fixture.dispose(); }
+  }
+});
+
+test("prepending an identical photo from another message keeps the open viewer on its original source", () => {
+  const fixture = new GalleryFixture();
+  try {
+    const [image] = fixture.props.images as { url: string; alt: string }[];
+    fixture.props.images = [image];
+    fixture.render();
+    fixture.press("Enlarge image");
+    fixture.props.images = [{ ...image, sourceId: "earlier" }, image];
+    fixture.render();
+    assert.match(visibleText(fixture.tree), /2 \/ 2/);
+    let selected: number | undefined;
+    fixture.props.onImageComment = (_: unknown, index: number) => { selected = index; };
+    fixture.render();
+    fixture.press("Comment on image", descendants(fixture.tree).find(node => node.type === "Modal"));
+    assert.equal(selected, 1);
   } finally { fixture.dispose(); }
 });
 

@@ -66,7 +66,12 @@ function stylesheet(colors: UserCardStyleColors): string {
   const plain = `${card}:not(:has(${images}))`;
   const grouped = `${plain}:has(${gallery})`;
   const footer = `${card} [data-testid="user-message-trailing-row"]`;
-  return `${card} {
+  // The host wraps each plugin row in two display:contents providers.
+  // Drop the detail gutter only while the marker is the entire row.
+  return `[data-testid="agent-chat-scroll"] div:has(> :only-child > :only-child > [data-testid="inline-review-gallery-continuation"]:only-child) {
+  padding-bottom: 0 !important;
+}
+${card} {
   --inline-review-padding: 16px;
   border-radius: 8px !important;
   box-sizing: border-box !important;

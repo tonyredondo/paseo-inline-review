@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, test, type TestContext } from "node:test";
 import {
   disposeTurnIndexes,
+  getTimelineGallery,
   getTurnFinalCardPosition,
   getTurnFinalCardText,
   isTurnFinalMessage,
@@ -12,11 +13,13 @@ import {
   reviewFragmentRole,
   subscribeTurnFinalFragments,
   subscribeTurnIndex,
+  subscribeTimelineGallery,
   turnFinalFragmentDiagnostics,
   turnFinalScopeKey,
   turnIndexDiagnostics,
   updateTurnAgentStatus,
 } from "../client/turn-final-store.ts";
+import { gallerySource, type GallerySource } from "../client/timeline-gallery.ts";
 
 afterEach(() => disposeTurnIndexes());
 
@@ -27,6 +30,185 @@ async function advance(t: TestContext, milliseconds: number) {
   t.mock.timers.tick(milliseconds);
   await new Promise<void>(resolve => setImmediate(resolve));
 }
+
+function photo(id: string, seq: number, turnId = "turn", text = `![Image](file:///${id}.png)`) {
+  return { item: { type: "assistant_message", messageId: id, text }, turnId, seqStart: seq, seqEnd: seq };
+}
+
+function imageSource({ item }: ReturnType<typeof photo>): GallerySource {
+  return gallerySource(item.messageId, item.text)!;
+}
+
+test("gallery candidates are whole image messages with message-local references", () => {
+  for (const text of [
+    "[Photo](/one.jpg)", "![One](/one.jpg) and ![Two](/two.jpg)", "![Photo](/one.jpg)\n\ncaption",
+    "Title\n\n![Photo](/one.jpg)", "![Photo](/partial", "![Photo][missing]", "```\n![test](/test.jpg)\n```",
+  ]) assert.equal(gallerySource("id", text), undefined);
+  const first = gallerySource("a", "![Alpha][p]\n\n![Extra](/extra.png)\n\n[p]: /a.png");
+  const second = gallerySource("b", "[![Beta][p]](/original.png)\n\n[p]: /b.png");
+  assert.deepEqual(first?.images.map(image => image.url), ["/a.png", "/extra.png"]);
+  assert.deepEqual(second?.images, [{ type: "image", url: "/b.png", alt: "Beta", linkUrl: "/original.png" }]);
+});
+
+test("one gallery follows timeline order and routes each selection to its original message", async () => {
+  const scope = turnFinalScopeKey("host", "agent");
+  const entries = [photo("a", 1), photo("b", 2, "turn", "![x](/same.png) ![y](/same.png)"), photo("c", 3)];
+  const [a, b, c] = entries.map(imageSource);
+  const release = retainTurnIndex(scope, {
+    subscribe: () => () => {},
+    refetch: async () => ({ entries, agent: { status: "idle" } }),
+  }, 0);
+  const observe = (row: GallerySource) => subscribeTimelineGallery(scope, row, () => {});
+  const leaveC = observe(c);
+  const leaveB = observe(b);
+  const leaveA = observe(a);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const gallery = getTimelineGallery(scope, a)!;
+  assert.deepEqual(gallery.images.map(image => image.url), ["file:///a.png", "/same.png", "/same.png", "file:///c.png"]);
+  assert.equal(gallery.owner, c);
+  assert.equal(getTimelineGallery(scope, b)?.byId.get("b")?.offset, 1);
+  assert.equal(getTimelineGallery(scope, c)?.byId.get("c")?.offset, 3);
+  assert.deepEqual(gallery.anchor(2), {
+    galleryId: "b", paragraphIndex: 0, paragraphText: entries[1].item.text,
+    target: { kind: "image", path: [0], imageIndex: 1, url: "/same.png", alt: "y" },
+  });
+  assert.equal(gallery.anchor(0)?.galleryId, "a");
+  assert.equal(gallery.anchor(3)?.galleryId, "c");
+  // Paseo collapses the other rows behind the turn details disclosure.
+  leaveA();
+  leaveB();
+  assert.equal(getTimelineGallery(scope, c)?.owner, c);
+  assert.equal(getTimelineGallery(scope, c)?.images.length, 4);
+  assert.equal(getTimelineGallery(scope, c)?.anchor(2)?.galleryId, "b");
+  leaveC();
+  release();
+});
+
+test("a stale mounted photo is not restored from the collapsed turn index", async () => {
+  const entries = [photo("a", 1), photo("b", 2)];
+  const scope = "edited-photos";
+  const release = retainTurnIndex(scope, {
+    subscribe: () => () => {},
+    refetch: async () => ({ entries, agent: { status: "idle" } }),
+  }, 0);
+  const final = imageSource(entries[1]);
+  const stop = subscribeTimelineGallery(scope, final, () => {});
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(getTimelineGallery(scope, final)?.images.length, 2);
+  const changed = imageSource(photo("a", 1, "turn", "![Changed](/new.png)"));
+  const unmount = subscribeTimelineGallery(scope, changed, () => {});
+  assert.equal(getTimelineGallery(scope, final), undefined);
+  assert.equal(getTimelineGallery(scope, changed), undefined);
+  unmount();
+  assert.equal(getTimelineGallery(scope, final)?.images.length, 2);
+  stop();
+  release();
+});
+
+test("a visible run is split by every intervening activity, ambiguous ID or unknown turn", async () => {
+  for (const boundary of ["user_message", "tool_call", "reasoning", "plugin", "notification", "compaction", "assistant_message", "turn", "unknown", "duplicate"]) {
+    const a = photo("a", 1, boundary === "unknown" ? "" : "turn");
+    const b = photo("b", 3, boundary === "turn" ? "other" : a.turnId);
+    const entries = ["turn", "unknown", "duplicate"].includes(boundary)
+      ? [a, b]
+      : [a, { ...photo("between", 2), item: { type: boundary, text: "caption" } }, b];
+    if (boundary === "duplicate") entries.push(photo("a", 4));
+    const release = retainTurnIndex(boundary, {
+      subscribe: () => () => {},
+      refetch: async () => ({ entries, agent: { status: "idle" } }),
+    }, 0);
+    const rows = [a, b].map(imageSource);
+    const stop = rows.map(row => subscribeTimelineGallery(boundary, row, () => {}));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    for (const row of rows) assert.equal(getTimelineGallery(boundary, row), undefined, boundary);
+    stop.forEach(dispose => dispose());
+    release();
+  }
+});
+
+test("visible galleries are scoped by host and agent, survive remounts and ignore unrelated updates", async () => {
+  const entries = [photo("a", 1), photo("b", 2), photo("c", 4), photo("end", 5, "turn", "done")];
+  const rows = entries.slice(0, 3).map(imageSource);
+  const [a, b, c] = rows;
+  const scope = turnFinalScopeKey("host", "agent");
+  let notifications = 0;
+  const listen = (row: GallerySource) => subscribeTimelineGallery(scope, row, () => { notifications++; });
+  const release = retainTurnIndex(scope, {
+    subscribe: () => () => {},
+    refetch: async () => ({ entries, agent: { status: "idle" } }),
+  }, 0);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const leaveC = listen(c);
+  const leaveA = listen(a);
+  assert.equal(getTimelineGallery(scope, a), undefined, "a missing middle row splits the run");
+  const leaveB = listen(b);
+  const all = getTimelineGallery(scope, a)!;
+  assert.equal(all.images.length, 3, "the fetched projection proves b and c are adjacent despite a collapsed tool update");
+  assert.equal(all.owner, a);
+  assert.equal(getTimelineGallery(scope, b), all);
+  const before = notifications;
+  updateTurnAgentStatus(scope, "idle");
+  assert.equal(getTimelineGallery(scope, a), all);
+  assert.equal(notifications, before);
+  for (const other of [turnFinalScopeKey("other", "agent"), turnFinalScopeKey("host", "other")]) {
+    const releaseOther = retainTurnIndex(other, {
+      subscribe: () => () => {},
+      refetch: async () => ({ entries: [entries[0], entries[3]] }),
+    }, 0);
+    const stop = subscribeTimelineGallery(other, a, () => {});
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(getTimelineGallery(other, a), undefined);
+    assert.equal(getTimelineGallery(scope, a), all);
+    stop();
+    releaseOther();
+  }
+  leaveA();
+  assert.equal(getTimelineGallery(scope, b)?.owner, b);
+  assert.equal(getTimelineGallery(scope, c)?.images.length, 2);
+  const duplicate = listen({ ...b });
+  assert.equal(getTimelineGallery(scope, c), undefined);
+  duplicate();
+  assert.equal(getTimelineGallery(scope, c)?.owner, b);
+  leaveB();
+  assert.equal(getTimelineGallery(scope, c), undefined);
+  leaveC();
+  release();
+  assert.equal(getTimelineGallery(scope, a), undefined);
+});
+
+test("an image stream joins on confirmation, splits on text and drops obsolete groups on rewind", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let send!: (message: unknown) => void;
+  const a = photo("a", 1), b = photo("b", 2);
+  const [first, second] = [a, b].map(imageSource);
+  const release = retainTurnIndex("live-images", {
+    subscribe(cb) { send = cb; return () => {}; },
+    refetch: async () => ({ entries: [a], agent: { status: "running" } }),
+  }, 0);
+  const stop = [first, second].map(row => subscribeTimelineGallery("live-images", row, () => {}));
+  await advance(t, 0);
+  const group = () => getTimelineGallery("live-images", first);
+  const emit = (seq: number, item: typeof b.item) => send({ seq, event: { type: "timeline", turnId: "turn", item } });
+  assert.equal(group(), undefined);
+  emit(2, b.item);
+  await advance(t, 50);
+  assert.equal(group()?.owner, first);
+  emit(3, { ...b.item, text: " caption" });
+  await advance(t, 50);
+  assert.equal(group(), undefined);
+  emit(3, b.item);
+  await advance(t, 50);
+  assert.equal(group(), undefined, "the replay cannot restore a previous projection");
+  send({ event: { type: "rewind" } });
+  await advance(t, 0);
+  emit(2, b.item);
+  await advance(t, 50);
+  assert.equal(group()?.images.length, 2);
+  send({ event: { type: "replacement" } });
+  assert.equal(group(), undefined);
+  stop.forEach(dispose => dispose());
+  release();
+});
 
 test("turn indexes are shared and release their timeline subscription", async () => {
   const agentId = `turn-index-${Date.now()}`;

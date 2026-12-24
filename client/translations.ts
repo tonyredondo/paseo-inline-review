@@ -326,11 +326,11 @@ export function useReviewTranslation() {
 }
 
 /** The localized labels are independent of the wire format of sent reviews. */
-export function targetLabel(target: ReviewTarget, t: ReturnType<typeof useReviewTranslation>): string {
+export function targetLabel(target: ReviewTarget, t: ReturnType<typeof useReviewTranslation>, imageOffset = 0): string {
   switch (target.kind) {
     case "response": return t("entireResponse");
     case "block": return t(target.blockKind);
-    case "image": return [t("image", { index: target.imageIndex + 1 }), /^image$/i.test(target.alt) ? "" : target.alt].filter(Boolean).join(" · ");
+    case "image": return [t("image", { index: imageOffset + target.imageIndex + 1 }), /^image$/i.test(target.alt) ? "" : target.alt].filter(Boolean).join(" · ");
     case "table-cell": {
       const row = target.row === -1 ? t("tableHeader") : t("tableRow", { row: target.row + 1 });
       return row + " · " + (target.header[target.column] || t("column", { column: target.column + 1 }));
