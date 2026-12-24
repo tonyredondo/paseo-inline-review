@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import * as path from "node:path";
-import { messageColors, readableInk, withAlpha } from "../client/colors.ts";
+import { messageColors, readableInk, readingColors, withAlpha } from "../client/colors.ts";
 const rendererSource = String(readFileSync(path.resolve("client/markdown.tsx"), "utf8"));
 const gallerySource = String(readFileSync(path.resolve("client/image-gallery.tsx"), "utf8"));
 const imageStoreSource = String(readFileSync(path.resolve("client/image-preview-store.ts"), "utf8"));
@@ -495,6 +495,15 @@ test("accent text adapts to both Paseo surfaces without altering readable colors
   assert.equal(readableInk("#aaaaaa", "transparent"), "#aaaaaa");
   assert.equal(withAlpha("#20744a", 0.35), "rgba(32, 116, 74, 0.35)");
   assert.equal(withAlpha("transparent", 0.5), "transparent");
+  for (const [surface1, foregroundMuted] of [["#1e2120", "#a1a5a4"], ["#fafafa", "#71717a"]]) {
+    const { ink, muted, badge, hover } = readingColors({ surface1, foregroundMuted, accent: "#20744a" });
+    for (const text of [ink, muted]) {
+      for (const fill of [surface1, badge, hover]) {
+        const ratio = light(text) / light(fill);
+        assert.ok(Math.max(ratio, 1 / ratio) >= 4.5, `${text} on ${fill}`);
+      }
+    }
+  }
   for (const surface of ["#181b1a", "#1e2120", "#ffffff", "#fafafa"]) {
     const user = messageColors("user", surface);
     const peer = messageColors("peer", surface);

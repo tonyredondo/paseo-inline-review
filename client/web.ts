@@ -64,7 +64,9 @@ export function revealExpandedHeader(view: unknown, wasPinned = false) {
   const input = new AbortController();
   const { signal } = input;
   const reveal = () => {
-    if (!signal.aborted && header.isConnected && header.getAttribute("aria-expanded") === "true") {
+    // Both disclosures and the Full reading-mode button can grow a pinned row.
+    if (!signal.aborted && header.isConnected &&
+        (header.getAttribute("aria-expanded") ?? header.getAttribute("aria-pressed")) === "true") {
       header.scrollIntoView({ block: wasPinned ? "start" : "nearest", behavior: "instant" });
     }
   };

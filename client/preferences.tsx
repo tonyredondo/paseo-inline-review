@@ -6,7 +6,7 @@ import { Pressable, Text } from "react-native";
 import { z } from "zod";
 import { useReviewTranslation } from "./translations";
 
-const defaults = { showSend: true, showFooter: false, nativeFiles: true };
+const defaults = { showSend: true, showFooter: false, nativeFiles: true, readInParts: false };
 export const preferences = defineSettings({
   id: "appearance",
   scope: "device",
@@ -15,6 +15,7 @@ export const preferences = defineSettings({
     showSend: z.boolean().default(defaults.showSend),
     showFooter: z.boolean().default(defaults.showFooter),
     nativeFiles: z.boolean().default(defaults.nativeFiles),
+    readInParts: z.boolean().default(defaults.readInParts),
   }),
 });
 

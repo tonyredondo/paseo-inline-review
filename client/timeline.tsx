@@ -21,6 +21,7 @@ import {
   getTimelineGallery,
   reviewFragmentRole,
   getTurnFinalCardText,
+  matchesFinalText,
   mountTurnFinalFragment,
   retainTurnIndex,
   retainTimelineUser,
@@ -70,6 +71,8 @@ import {
   saveCommentEdit,
 } from "./review-store";
 import { completedSourceKey } from "./markdown-compile";
+import { buildReadingPlan, type ReadingRow } from "./reading-sections";
+import { useReading, type CommentLayouts } from "./reading";
 import { MarkdownText } from "./markdown";
 import { retainUserImages } from "./user-image-store";
 import { subscribeTimelineUsers, timelineUser } from "./timeline-users";
@@ -175,17 +178,20 @@ function CommentCard({
   comment,
   theme,
   targetLabel,
+  commentLayouts,
   onEdit,
   onRemove,
 }: {
   comment: ReviewComment;
   theme: PluginTheme;
   targetLabel?: string;
+  commentLayouts?: CommentLayouts;
   onEdit(trigger: EditorButton): void;
   onRemove(comment: ReviewComment): void;
 }) {
   const t = useReviewTranslation();
   const editButton = useRef<View>(null);
+  useLayoutEffect(() => commentLayouts?.attach(comment.id), [commentLayouts, comment.id]);
   const sent = comment.status === "sent";
   const stale = useReviewReadStatus(sent ? undefined : comment.agentId) !== "ready";
   const surface = sent ? theme.colors.surface1 : theme.colors.surface2;
@@ -218,6 +224,9 @@ function CommentCard({
   );
   return (
     <View style={styles.card}>
+      {commentLayouts && <View pointerEvents="none" aria-hidden style={StyleSheet.absoluteFill}
+        onLayout={({ nativeEvent: { layout } }) =>
+          commentLayouts.measure(comment.id, layout.height + 2 * (styles.card.marginVertical + styles.card.borderWidth))} />}
       <View style={styles.header}>
         <Text style={styles.label}>
           {[t("yourComment"), targetLabel, sent ? t("sent") + " ✓" : t("pending")].filter(Boolean).join(" \u00b7 ")}
@@ -243,6 +252,9 @@ function CommentCard({
 
 const ReviewParagraph = memo(function ReviewParagraph({
   paragraph,
+  reading,
+  onToggleSection,
+  commentLayouts,
   gallery,
   index,
   messageId,
@@ -263,6 +275,9 @@ const ReviewParagraph = memo(function ReviewParagraph({
   onLocalFilePress,
 }: {
   paragraph: string;
+  reading?: ReadingRow;
+  onToggleSection?: (id: number) => void;
+  commentLayouts?: CommentLayouts;
   gallery?: TimelineGallery;
   index: number;
   messageId: string | null;
@@ -300,12 +315,14 @@ const ReviewParagraph = memo(function ReviewParagraph({
   const resolvedTargets = useMemo(() => comments.flatMap(comment =>
     comment.target ? [{ comment, target: comment.target }] : [],
   ), [comments]);
+  if (reading?.every(block => block === "hidden")) return null;
   const activeTarget = editing?.target;
   const targetExtras = (path: number[]): ReactNode => (
     <>
       {activeTarget && isReviewTargetAtPath(activeTarget, path) ? editorNode : null}
       {resolvedTargets.filter(entry => isReviewTargetAtPath(entry.target, path)).map(({ comment, target }) => (
         <CommentCard key={comment.id} comment={comment} theme={theme} targetLabel={targetLabel(target, t, gallery?.byId.get(comment.messageId ?? "")?.offset)}
+          commentLayouts={commentLayouts}
           onEdit={trigger => onSetEditing({ paragraphIndex: index, paragraphText: gallery ? comment.paragraphText : paragraph, target, draft: comment.text, original: comment, trigger })}
           onRemove={onRemove} />
       ))}
@@ -325,6 +342,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
       {comments.filter(comment => comment.itemIndex === itemIndex).map((comment) => (
         <CommentCard
           key={comment.id}
+          commentLayouts={commentLayouts}
           comment={comment}
           theme={theme}
           onEdit={trigger =>
@@ -355,6 +373,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
         {blockComments.map((comment) => (
           <CommentCard
             key={comment.id}
+            commentLayouts={commentLayouts}
             comment={comment}
             theme={theme}
             targetLabel={t("line", { line: comment.codeAnchor.lineIndex + 1 })}
@@ -389,6 +408,8 @@ const ReviewParagraph = memo(function ReviewParagraph({
         if (anchor) onSetEditing({ ...anchor, draft: "" });
       } }}
       text={paragraph}
+      reading={reading}
+      onToggleSection={onToggleSection}
       cacheKey={phase === "complete" ? `${messageId ?? sourceKey}:${index}` : undefined}
       theme={theme}
       compact={compact}
@@ -423,9 +444,10 @@ const ReviewParagraph = memo(function ReviewParagraph({
         <View>{markdown}</View>
       )}
       {editing && !itemEditing && !codeEditing && !activeTarget ? editorNode : null}
-      {anchored.map((comment) => (
+      {(!reading || reading.some(block => block === null || (block !== "hidden" && block.open))) && anchored.map((comment) => (
         <CommentCard
           key={comment.id}
+          commentLayouts={commentLayouts}
           comment={comment}
           theme={theme}
           onEdit={trigger =>
@@ -1058,6 +1080,12 @@ function ReviewAssistantMessage({
   // If the passage vanishes, keep one editable copy below the answer. Save
   // still quotes the original passage, never the text now occupying its slot.
   const editing = resolved ?? anchor;
+  const canSection = data.phase === "complete" && finalCardPosition === "single" && fragmentRole === "only" && !gallery;
+  const plan = useMemo(() => canSection && finalCardText !== null && matchesFinalText(data.text, finalCardText)
+    ? buildReadingPlan(paragraphs, refs, data.messageId ?? commentKey, data.text) : null,
+    [canSection, finalCardText, data.text, paragraphs, refs, data.messageId, commentKey]);
+  const reading = useReading(plan, turnScopeId, plan ? JSON.stringify([data.messageId, commentKey]) : "",
+    byParagraph, resolved, { theme, compact: layout.compact });
   const toast = useToast();
   const conflict = editing?.original ? editConflict(editing.original) : false;
   const unsaved = conflict || draft !== (editing?.original?.text ?? "");
@@ -1289,7 +1317,7 @@ function ReviewAssistantMessage({
     <>
       <FinalCardShell
         rootRef={hostCardAnchor.attach}
-        style={styles.root}
+        style={reading.selector ? [styles.root, { paddingTop: 6, paddingBottom: reading.rows ? 28 : 36 }] : styles.root}
         timestamp={timestamp}
         text={finalCardText && gallery ? gallery.sources.map(row => row.text).join("\n\n") : finalCardText}
         theme={theme}
@@ -1297,16 +1325,31 @@ function ReviewAssistantMessage({
         hoverKey={finalCardHoverKey}
         compact={layout.compact}
       >
-        {finalCardPosition === "single" || finalCardPosition === "start" ? <Pressable ref={responseButton} accessibilityRole="button" accessibilityLabel={t("commentResponse")}
-          onPress={() => openEditor({ paragraphIndex: -1, paragraphText: shortenQuote(data.text), target: { kind: "response" }, draft: "", trigger: responseButton })}
-          style={{ position: "absolute", top: 0, left: 4, minHeight: layout.compact ? 27 : 32, paddingTop: layout.compact ? 5 : 0, paddingHorizontal: 4, flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Icon name="MessageSquare" size={14} color={theme.colors.foregroundMuted} />
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>{t("onResponse")}</Text>
-        </Pressable> : null}
+        {/* RN Web observes onLayout only if present at mount. Finality arrives
+            later, so measure eligible cards without remounting their editors. */}
+        {reading.onLayout && <View key={commentKey} pointerEvents="none" style={StyleSheet.absoluteFill}
+          aria-hidden onLayout={reading.onLayout} />}
+        {finalCardPosition === "single" || finalCardPosition === "start" ? (
+          <View style={reading.selector
+            ? { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", columnGap: 6 }
+            : { position: "absolute", top: 0, left: 4 }}>
+            <Pressable ref={responseButton} accessibilityRole="button" accessibilityLabel={t("commentResponse")}
+              onPress={() => openEditor({ paragraphIndex: -1, paragraphText: shortenQuote(data.text), target: { kind: "response" }, draft: "", trigger: responseButton })}
+              style={{ minHeight: reading.selector ? 40 : layout.compact ? 27 : 32, paddingTop: layout.compact && !reading.selector ? 5 : 0,
+                paddingHorizontal: 4, flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Icon name="MessageSquare" size={14} color={theme.colors.foregroundMuted} />
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
+                {t(reading.shortLabel ? "comment" : "onResponse")}
+              </Text>
+            </Pressable>
+            {reading.selector}
+          </View>
+        ) : null}
       {editing?.target?.kind === "response" || responseComments.length > 0 ? <View style={{ gap: 4 }}>
         {editing?.target?.kind === "response" ? editorNode : null}
         {responseComments.map(comment => (
           <CommentCard key={comment.id} comment={comment} theme={theme} targetLabel={t("entireResponse")}
+            commentLayouts={reading.commentLayouts}
             onEdit={trigger => openEditor({ paragraphIndex: -1, paragraphText: comment.paragraphText, target: comment.target, draft: comment.text, original: comment, trigger })}
             onRemove={removeComment} />
         ))}
@@ -1315,6 +1358,9 @@ function ReviewAssistantMessage({
         <ReviewParagraph
           key={index}
           paragraph={paragraph}
+          reading={reading.rows?.[index]}
+          onToggleSection={reading.rows ? reading.toggle : undefined}
+          commentLayouts={byParagraph.has(index) ? reading.commentLayouts : undefined}
           gallery={gallery}
           index={index}
           messageId={data.messageId}
@@ -1338,10 +1384,17 @@ function ReviewAssistantMessage({
       {!resolved ? editorNode : null}
       {unattachedComments.map(comment => (
         <CommentCard key={comment.id} comment={comment} theme={theme}
+          commentLayouts={reading.commentLayouts}
           targetLabel={comment.target ? `${targetLabel(comment.target, t)} · ${t("sourceChanged")}` : t("sourceChanged")}
           onEdit={trigger => openEditor({ ...comment, draft: comment.text, original: comment, trigger })}
           onRemove={removeComment} />
       ))}
+      {reading.footer ? (
+        <View pointerEvents="box-none" style={{ position: "absolute", bottom: 0, left: spacing.padding, right: 92,
+          minHeight: 28, alignItems: "flex-start", justifyContent: "center" }}>
+          {reading.footer}
+        </View>
+      ) : null}
       {finalCardPosition === "start" || finalCardPosition === "middle" ? (
         <View pointerEvents="none" style={styles.cardBridge} />
       ) : null}

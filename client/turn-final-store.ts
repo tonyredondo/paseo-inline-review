@@ -1036,8 +1036,11 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
   };
 }
 
+export type ReadingChoice = { parts: boolean; expanded: ReadonlySet<number> };
+
 type StoredIndex = {
   index: AgentTurnIndex;
+  reading?: Map<string, ReadingChoice>;
   references: number;
   unsubscribe: () => void;
   disposalTimer: ReturnType<typeof setTimeout> | null;
@@ -1045,6 +1048,21 @@ type StoredIndex = {
 
 const stores = new Map<string, StoredIndex>();
 const listeners = new Map<string, Set<() => void>>();
+
+// Keep only explicit choices while Paseo recycles timeline rows. This map
+// shares the index's host scope, grace period and cleanup. No message bodies.
+export function getReadingChoice(scope: string, key: string) {
+  return stores.get(scope)?.reading?.get(key);
+}
+
+export function rememberReadingChoice(scope: string, key: string, choice: ReadingChoice) {
+  const store = stores.get(scope);
+  if (!store) return;
+  const reading = store.reading ??= new Map<string, ReadingChoice>();
+  reading.delete(key);
+  reading.set(key, choice);
+  if (reading.size > 64) reading.delete(reading.keys().next().value!);
+}
 
 /** Distinguishes identical agent IDs exposed by different connected hosts. */
 export function turnFinalScopeKey(hostId: string, agentId: string): string {
@@ -1338,6 +1356,11 @@ export function reviewFragmentRole(scope: string, key: string): "only" | "first"
     if (other.timestamp < own.timestamp || (other.timestamp === own.timestamp && other.order < own.order)) role = "part";
   }
   return role;
+}
+
+/** A virtualized sibling may be the only mounted slice of a larger reply. */
+export function matchesFinalText(text: string, final: string) {
+  return text === final || canonicalAssistantText(text) === canonicalAssistantText(final);
 }
 
 /** Exact completed response owned by the visible end of one final card. */

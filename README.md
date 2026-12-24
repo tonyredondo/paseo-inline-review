@@ -49,6 +49,20 @@ a pending count below the chat, or switch between Paseo’s file viewer and
 the plugin preview for workspace files. Each device has its own settings.
 Paseo controls the reading width under **Appearance → Layout → Content width**.
 
+## Read a long reply by section
+
+Choose **Sections** at the top of a finished reply or **Read by section**
+at the bottom. The introduction stays visible and the rest folds under
+the original Markdown headings. Open as many sections as you like. Each
+heading shows its pending comment count. A section stays open while you
+edit a comment in it. **Copy** always copies the entire reply.
+
+Replies open in **Full** by default. The switch appears only when the reply
+takes up most of the window and has at least two distinct headings at the
+same level, each with content. Use **Full** to search the entire text.
+To start in **Sections** on this device, enable **Open long replies with
+headings by section** in the plugin settings.
+
 ## Working with several hosts
 
 Install the plugin on each daemon you use. Devices connected to the same

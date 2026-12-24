@@ -27,7 +27,7 @@ const hostModules: Record<string, string> = {
     export const useSyncExternalStore=(_subscribe,snapshot)=>snapshot();`,
   "react/jsx-runtime": "export const Fragment='Fragment', jsx=(type,props,key)=>({type,props,key}), jsxs=jsx;",
   "react-native": `export const View='View', Text='Text', Pressable='Pressable', Image='Image', ScrollView='ScrollView', Modal='Modal', SafeAreaView='SafeAreaView', ActivityIndicator='ActivityIndicator';
-    export const Platform=__bridge.platform, StyleSheet={hairlineWidth:1,create:v=>v}, PanResponder={create:v=>({panHandlers:v})}, Linking={openURL:()=>{}};`,
+    export const Dimensions={get:()=>({height:844})}, Platform=__bridge.platform, StyleSheet={hairlineWidth:1,create:v=>v}, PanResponder={create:v=>({panHandlers:v})}, Linking={openURL:()=>{}};`,
   "@getpaseo/plugin": "export const defineRpc=v=>v, defineSettings=v=>v, defineSubscription=v=>v;",
   "@getpaseo/plugin/client": `export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null, useTabState=(tab,schema,fallback)=>[fallback,()=>{}], defineTranslations=v=>v, useTranslation=({resources})=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources.en[key]??resources.en[key+(args.count===1?'_one':'_other')])}); export const useRpc=contract=>contract.name==='review.user-images'?__bridge.loadImages:()=>{}, usePaseo=()=>({agents:{ref:()=>({timeline:{subscribe:()=>Object.assign(()=>{},{ready:new Promise(()=>{})})}})}}), useSettings=()=>{};
     export const useHosts=()=>[{serverId:"remote",label:"Build Mac"}],
@@ -366,7 +366,7 @@ function draftFixture(compact = false) {
     return descendants(paragraphs()[index].editorNode).find(node => node.props.onChangeText);
   }
   return {
-    elements, paragraphs, start, layout: props.layout,
+    elements, paragraphs, start, layout: props.layout, data: props.item.data,
     markdown(index = 0) {
       const chunk = nodes()[index];
       const child = chunks.get(index) ?? new HookScope();
@@ -417,6 +417,107 @@ test("only final replies expand into the touch gutter, including after a resize"
       assert.equal(card.paddingHorizontal, padding);
     }
   } finally { delete device.maxTouchPoints; release(); f.dispose(); }
+});
+
+test("the reading switch waits for completion and measurement, retains drafts and resets on reflow", async () => {
+  const text = "## One\n\nFirst\n\n## Two\n\nSecond";
+  const release = module.exports.retainTurnIndex("4:hostagent", {
+    subscribe: () => () => {},
+    refetch: async () => ({
+      agent: { status: "idle" },
+      entries: [{ item: { type: "assistant_message", messageId: "reply", text }, turnId: "t", seqEnd: 1 }],
+    }),
+  });
+  const f = draftFixture(true);
+  const mode = () => f.elements().find(node => node.props.onDefault)?.props;
+  const footer = () => f.elements().find(node => node.props.onRead)?.props;
+  function measure(width: number, height: number) {
+    const probe = f.elements().find(node => node.props.onLayout);
+    assert.ok(probe);
+    (probe.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width, height } } });
+  }
+  try {
+    f.update(text);
+    f.data.phase = "streaming";
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(f.elements().some(node => node.props.onLayout), false);
+    f.data.phase = "complete";
+    f.elements();
+    measure(360, 250);
+    assert.equal(mode(), undefined);
+    measure(360, 900);
+    assert.equal(mode()?.parts, false);
+    f.start(3);
+    (f.input(3)!.onChangeText as (text: string) => void)("Draft");
+    (footer()!.onRead as () => void)();
+    assert.equal(mode()?.parts, true);
+    assert.equal(footer()?.open, 1);
+    assert.equal(f.input(3)?.value, "Draft");
+    assert.equal((f.paragraphs()[1].reading as unknown[])[0], "hidden");
+    assert.equal((f.paragraphs()[3].reading as unknown[])[0], null);
+    (f.input(3)!.cancel as () => void)();
+    assert.equal(footer()?.open, 1);
+    measure(360, 200);
+    assert.equal(mode()?.parts, true, "folded height must not remove the switch");
+    measure(840, 200);
+    measure(840, 380);
+    assert.equal(mode(), undefined);
+    assert.equal(f.paragraphs()[1].reading, undefined);
+    measure(360, 900);
+    assert.equal(footer()?.open, 1);
+    (mode()!.onSelect as (parts: boolean) => void)(false);
+    assert.equal(mode()?.parts, false);
+    assert.equal(f.elements().find(node => node.props.hoverKey)?.props.text, text);
+  } finally { release(); f.dispose(); }
+});
+
+test("the reading switch excludes visible notes in either layout order and ignores unmounted notes", async () => {
+  const text = "## One\n\nFirst\n\n## Two\n\nSecond";
+  for (const noteFirst of [false, true]) {
+    const id = noteFirst ? "note-first" : "card-first";
+    const release = module.exports.retainTurnIndex("4:hostagent", {
+      subscribe: () => () => {},
+      refetch: async () => ({
+        agent: { status: "idle" },
+        entries: [{ item: { type: "assistant_message", messageId: "reply", text }, turnId: "t", seqEnd: 1 }],
+      }),
+    });
+    const f = draftFixture(true);
+    const mode = () => f.elements().find(node => node.props.onDefault)?.props;
+    const measure = (height: number) => {
+      const probe = f.elements().find(node => node.props.onLayout)!;
+      (probe.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width: 360, height } } });
+    };
+    const noteScope = new HookScope();
+    try {
+      f.update(text);
+      module.exports.hydrate("agent", [{
+        agentId: "agent", id, messageId: "reply", paragraphIndex: -1, paragraphText: text,
+        target: { kind: "response" }, text: "Question. ".repeat(120), status: "pending", createdAt: "2026-01-02", revision: 1,
+      }]);
+      f.elements();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const note = f.elements().find(node => node.props.onEdit)!;
+      const card = noteScope.run(() => (note.type as Card)(note.props));
+      const probe = descendants(card).find(node => node.props.onLayout)!;
+      const measureNote = () => (probe.props.onLayout as (event: unknown) => void)({
+        nativeEvent: { layout: { width: 320, height: 590 } },
+      });
+      if (noteFirst) measureNote();
+      measure(840);
+      assert.equal(mode(), undefined, "a long note must not make a short reply eligible");
+      if (!noteFirst) measureNote();
+      assert.equal(mode(), undefined);
+      measure(1500);
+      assert.equal(mode()?.parts, false, "an annotated long reply stays eligible");
+      noteScope.dispose();
+      measure(900);
+      assert.equal(mode()?.parts, false, "a closed details block can hide a note without deleting it");
+      module.exports.hydrate("agent", [], [id]);
+      measure(900);
+      assert.equal(mode()?.parts, false, "a deleted note no longer contributes height");
+    } finally { noteScope.dispose(); release(); f.dispose(); module.exports.hydrate("agent", [], [id]); }
+  }
 });
 
 test("web double taps follow the input device while mouse selection stays available at every width", () => {
@@ -830,6 +931,27 @@ test("only a pinned transcript follows an opened report until the reader interac
     assert.equal(reveals, expected, "stop correcting once the reader takes over");
     release?.();
   }
+});
+
+test("returning to Full keeps the beginning of the reply in view until the reader scrolls", () => {
+  bridge.platform.OS = "web";
+  const ownerDocument = new EventTarget();
+  const pane = Object.assign(new EventTarget(), { scrollTop: 600, scrollHeight: 1200, clientHeight: 600 });
+  let pressed = true;
+  const release = module.exports.revealExpandedHeader({
+    ownerDocument, isConnected: true, closest: () => pane,
+    getAttribute: (name: string) => name === "aria-pressed" ? String(pressed) : null,
+    scrollIntoView() { pane.scrollTop = 100; },
+  });
+  assert.equal(pane.scrollTop, 100);
+  pane.scrollTop = 600;
+  pane.dispatchEvent(new Event("scroll"));
+  assert.equal(pane.scrollTop, 100);
+  pressed = false;
+  pane.scrollTop = 600;
+  pane.dispatchEvent(new Event("scroll"));
+  assert.equal(pane.scrollTop, 600);
+  release?.();
 });
 
 test("remote sender lookup is scoped to its host and missing metadata never borrows a local title", () => {

@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import { afterEach, test, type TestContext } from "node:test";
 import {
   disposeTurnIndexes,
+  getReadingChoice,
   getTimelineGallery,
   getTurnFinalCardPosition,
   getTurnFinalCardText,
   isTurnFinalMessage,
   isTurnFinalText,
+  matchesFinalText,
   mountTurnFinalFragment,
+  rememberReadingChoice,
   retainTurnFinalFragment,
   retainTurnIndex,
   reviewFragmentRole,
@@ -243,6 +246,35 @@ test("turn indexes are shared and release their timeline subscription", async ()
   assert.equal(cleanups, 0);
   releaseSecond();
   assert.equal(cleanups, 1);
+});
+
+test("a single visible fragment must match the full response before it can be folded", () => {
+  const text = "## One\nA\n## Two\nB";
+  assert.equal(matchesFinalText(text, text + "\n## Three\nC"), false);
+  assert.equal(matchesFinalText(text, "---\n" + text + "\n\n<oai-mem-citation>metadata</oai-mem-citation>"), true);
+});
+
+test("manual reading choices survive recycled rows, scoped to one host and conversation", () => {
+  const first = turnFinalScopeKey("one", "agent");
+  const otherHost = turnFinalScopeKey("two", "agent");
+  const otherChat = turnFinalScopeKey("one", "other");
+  const timeline = { subscribe: () => () => {}, refetch: async () => ({ entries: [] }) };
+  const release = retainTurnIndex(first, timeline);
+  retainTurnIndex(otherHost, timeline);
+  retainTurnIndex(otherChat, timeline);
+  const choice = { parts: true, expanded: new Set([0, 3]) };
+  rememberReadingChoice(first, "message", choice);
+  release();
+  const close = retainTurnIndex(first, timeline, 0);
+  assert.deepEqual(getReadingChoice(first, "message"), choice);
+  assert.equal(getReadingChoice(first, "changed"), undefined);
+  assert.equal(getReadingChoice(otherHost, "message"), undefined);
+  assert.equal(getReadingChoice(otherChat, "message"), undefined);
+  for (let i = 0; i < 64; i++) rememberReadingChoice(first, String(i), choice);
+  assert.equal(getReadingChoice(first, "message"), undefined);
+  assert.deepEqual(getReadingChoice(first, "63"), choice);
+  close();
+  assert.equal(getReadingChoice(first, "63"), undefined);
 });
 
 test("identical agent ids on different hosts keep independent turn indexes", async () => {

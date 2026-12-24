@@ -43,6 +43,17 @@ export function outgoingColors(colors: { surface1: string; foregroundMuted: stri
   return { background, ink, muted: readableInk(colors.foregroundMuted, background) };
 }
 
+/** The badge and pressed row are the strongest tint behind small text.
+ * Use a solid fill so hovering the heading cannot tint the badge twice. */
+export function readingColors({ surface1, accent, foregroundMuted }: {
+  surface1: string; accent: string; foregroundMuted: string;
+}) {
+  const base = rgb(surface1), tint = rgb(accent);
+  const badge = base && tint ? mix(base, tint, 0.1) : surface1;
+  const hover = base && tint ? mix(base, tint, 0.05) : surface1;
+  return { ink: readableInk(accent, badge), badge, hover, muted: readableInk(foregroundMuted, badge) };
+}
+
 // The host accent is a button fill. On some themes it is too close to the
 // surface for text. Preserve its hue and leave readable pairs untouched.
 export function readableInk(color: string, surface: string) {

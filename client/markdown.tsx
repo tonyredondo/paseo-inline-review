@@ -20,6 +20,8 @@ import { FlatList, Icon } from "@getpaseo/plugin/client/ui";
 import { useCopy } from "./use-copy";
 import { openExternalUrl } from "@getpaseo/plugin/client";
 import { compileMarkdown } from "./markdown-compile";
+import { ReadingHeading } from "./reading";
+import type { ReadingRow } from "./reading-sections";
 import { codeHighlightWindow } from "../shared/code-window";
 import { ImageGallery, type GalleryImage } from "./image-gallery";
 import { isReviewTargetAtPath } from "../shared/review-target";
@@ -947,6 +949,8 @@ function useStyles(theme: PluginTheme, compact: boolean) {
 
 export function MarkdownText({
   gallery,
+  reading,
+  onToggleSection,
   text,
   theme,
   compact,
@@ -970,6 +974,8 @@ export function MarkdownText({
   text: string;
   /** A verified run of adjacent image-only messages. */
   gallery?: { images: GalleryImage[]; comment(index: number): void };
+  reading?: ReadingRow;
+  onToggleSection?: (id: number) => void;
   theme: PluginTheme;
   compact: boolean;
   /** Reference link definitions extracted from the full message. */
@@ -1031,8 +1037,23 @@ export function MarkdownText({
   return (
     <View style={styles.blockGap}>
       {blocks.map((block, index) => {
+        const section = reading?.[index];
+        if (section === "hidden") {
+          // List targets count items in the original passage, including folded lists.
+          if (block.kind === "bullet" || block.kind === "ordered") nextItem += block.items.length;
+          return null;
+        }
         const path = [...blockPath, index];
         const blockTarget = onTargetPress ? blockReviewTarget(block, path) : null;
+        if (section && blockTarget && onToggleSection) {
+          return (
+            <Fragment key={index}>
+              <ReadingHeading theme={theme} compact={compact} section={section} onToggle={onToggleSection}
+                onComment={() => onTargetPress?.(blockTarget, undefined, true)} />
+              {section.open && targetExtras?.(path)}
+            </Fragment>
+          );
+        }
         const blockPress = blockTarget ? (event?: unknown) => onTargetPress?.(blockTarget, event) : undefined;
         const nestedReview = { onTargetPress, targetExtras, annotatedTargets, blockPath: path };
         const markedCells = block.kind === "table" ? new Set((annotatedTargets ?? []).flatMap(target =>

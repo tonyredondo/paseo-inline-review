@@ -5,6 +5,7 @@ import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 
 import { classifyLocalFileLink } from "../shared/markdown-parse.ts";
+import { buildReadingPlan, projectSections } from "../client/reading-sections.ts";
 import { COMPACT_FILE_TRANSFER_CHUNK_BYTES, COMPACT_IMAGE_VIEWER_MAX_BYTES, DESKTOP_FILE_TRANSFER_CHUNK_BYTES, FILE_TRANSFER_CHUNK_BYTES } from "../shared/review.ts";
 
 // Execute the real renderer with host primitives and synchronous hooks. Image
@@ -29,6 +30,7 @@ const hostModules: Record<string, string> = {
     export const Text = "Text", View = "View", Pressable = "Pressable", ScrollView = "ScrollView", Modal = "Modal", SafeAreaView = "SafeAreaView", ActivityIndicator = "ActivityIndicator";
     export const PanResponder = { create: callbacks => ({ panHandlers: callbacks }) };
     export const Platform = __hooks.platform;
+    export const Dimensions = { get: () => ({ height: 844 }) };
     export const StyleSheet = { hairlineWidth: 1, create: value => value };
     export const Linking = { openURL: () => {} };
   `,
@@ -100,7 +102,7 @@ function render(text: string, props: Record<string, unknown> = {}) {
   const elements: Element[] = [];
   const parts: string[] = [];
   function visit(node: unknown, insideText = false): void {
-    if (node === null || node === undefined) return;
+    if (node === null || node === undefined || typeof node === "boolean") return;
     if (Array.isArray(node)) { node.forEach((child) => visit(child, insideText)); return; }
     if (typeof node === "string" || typeof node === "number") { parts.push(String(node)); return; }
     const element = node as Element;
@@ -1399,4 +1401,37 @@ test("bullet and numbered items in one paragraph have distinct anchors", () => {
     listItemExtras: (index: number) => { anchors.push(index); return null; },
   });
   assert.deepEqual(anchors, [0, 1, 2, 3]);
+});
+
+test("folded sections preserve heading, list, code and image targets in the same paragraph", () => {
+  const text = ["Intro", "## First", "- Apple", "- Berry", "```", "first()", "```",
+    "## Second", "1. Pear", "```", "second()", "```", markdown[1]].join("\n");
+  const plan = buildReadingPlan([text], new Map(), "mixed", text);
+  assert.ok(plan);
+  const [reading] = projectSections(plan, new Set([1]), new Map(), null);
+  for (const OS of ["web", "ios", "android"]) {
+    hooks.platform.OS = OS;
+    const tapped: number[] = [], items: number[] = [], code: number[] = [], headings: number[] = [];
+    const output = render(text, {
+      reading, onToggleSection: (id: number) => tapped.push(id),
+      onTargetPress: (target: { path: number[] }) => headings.push(target.path[0]),
+      listItemExtras: (index: number) => { items.push(index); return null; },
+      codeBlockExtras: (index: number) => { code.push(index); return null; },
+    });
+    assert.match(output.text, /Intro.*First.*Second.*Pear/);
+    assert.doesNotMatch(output.text, /Apple|Berry|first\(\)/);
+    assert.deepEqual(items, [2]);
+    assert.deepEqual(code, [1]);
+    assert.deepEqual(output.images, [urls[1]]);
+    const press = (label: string) => {
+      const el = output.elements.find(e => e.type === "Pressable" && e.props.accessibilityLabel === label);
+      assert.ok(el, label);
+      (el.props.onPress as (e: unknown) => void)({ nativeEvent: {}, stopPropagation() {} });
+    };
+    press("First");
+    press("Comment on the heading Second");
+    assert.deepEqual(tapped, [0]);
+    assert.deepEqual(headings, [4]);
+  }
+  hooks.platform.OS = "web";
 });
