@@ -16,6 +16,7 @@ type TimelineItem = {
   messageId?: string;
   clientMessageId?: string;
   callId?: string;
+  name?: string;
   agentMessage?: { event: string };
   images?: readonly { path: string; fileName: string }[];
   status?: string;
@@ -66,7 +67,7 @@ type Entry = {
   kind: "user" | "assistant" | "tool" | "notice" | "reasoning";
   user?: TimelineUser;
   cardKey?: string;
-  work?: boolean;
+  work?: "tool" | "trigger" | "progress";
   timestamp?: number;
   id: string | null;
   idSafe: boolean;
@@ -86,7 +87,22 @@ export function timelineCardKey(kind: TimelineCard, id: string | null | undefine
   return Number.isFinite(time) ? kind + "@" + time : undefined;
 }
 
-/** An incoming agent message is a prompt even though Paseo transports it as a tool call. */
+// Paseo shows lifecycle notifications as badges. Older history stores
+// the same notifications as agent_message calls with event metadata.
+const TRIGGER_TOOLS = new Set([
+  "agent_finished", "agent_errored", "agent_needs_permission", "agent_closed", "heartbeat",
+]);
+
+function workRow(item: TimelineItem): Entry["work"] {
+  if (item.type !== "tool_call") return;
+  if (item.agentMessage?.event === "message") return;
+  if (item.agentMessage || TRIGGER_TOOLS.has(item.name ?? "")) {
+    return item.status === "completed" ? "trigger" : undefined;
+  }
+  if (item.name === "agent_message") return;
+  return item.status === "completed" || item.status === "failed" || item.status === "canceled" ? "tool" : "progress";
+}
+
 function cardActivity(entries: Entry[], selection: Entry[]) {
   const result = new Map<string, Activity>();
   const seen = new Set<string>();
@@ -116,18 +132,23 @@ function cardActivity(entries: Entry[], selection: Entry[]) {
       continue;
     }
     seen.add(key);
-    // Streaming rows have no final frame. Indexing their changing timestamps
-    // would wake every card on each incremental timeline publication.
+    if (!row.turnId) continue;
     const answer = row.kind === "assistant";
-    if (!row.turnId || (answer && !finals.has(row))) continue;
     const previous = neighbor(i, -1);
     const next = neighbor(i, 1);
-    const above = answer
-      ? bordersWork(i, -1)
-      : previous?.turnId && previous.turnId !== row.turnId && finals.has(previous);
-    const below = answer
-      ? next?.cardKey && next.kind !== "assistant" && next.turnId && next.turnId !== row.turnId
-      : bordersWork(i, 1);
+    // Paseo starts a visual turn at each user or peer prompt, even when
+    // steered into the same run. A badge alone has no footer of its own.
+    const footerBelow = next?.turnId && (
+      (next.cardKey && next.kind !== "assistant") ||
+      (next.work === "trigger" && next.turnId !== row.turnId)
+    );
+    // A trailing stream has no footer. Avoid publishing every delta's time.
+    if (answer && !finals.has(row) && !footerBelow) continue;
+    // The transformer removes separator-only replies, including their footer.
+    const above = answer ? bordersWork(i, -1) : previous?.turnId && (
+      previous.work === "tool" || (previous.kind === "assistant" && hasRenderableText(previous.text ?? ""))
+    );
+    const below = answer ? footerBelow : bordersWork(i, 1);
     if (above || below) result.set(key, above && below ? "both" : above ? "above" : "below");
   }
   return result;
@@ -309,7 +330,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     const { type } = item;
     // Keep only the position of Paseo's thinking row, never its content.
     if (type === "reasoning") return {
-      kind: "reasoning", work: true, turnId: turnId ?? null, seqStart: seq, seq, previousSeq: null,
+      kind: "reasoning", work: "progress", turnId: turnId ?? null, seqStart: seq, seq, previousSeq: null,
       id: null, idSafe: false, text: null,
     };
     const notice = type === "notification" || type === "plugin";
@@ -323,7 +344,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       cardKey: type === "assistant_message" ? timelineCardKey("reply", id, time)
         : type === "user_message" ? timelineCardKey("user", id ?? item.clientMessageId, time)
         : delivery ? timelineCardKey("peer", item.callId, time) : undefined,
-      work: type === "tool_call" && !item.agentMessage,
+      work: workRow(item),
       id,
       idSafe: true,
       turnId: turnId ?? null,

@@ -494,6 +494,32 @@ test("touch cards reclaim only the space around turn actions and work, including
   }
 });
 
+test("a plain reply between Agent finished and a steered message keeps its text and compact gutters", async () => {
+  const notice = { ...work, callId: "done", name: "agent_finished" };
+  const release = activityTimeline([first, notice, answer, peer, work]);
+  const reply = draftFixture(true);
+  const incoming = new Fixture("Check", true, { id: "agent-2", title: "Test" });
+  try {
+    reply.elements();
+    await incoming.settle();
+    for (const [platform, touch, compact, expected] of [
+      ["ios", 0, true, [6, 46]], ["android", 0, false, [13, 61]],
+      ["web", 5, true, [6, 46]], ["web", 5, false, [13, 61]], ["web", 0, true, [16, 76]],
+    ] as const) {
+      device.maxTouchPoints = touch;
+      incoming.props.layout = { platform, compact };
+      incoming.render();
+      Object.assign(reply.layout, { platform, compact });
+      const shell = reply.elements().find(node => "hoverKey" in node.props)!;
+      const text = shell.props.style as Record<string, number>;
+      const card = (incoming.tree as Element).props.style as Record<string, number>;
+      assert.equal(shell.props.hoverKey, null);
+      assert.equal(text.borderLeftWidth, undefined);
+      assert.deepEqual([16 + (text.marginTop ?? 0), 76 + (text.marginBottom ?? 0) + (card.marginTop ?? 0)], expected);
+    }
+  } finally { delete device.maxTouchPoints; release(); incoming.dispose(); reply.dispose(); }
+});
+
 test("a review acknowledged only by its client ID uses the same spacing as a delivered review", async () => {
   const item = { type: "user_message", clientMessageId: "pending", text: 'Review:\n\n[1] On: "First"\nComment: "Check"' };
   let projected: unknown;

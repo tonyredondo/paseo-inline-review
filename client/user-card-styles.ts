@@ -63,6 +63,8 @@ function stylesheet(colors: UserCardStyleColors): string {
   const chat = '[data-testid="agent-chat-scroll"]';
   const prompt = `[data-testid="user-message"]:not(${HOST_SENDER})`;
   const card = `${chat} ${prompt}`;
+  const tool = ':is([data-testid="tool-call-badge"], [data-testid="tool-call-group"])';
+  const pluginRow = ':has(> * > * > * > :is([data-testid="inline-review-root"], [data-testid="inline-review-agent-message"], [data-testid="inline-review-sent"]))';
   const images = '[data-inline-review-user-images="1"]';
   const gallery = '[data-inline-review-gallery="1"]';
   const plain = `${card}:not(:has(${images}))`;
@@ -213,10 +215,13 @@ ${card}:focus-within [data-testid="user-message-trailing-row"] {
 /* Match messageCardSpacing on Paseo's own web rows, including the first
    prompt. Only the bubble may grow into the gutter, never the chat column. */
 @media (any-pointer: coarse) {
+  ${chat} {
+    --inline-review-after-turn: -9px;
+    --inline-review-tool-footer: 14px;
+  }
   ${card} {
     --inline-review-margin: -8px;
     --inline-review-padding: 12px !important;
-    --inline-review-after-turn: -9px;
     --inline-review-before-work: -5px;
     align-self: flex-end !important;
     margin-inline: var(--inline-review-margin) !important;
@@ -227,15 +232,26 @@ ${card}:focus-within [data-testid="user-message-trailing-row"] {
   ${chat} :has(> [data-testid="turn-footer"]) + * > * > ${prompt} {
     margin-top: var(--inline-review-after-turn) !important;
   }
-  ${chat} :has(+ * > * > :is([data-testid="turn-summary"], [data-testid="tool-call-badge"])) > * > ${prompt} {
+  ${chat} :has(+ * > * > :is([data-testid="turn-summary"], ${tool})) > * > ${prompt} {
     margin-bottom: var(--inline-review-before-work) !important;
+  }
+  /* Both sides of these gaps belong to Paseo. Adjust the footer only
+     where an adjacent plugin row confirms the expected stream layout. */
+  ${chat} ${pluginRow}:has(+ * > * > ${tool}) > [data-testid="turn-footer"] {
+    margin-bottom: var(--inline-review-after-turn) !important;
+  }
+  ${chat} ${pluginRow} + * > :has(> ${tool}) + [data-testid="turn-footer"] {
+    margin-top: var(--inline-review-tool-footer) !important;
   }
 }
 @media (any-pointer: coarse) and (width < 600px) {
+  ${chat} {
+    --inline-review-after-turn: -17px;
+    --inline-review-tool-footer: 7px;
+  }
   ${card} {
     --inline-review-margin: -4px;
     --inline-review-padding: 8px !important;
-    --inline-review-after-turn: -17px;
     /* Leave 10px for the 8px of the copy target below the bubble. */
     --inline-review-before-work: -6px;
   }

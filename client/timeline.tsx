@@ -1106,8 +1106,10 @@ function ReviewAssistantMessage({
   }, [focusEditor, revealEditor]);
 
   const spacing = messageCardSpacing(layout);
+  // A steered prompt can give a plain progress note its own turn footer.
+  const plainReply = finalCardPosition === "none" && data.phase === "complete" && fragmentRole === "only";
   const { marginTop, marginBottom } = useActivityMargins(
-    layout, turnScopeId, "reply", data.messageId, finalCardPosition === "single" ? timestamp : null,
+    layout, turnScopeId, "reply", data.messageId, finalCardPosition === "single" || plainReply ? timestamp : null,
   );
   const styles = useMemo(
     () => {
@@ -1119,6 +1121,8 @@ function ReviewAssistantMessage({
         root: {
         gap: layout.compact ? 6 : 8,
         paddingBottom: inFinalCard ? (endsFinalCard ? 28 : 4) : 10,
+        marginTop: startsFinalCard ? marginTop : Math.min(0, marginTop),
+        marginBottom,
         // Live merged fragments become adjacent slices of one final card.
         // Every source row keeps its own content and measured height.
         ...(inFinalCard
@@ -1139,8 +1143,6 @@ function ReviewAssistantMessage({
               marginHorizontal: spacing.margin,
               paddingHorizontal: spacing.padding,
               paddingTop: startsFinalCard ? (layout.compact ? 27 : 32) : 4,
-              marginTop: startsFinalCard ? marginTop : 0,
-              marginBottom,
               position: "relative" as const,
             }
           : {}),

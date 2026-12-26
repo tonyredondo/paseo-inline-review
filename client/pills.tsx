@@ -20,7 +20,6 @@ import { pendingCount, registerReviewSync, subscribeReviewSync } from "./review-
 import { messages, useReviewTranslation } from "./translations";
 import { openReview, usePendingCount, useReviewSender } from "./use-review";
 import { usePreferences } from "./preferences";
-import { hasTouchInput } from "./web";
 
 function useOpenReview(workspaceId: string, agentId: string) {
   const layout = useWorkspaceLayout(workspaceId);
@@ -30,21 +29,6 @@ function useOpenReview(workspaceId: string, agentId: string) {
     try { openReview(layout, agentId); }
     catch { toast.error(t("openFailed")); }
   };
-}
-
-function ReviewPill({ agentId, workspaceId, layout }: PluginComposerPillItemProps) {
-  const count = usePendingCount(agentId);
-  const open = useOpenReview(workspaceId, agentId);
-  const t = useReviewTranslation();
-  const label = count ? `${t("review")} (${count})` : t("review");
-  return (
-    <ComposerPill
-      icon="MessageSquareQuote"
-      title={`${label} · ${t(hasTouchInput(layout) ? "touchHint" : "desktopHint")}`}
-      label={label}
-      onPress={open}
-    />
-  );
 }
 
 function SendPill({ agentId }: PluginComposerPillItemProps) {
@@ -113,7 +97,6 @@ function ReviewBadge({ workspaceId, host }: PluginWorkspaceRowBadgeItemProps) {
 
 export function registerPills(client: PluginClientContext, cleanups: PluginCleanup[], hostCardLease: WideFrameLease) {
   const catalog = messages();
-  cleanups.push(client.addComposerPillItem({ id: "review", title: catalog.message("review"), Component: ReviewPill }));
   cleanups.push(client.addComposerPillItem({ id: "review-send", title: catalog.message("sendReview"), Component: SendPill }));
   cleanups.push(client.addChatFooterItem({
     id: "pending",

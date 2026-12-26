@@ -23,12 +23,13 @@ the full message, copy it or collapse it again.
 2. **Save a comment.** Press Cmd/Ctrl+Enter in the editor to save or Escape
    to cancel. Pending comments appear inline and in the workspace badge.
    Comments stay in the review until you send, mark or delete them.
-3. **Open Review** above the composer or search for **Open review** in the
+3. **Open the review panel** by searching for **Open review** in the
    Command Center. Edit the comments, reopen a sent comment, or add an
    optional note. The tab preserves the note when you switch away.
 4. **Send** the pending comments and the note, or press Cmd/Ctrl+Shift+Enter
-   in the note field. General feedback comes first. Quick send above the
-   composer sends pending comments without the note. All three actions
+   in the note field. General feedback comes first. When comments are pending,
+   use **Send review** above the composer to send them without a note. The
+   button reads **Queue review** while the agent is busy. All three actions
    use the queue. An idle agent starts immediately and a busy agent finishes
    its current turn first.
 
@@ -83,7 +84,7 @@ The workspace badge counts pending comments on that host. Links such as
 
 When a connection drops or another device changes a comment, the plugin
 refreshes the review before you can send it or insert it into a draft.
-If the refresh fails, open **Review** and choose **Retry**. Your edits
+If the refresh fails, open the review panel and choose **Retry**. Your edits
 stay in the editor while you wait.
 
 ## Files, images and storage

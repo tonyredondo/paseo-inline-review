@@ -187,6 +187,7 @@ test("the compiled plugin registers timeline first and releases partial and comp
   const leaked: string[] = [];
   for (const failAt of fixtures) {
     const registered: string[] = [];
+    const composerPills: string[] = [];
     const live = new Set<string>();
     const titles: string[] = [];
     const tools: PluginTimelineTransformerContribution<"tool_call">[] = [];
@@ -205,7 +206,8 @@ test("the compiled plugin registers timeline first and releases partial and comp
       get(target, key: string) {
         if (key in target) return target[key];
         assert.match(key, /^add/);
-        return (value: { title?: string; query?: { itemType: string }; kind?: string; schema?: { parse(input: unknown): unknown } }) => {
+        return (value: { id?: string; title?: string; query?: { itemType: string }; kind?: string; schema?: { parse(input: unknown): unknown } }) => {
+          if (key === "addComposerPillItem") composerPills.push(value.id!);
           if (key === "addTimelineRenderer" && value.kind && value.schema) schemas.set(value.kind, value.schema);
           if (key === "addTimelineTransformer" && value.query?.itemType === "tool_call") {
             tools.push(value as PluginTimelineTransformerContribution<"tool_call">);
@@ -235,6 +237,7 @@ test("the compiled plugin registers timeline first and releases partial and comp
         ...Array(5).fill("addTimelineRenderer"), ...Array(4).fill("addTimelineTransformer"),
       ]);
       assert.equal(registered.filter(key => key === "subscribe").length, 1);
+      assert.deepEqual(composerPills, ["review-send"], "only quick send belongs above the composer");
       assert.ok(titles.includes("Resumen de revisión"));
       assert.ok(titles.includes("Enviar revisión"));
       await dispose();

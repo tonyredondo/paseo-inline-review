@@ -1636,6 +1636,64 @@ test("live spacing follows the last delta and updates when the next prompt arriv
   release();
 });
 
+test("agent notifications and messages split visual replies even when the provider keeps one turn", async () => {
+  const reply = (messageId: string) => ({ type: "assistant_message", messageId, text: messageId });
+  const peer = (callId: string) => ({
+    type: "tool_call", name: "agent_message", callId, status: "completed", agentMessage: { event: "message" },
+  });
+  const work = { type: "tool_call", name: "shell", status: "completed" };
+  for (const [scope, trigger, steered] of [
+    ["separate", { name: "agent_finished" }, false],
+    ["steered", { name: "agent_finished" }, true],
+    ["legacy", { name: "agent_message", agentMessage: { event: "finished" } }, true],
+  ] as const) {
+    const notice = { type: "tool_call", callId: "done", status: "completed", ...trigger };
+    const turns = steered ? ["a", "b", "b", "b", "b", "b"] : ["a", "b", "b", "c", "c", "d"];
+    const entries = [reply("one"), notice, reply("two"), peer("a"), work, peer("b")].map((item, index) => ({
+      item, seqEnd: index + 1, turnId: turns[index],
+    }));
+    const release = retainTurnIndex(scope, {
+      subscribe: () => () => {},
+      refetch: async () => ({ agent: { status: "idle" }, entries }),
+    }, 0);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const edge = (kind: "reply" | "peer", id: string) => turnCardActivity(scope, timelineCardKey(kind, id, 0)!);
+    assert.deepEqual([
+      edge("reply", "one"), edge("peer", "done"), edge("reply", "two"), edge("peer", "a"), edge("peer", "b"),
+    ], ["below", null, "both", "both", "above"], scope);
+    assert.equal(isTurnFinalMessage(scope, "two"), !steered, "spacing must not promote a progress note");
+    release();
+  }
+});
+
+test("only a real response or tool footer closes the gap before another prompt", async () => {
+  const tool = { type: "tool_call", status: "completed", name: "shell" };
+  const question = { type: "user_message", messageId: "q", text: "Question" };
+  for (const [scope, previous, expected] of [
+    ["tool", tool, "above"],
+    ["failed", { ...tool, status: "failed" }, "above"],
+    ["running", { ...tool, status: "running" }, null],
+    ["separator", { type: "assistant_message", text: "---", messageId: "divider" }, null],
+    ["adjacent", { ...tool, name: "agent_message", agentMessage: { event: "message" } }, null],
+    ["notification", { ...tool, name: "agent_finished" }, null],
+    ["heartbeat", { ...tool, name: "heartbeat" }, null],
+    ["gap", tool, null],
+    ["unknown", tool, null],
+  ] as const) {
+    const entries = [
+      { item: previous, seqEnd: 1, turnId: scope === "unknown" ? undefined : "t" },
+      { item: question, seqEnd: scope === "gap" ? 3 : 2, turnId: "t" },
+    ];
+    const release = retainTurnIndex(scope, {
+      subscribe: () => () => {},
+      refetch: async () => ({ agent: { status: "idle" }, entries }),
+    }, 0);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(turnCardActivity(scope, timelineCardKey("user", "q", 0)!), expected, scope);
+    release();
+  }
+});
+
 test("work folded behind progress notes keeps both gutters without crossing a missing row", async () => {
   const prompt = { type: "user_message", messageId: "q" };
   const progress = { type: "assistant_message", messageId: "update", text: "Checking" };

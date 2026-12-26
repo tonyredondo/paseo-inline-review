@@ -81,6 +81,20 @@ test("touch prompts expand within the host row while the copy control keeps its 
   } finally { releaseUserCardStyles(owner, host); }
 });
 
+test("touch tool rows tighten only the edge of a footer next to an inline review row", () => {
+  const document = fakeDocument();
+  const host = { document };
+  const owner = retainUserCardStyles("You", host);
+  try {
+    const css = document.head.children[0].textContent;
+    const touch = css.slice(css.indexOf("@media (any-pointer: coarse)"));
+    assert.match(touch, /inline-review-root"[^{}]*:has\(\+ [^{}]*tool-call-badge"[^{}]*> \[data-testid="turn-footer"\] \{\s*margin-bottom: var\(--inline-review-after-turn\)/);
+    assert.match(touch, /inline-review-agent-message"[^{}]*\+ [^{}]*tool-call-group"[^{}]*\+ \[data-testid="turn-footer"\] \{\s*margin-top: var\(--inline-review-tool-footer\)/);
+    assert.match(touch, /--inline-review-tool-footer: 14px/);
+    assert.match(touch, /width < 600px[\s\S]*--inline-review-tool-footer: 7px/);
+  } finally { releaseUserCardStyles(owner, host); }
+});
+
 test("only touch prompts adjacent to activity adjust their vertical margins", () => {
   const document = fakeDocument();
   const host = { document };
