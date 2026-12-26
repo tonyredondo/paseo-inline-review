@@ -7,7 +7,8 @@ the 0.22.3 plugin SDK. Enable plugins on the daemon and allow the plugin in
 each app where you want to use it.
 
 Your messages appear in blue on the right, sized to fit their text. Sent
-reviews use the same blue in a full-width row that starts collapsed.
+reviews start collapsed in a full-width blue row with the comment count
+and send time. Expand a review to see each passage above your comment.
 Replies from the agent you’re chatting with keep the usual review controls. Messages
 from other agents start collapsed in a violet row. Select the sender to read
 the full message, copy it or collapse it again.

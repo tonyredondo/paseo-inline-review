@@ -12,6 +12,7 @@ import { useAgent, usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { classifyLocalFileLink, compactQuotedImages, type LocalFileTarget } from "../shared/markdown-parse";
 import { CommentInput } from "./comment-input";
 import { AgentMessageCard, agentMessageSchema } from "./agent-message";
+import { MessageDisclosure, timestampLabel, useMessageDisclosure } from "./message-disclosure";
 import { FileRequest } from "./panel";
 import { useCopy } from "./use-copy";
 import { useReviewAgent, useReviewReadStatus } from "./use-review";
@@ -77,7 +78,7 @@ import { MarkdownText } from "./markdown";
 import { retainUserImages } from "./user-image-store";
 import { subscribeTimelineUsers, timelineUser } from "./timeline-users";
 import { UserImageAttachments } from "./user-image-attachments";
-import { hasTouchInput, messageCardSpacing, useDisclosureHeader } from "./web";
+import { hasTouchInput, messageCardSpacing } from "./web";
 import { createStableParagraphs, locateDraft } from "./paragraph-stream";
 import { createStreamingTextCoalescer } from "./stream-text";
 import { HostCardController } from "./host-card-controller";
@@ -544,11 +545,6 @@ function CompactionDivider({
   );
 }
 
-/** Short wall-clock label ("13:38") for the native user card. */
-function timestampLabel(timestamp: Date): string {
-  return timestamp.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
-
 /** Keeps hover subscriptions inside the controls so markdown never rerenders. */
 const FinalCardShell = memo(function FinalCardShell({
   children,
@@ -757,40 +753,21 @@ function UserMessageCard({
   );
 }
 
-function SentReviewCard({
-  item,
-  theme,
-  layout,
-}: PluginTimelineItemProps<SentReviewData>) {
+function SentReviewCard(props: PluginTimelineItemProps<SentReviewData>) {
+  const { item, theme } = props;
   const t = useReviewTranslation();
   const parsed = useMemo(() => parseReviewMessage(item.data.text), [item.data.text]);
   const [open, setOpen] = useState(false);
-  const { header, toggle } = useDisclosureHeader(open, setOpen);
-  const { ink, muted, background } = useMemo(() => outgoingColors(theme.colors), [theme.colors]);
-  const { margin } = messageCardSpacing(layout);
+  const row = useMessageDisclosure("review", props, open, setOpen);
+  const { ink, muted, background, border, quote } = row;
+  const content = theme.fontSize?.content ?? 14;
+  const quoteSize = Math.max(theme.fontSize?.sm ?? 12, content - 2);
   const styles = useMemo(
     () => ({
-      card: {
-        alignSelf: "stretch",
-        marginHorizontal: margin,
-        borderColor: theme.colors.border,
-        borderWidth: 1,
-        borderRadius: 10,
-        backgroundColor: background,
-      } as const,
-      header: { flexDirection: "row", alignItems: "center", gap: 8, padding: 10 } as const,
-      title: { color: theme.colors.foreground, fontWeight: "600", fontSize: theme.fontSize?.base ?? 13, flex: 1 } as const,
-      badge: { color: ink, fontSize: theme.fontSize?.sm ?? 11, fontWeight: "600" } as const,
-      note: {
-        color: theme.colors.foreground,
-        fontSize: theme.fontSize?.content ?? 14,
-        lineHeight: Math.round((theme.fontSize?.content ?? 14) * 1.5),
-        paddingHorizontal: 10,
-        paddingBottom: parsed.entries.length > 0 ? 6 : 10,
-      } as const,
-      entry: { paddingHorizontal: 10, paddingVertical: 8, gap: 3 } as const,
-      entryBorder: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.border } as const,
-      quote: { color: muted, fontSize: theme.fontSize?.sm ?? 12, fontStyle: "italic" } as const,
+      entry: { paddingVertical: 11, gap: 6 } as const,
+      entryBorder: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: withAlpha(ink, 0.22) } as const,
+      quoteBar: { borderLeftWidth: 2, borderLeftColor: border, paddingLeft: 9 } as const,
+      quote: { color: quote ?? muted, fontSize: quoteSize, lineHeight: Math.round(quoteSize * 1.5) } as const,
       codeHeader: {
         color: muted,
         fontSize: theme.fontSize?.sm ?? 11,
@@ -837,33 +814,27 @@ function SentReviewCard({
         lineHeight: Math.max(22, (theme.fontSize?.code ?? 11) + 6),
         paddingRight: 10,
       } as const,
-      comment: { color: theme.colors.foreground, fontSize: theme.fontSize?.content ?? 14, lineHeight: Math.round((theme.fontSize?.content ?? 14) * 1.5) } as const,
+      comment: { color: theme.colors.foreground, fontSize: content, lineHeight: Math.round(content * 1.5) } as const,
     }),
-    [theme, parsed.entries.length, ink, muted, background, margin],
+    [theme, ink, muted, background, border, content, quote, quoteSize],
   );
   const count = parsed.entries.length;
   return (
-    <View testID="inline-review-sent" style={styles.card}>
-      <Pressable ref={header} accessibilityRole="button" aria-expanded={open} onPress={toggle} style={styles.header}>
-        <Icon name="MessageSquareQuote" size={14} color={styles.badge.color} />
-        <Text style={styles.title}>{t("sentCard")}</Text>
-        <Text style={styles.badge}>{t("commentCount", { count })}</Text>
-        <Text style={{ color: muted, fontSize: theme.fontSize?.sm ?? 11 }}>{open ? "▼" : "▶"}</Text>
-      </Pressable>
+    <MessageDisclosure row={row} title={t("commentCount", { count })}>
       {open || count === 0 ? (
-        <View>
-          {parsed.note.length > 0 ? <Text style={styles.note}>{parsed.note}</Text> : null}
+        <>
+          {parsed.note.length > 0 ? <Text selectable style={[styles.comment, { paddingVertical: 11 }]}>{parsed.note}</Text> : null}
           {parsed.entries.map((entry, index) => {
             const codeQuote = parseCodeReviewQuote(entry.quote);
             return (
-              <View key={index} style={[styles.entry, index > 0 ? styles.entryBorder : null]}>
+              <View key={index} style={[styles.entry, index > 0 || parsed.note ? styles.entryBorder : null]}>
                 {codeQuote ? (
                   <View>
                     <Text style={styles.codeHeader}>
                       {t("codeLine", { block: codeQuote.blockNumber, line: codeQuote.lineNumber })}
                     </Text>
                     <View style={styles.codeFrame}>
-                      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ minWidth: "100%" }}>
                         <View style={{ minWidth: "100%" }}>
                           {codeQuote.lines.map((codeLine) => (
                             <View
@@ -888,15 +859,17 @@ function SentReviewCard({
                     </View>
                   </View>
                 ) : (
-                  <Text style={styles.quote}>{`"${compactQuotedImages(entry.quote)}"`}</Text>
+                  <View style={styles.quoteBar}>
+                    <Text selectable style={styles.quote}>{compactQuotedImages(entry.quote)}</Text>
+                  </View>
                 )}
-                <Text style={styles.comment}>{entry.comment}</Text>
+                <Text selectable style={styles.comment}>{entry.comment}</Text>
               </View>
             );
           })}
-        </View>
+        </>
       ) : null}
-    </View>
+    </MessageDisclosure>
   );
 }
 

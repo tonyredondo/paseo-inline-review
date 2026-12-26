@@ -24,20 +24,21 @@ function mix(base: number[], tint: number[], strength: number) {
 }
 
 /** Sender colors stay distinct from the host accent used on direct replies. */
-export function messageColors(role: "user" | "peer", surface: string) {
-  const color = role === "user" ? "#2585f5" : "#8654e6";
+export function messageColors(role: "user" | "review" | "peer", surface: string) {
+  const color = role === "peer" ? "#8654e6" : "#2585f5";
   const base = rgb(surface);
   if (!base) return { background: surface, badge: surface, ink: color, border: color };
   const tint = rgb(color)!;
   const dark = luminance(base) < 0.18;
   const strength = role === "user" ? (dark ? 0.09 : 0.055) : (dark ? 0.17 : 0.09);
   const background = mix(base, tint, strength);
-  const badge = role === "peer" ? mix(base, tint, dark ? 0.31 : 0.17) : background;
-  const ink = readableInk(color, badge);
-  return { background, badge, ink, border: mix(rgb(background)!, rgb(ink)!, 0.35) };
+  const badge = role === "user" ? background : mix(base, tint, dark ? 0.31 : 0.17);
+  const ink = readableInk(role === "review" ? (dark ? "#58a6ff" : "#175caa") : color, badge);
+  const quote = role === "review" ? readableInk(dark ? "#b1bfce" : "#515d6b", background) : undefined;
+  return { background, badge, ink, quote, border: mix(rgb(background)!, rgb(ink)!, 0.35) };
 }
 
-/** Prompts and sent reviews share a palette, but have different layouts. */
+/** Keep plain prompts in the same blue on native and host-rendered rows. */
 export function outgoingColors(colors: { surface1: string; foregroundMuted: string }) {
   const { background, ink } = messageColors("user", colors.surface1);
   return { background, ink, muted: readableInk(colors.foregroundMuted, background) };

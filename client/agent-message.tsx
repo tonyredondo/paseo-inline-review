@@ -1,12 +1,11 @@
 import { useAgent, useAgents, useHosts, type AgentRef, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { z } from "zod";
-import { messageColors, readableInk, withAlpha } from "./colors";
+import { MessageDisclosure, useMessageDisclosure } from "./message-disclosure";
 import { useReviewTranslation } from "./translations";
 import { useCopy } from "./use-copy";
-import { messageCardSpacing, useDisclosureHeader } from "./web";
 
 export const agentMessageSchema = z.object({
   callId: z.string(),
@@ -52,58 +51,21 @@ function NamedMessage(props: RowProps & { source: string | AgentRef; from?: stri
   return <Message {...props} name={name?.trim() || props.item.data.sender.id} />;
 }
 
-function Message({ name, from, open, setOpen, item, timestamp, theme, layout }: RowProps & { name: string; from?: string }) {
+function Message(props: RowProps & { name: string; from?: string }) {
+  const { name, from, open, setOpen, item, theme, layout } = props;
   const t = useReviewTranslation();
-  const { header, toggle } = useDisclosureHeader(open, setOpen);
-  const [focused, setFocused] = useState(false);
-  const [hovered, setHovered] = useState(false);
+  const row = useMessageDisclosure("peer", props, open, setOpen);
+  const { header, ink, muted } = row;
   const { copied, copy } = useCopy(item.data.text);
   const { colors, fontSize } = theme;
-  const { background, ink, badge, border } = useMemo(() => messageColors("peer", colors.surface0), [colors.surface0]);
-  const muted = readableInk(colors.foregroundMuted, badge);
   const small = fontSize?.sm ?? 12;
   const content = fontSize?.content ?? 15;
-  const padding = layout.compact ? 10 : 14;
-  const time = timestamp.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const sender = from ? `${from} · ${name}` : name;
   const action = { flexDirection: "row", alignItems: "center", gap: 5, minHeight: layout.compact ? 44 : 36 } as const;
   return (
-    <View testID="inline-review-agent-message" style={{
-      alignSelf: "stretch", marginHorizontal: messageCardSpacing(layout).margin,
-      minWidth: 0, borderRadius: 10, backgroundColor: background,
-      borderWidth: 1, borderColor: focused ? ink : border,
-    }}>
-      <Pressable
-        ref={header}
-        accessibilityRole="button"
-        accessibilityLabel={t("peerMessage", { sender, time })}
-        aria-expanded={open}
-        onPress={toggle}
-        onHoverIn={() => setHovered(true)}
-        onHoverOut={() => setHovered(false)}
-        onFocus={() => setFocused(true)}
-        onBlur={() => setFocused(false)}
-        style={({ pressed }) => ({
-          flexDirection: "row", alignItems: "center", gap: layout.compact ? 7 : 10,
-          minHeight: 46, paddingHorizontal: padding, paddingVertical: 9, borderRadius: 9,
-          backgroundColor: pressed || hovered ? withAlpha(ink, pressed ? 0.12 : 0.06) : "transparent",
-        })}
-      >
-        <View style={{
-          flexDirection: "row", alignItems: "center", gap: 5, backgroundColor: badge,
-          borderRadius: 6, paddingVertical: 4, paddingHorizontal: 7,
-        }}>
-          <Icon name="Bot" size={16} color={ink} />
-          <Text style={{ color: ink, fontWeight: "600", fontSize: small }}>{t("peerAgent")}</Text>
-        </View>
-        <Text numberOfLines={open ? undefined : 1} style={{
-          flex: 1, minWidth: 0, textAlign: "left", color: colors.foreground, fontWeight: "600", fontSize: fontSize?.base ?? 14,
-        }}>{sender}</Text>
-        <Text style={{ color: muted, fontSize: small }}>{time}</Text>
-        <Icon name={open ? "ChevronUp" : "ChevronDown"} size={17} color={ink} />
-      </Pressable>
+    <MessageDisclosure row={row} title={sender}>
       {open && (
-        <View style={{ marginHorizontal: padding, borderTopWidth: 1, borderTopColor: withAlpha(ink, 0.22) }}>
+        <>
           <Text selectable style={{
             color: colors.foreground, fontSize: content, lineHeight: Math.round(content * 1.5), paddingVertical: 12,
           }}>{item.data.text}</Text>
@@ -120,8 +82,8 @@ function Message({ name, from, open, setOpen, item, timestamp, theme, layout }: 
               <Text style={{ color: muted, fontSize: small }}>{t("collapsePeer")}</Text>
             </Pressable>
           </View>
-        </View>
+        </>
       )}
-    </View>
+    </MessageDisclosure>
   );
 }

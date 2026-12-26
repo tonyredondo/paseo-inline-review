@@ -504,15 +504,24 @@ test("accent text adapts to both Paseo surfaces without altering readable colors
       }
     }
   }
-  for (const surface of ["#181b1a", "#1e2120", "#ffffff", "#fafafa"]) {
+  for (const surface of ["#000000", "#181b1a", "#1e2120", "#ffffff", "#fafafa"]) {
     const user = messageColors("user", surface);
     const peer = messageColors("peer", surface);
+    const review = messageColors("review", surface);
     const channels = (color: string) => color.slice(1).match(/../g)!.map(hex => parseInt(hex, 16));
     const [red, green, blue] = channels(user.background);
     const [r, g, b] = channels(peer.background);
     assert.ok(blue > green && green > red, "outgoing messages are blue");
     assert.ok(b > r && r > g, "incoming agent messages are violet");
-    for (const { ink, background, badge } of [user, peer]) {
+    assert.notEqual(review.background, review.badge);
+    assert.ok(review.quote);
+    const quoteRatio = light(review.quote) / light(review.background);
+    assert.ok(Math.max(quoteRatio, 1 / quoteRatio) >= 4.5, "quoted passages remain readable");
+    for (const color of [review.background, review.badge, review.border, review.ink]) {
+      const [red, green, blue] = channels(color);
+      assert.ok(blue > green && green > red, "sent reviews are blue");
+    }
+    for (const { ink, background, badge } of [user, peer, review]) {
       for (const fill of [background, badge]) {
         const ratio = light(ink) / light(fill);
         assert.ok(Math.max(ratio, 1 / ratio) >= 4.5, `${ink} on ${fill}`);

@@ -1,0 +1,93 @@
+import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { useMemo, useState, type ReactNode } from "react";
+import { Pressable, Text, View } from "react-native";
+import { messageColors, readableInk, withAlpha } from "./colors";
+import { useReviewTranslation } from "./translations";
+import { messageCardSpacing, useDisclosureHeader } from "./web";
+
+export function timestampLabel(timestamp: Date): string {
+  return timestamp.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+// Callers own expansion so a change in sender lookup cannot close the message.
+export function useMessageDisclosure(
+  kind: "peer" | "review",
+  { theme, layout, timestamp }: PluginTimelineItemProps,
+  open: boolean,
+  setOpen: (open: boolean) => void,
+) {
+  const { header, toggle } = useDisclosureHeader(open, setOpen);
+  const { surface0, foregroundMuted } = theme.colors;
+  const palette = useMemo(() => {
+    const colors = messageColors(kind, surface0);
+    return { ...colors, muted: readableInk(foregroundMuted, colors.badge) };
+  }, [kind, surface0, foregroundMuted]);
+  return { kind, theme, layout, timestamp, open, header, toggle, ...palette };
+}
+
+export function MessageDisclosure({ row, title, children }: {
+  row: ReturnType<typeof useMessageDisclosure>;
+  title: string;
+  children: ReactNode;
+}) {
+  const t = useReviewTranslation();
+  const [focused, setFocused] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [width, setWidth] = useState(Infinity);
+  const { theme, layout, timestamp, open, header, toggle, background, badge, border, ink, muted } = row;
+  const review = row.kind === "review";
+  const { colors, fontSize } = theme;
+  const small = fontSize?.sm ?? 12;
+  const padding = layout.compact ? 10 : 14;
+  const gap = layout.compact ? 7 : 10;
+  const time = useMemo(() => timestampLabel(timestamp), [timestamp]);
+  // Keep the count and clock together even in a split pane. The two icons
+  // and the badge's padding and gap use 52 px in addition to the row spacing.
+  const textWidth = width - 2 * padding - 3 * gap - 52;
+  const showLabel = !review || textWidth >= 16 * small;
+  const label = review ? t(textWidth < 20 * small ? "review" : "sentCard") : t("peerAgent");
+  return (
+    <View testID={review ? "inline-review-sent" : "inline-review-agent-message"} style={{
+      alignSelf: "stretch", marginHorizontal: messageCardSpacing(layout).margin,
+      minWidth: 0, borderRadius: 10, backgroundColor: background,
+      borderWidth: 1, borderColor: focused ? ink : border,
+    }}>
+      <Pressable
+        ref={header}
+        onLayout={review ? event => setWidth(event.nativeEvent.layout.width) : undefined}
+        accessibilityRole="button"
+        accessibilityLabel={review ? t("sentMessage", { comments: title, time }) : t("peerMessage", { sender: title, time })}
+        aria-expanded={open}
+        onPress={toggle}
+        onHoverIn={() => setHovered(true)}
+        onHoverOut={() => setHovered(false)}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+        style={({ pressed }) => ({
+          flexDirection: "row", alignItems: "center", gap,
+          minHeight: 46, paddingHorizontal: padding, paddingVertical: 9, borderRadius: 9,
+          backgroundColor: pressed || hovered ? withAlpha(ink, pressed ? 0.12 : 0.06) : "transparent",
+        })}
+      >
+        <View style={{
+          flexDirection: "row", alignItems: "center", gap: 5, backgroundColor: badge,
+          borderRadius: 6, paddingVertical: 4, paddingHorizontal: 7,
+        }}>
+          <Icon name={review ? "MessageSquareQuote" : "Bot"} size={16} color={ink} />
+          {showLabel && <Text style={{ color: ink, fontWeight: "600", fontSize: small }}>{label}</Text>}
+        </View>
+        <Text numberOfLines={open || (review && width !== Infinity) ? undefined : 1} style={{
+          flex: 1, minWidth: 0, textAlign: "left", color: colors.foreground, fontWeight: "600", fontSize: fontSize?.base ?? 14,
+        }}>{title}</Text>
+        <Text style={{ color: muted, fontSize: small }}>{time}</Text>
+        <Icon name={open ? "ChevronUp" : "ChevronDown"} size={17} color={ink} />
+      </Pressable>
+      {children && (
+        <View style={{ marginHorizontal: padding, borderTopWidth: 1, borderTopColor: withAlpha(ink, 0.22) }}>
+          {children}
+        </View>
+      )}
+    </View>
+  );
+}

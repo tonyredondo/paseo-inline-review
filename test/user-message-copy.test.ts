@@ -907,13 +907,119 @@ test("historical review cards hide a truncated embedded image only in the quote"
   try {
     fixture.press(); fixture.render();
     const text = descendants(fixture.tree).filter(node => node.type === "Text").map(node => node.props.children);
-    assert.ok(text.includes('"Entire response: [Chart]…"'));
+    assert.ok(text.includes("Entire response: [Chart]…"));
     assert.ok(text.includes(`Keep ${uri}`));
   } finally { fixture.dispose(); }
 });
 
-test("sent reviews keep a full-width disclosure in the user's blue palette", () => {
-  const { background, ink } = messageColors("user", "#aaaaaa");
+test("sent reviews match the agent header and keep their own count, time and focus color", () => {
+  const before = bridge.platform.OS;
+  for (const [platform, compact] of [["ios", true], ["android", true], ["web", true], ["web", false]] as const) {
+    bridge.platform.OS = platform;
+    const sent = new Fixture('Review:\n\n[1] On: "First"\nComment: "Try again"', compact, "review");
+    const peer = new Fixture("Report", compact, { id: "p", title: "Test runner" });
+    const headerStyle = (item: Fixture, pressed = false) => {
+      const style = item.button().props.style;
+      return (typeof style === "function" ? style({ pressed }) : style) as Record<string, unknown>;
+    };
+    const card = (item: Fixture) => (item.tree as Element).props.style as Record<string, string>;
+    try {
+      const time = (sent.props.timestamp as Date).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      assert.equal(headerStyle(sent).minHeight, 46);
+      for (const key of ["minHeight", "paddingVertical", "paddingHorizontal", "gap"]) {
+        assert.equal(headerStyle(sent)[key], headerStyle(peer)[key], key);
+      }
+      assert.equal(card(sent).marginHorizontal, card(peer).marginHorizontal);
+      assert.notEqual(card(sent).borderColor, card(peer).borderColor);
+      const row = descendants(sent.button());
+      const tag = row.find(node => node.type === "View" && descendants(node).some(el => el.props.children === "Review sent"))!;
+      assert.ok(tag);
+      const badge = (tag.props.style as Record<string, string>).backgroundColor;
+      assert.ok(badge && badge !== card(sent).backgroundColor);
+      const icon = descendants(tag).find(el => el.props.name === "MessageSquareQuote")!;
+      assert.equal(icon.props.size, 16);
+      assert.deepEqual(row.filter(n => n.type === "Text").map(n => n.props.children), ["Review sent", "1 comment", time]);
+      assert.ok(String(sent.button().props.accessibilityLabel).includes("1 comment"));
+      assert.ok(String(sent.button().props.accessibilityLabel).includes(time));
+      const arrow = (name: string) => descendants(sent.button()).find(node => node.props.name === name);
+      assert.equal(arrow("ChevronDown")?.props.color, icon.props.color);
+      const border = card(sent).borderColor;
+      assert.notEqual(border, "#aaaaaa");
+      (sent.button().props.onFocus as () => void)(); sent.render();
+      assert.equal(card(sent).borderColor, icon.props.color);
+      (sent.button().props.onBlur as () => void)(); sent.render();
+      assert.equal(card(sent).borderColor, border);
+      const idle = headerStyle(sent).backgroundColor;
+      (sent.button().props.onHoverIn as () => void)(); sent.render();
+      assert.notEqual(headerStyle(sent).backgroundColor, idle);
+      assert.notEqual(headerStyle(sent, true).backgroundColor, headerStyle(sent).backgroundColor);
+      (sent.button().props.onHoverOut as () => void)(); sent.render();
+      assert.equal(headerStyle(sent).backgroundColor, idle);
+      sent.press(); sent.render();
+      assert.equal(arrow("ChevronUp")?.props.color, icon.props.color);
+      assert.equal(peer.button().props["aria-expanded"], false);
+    } finally { sent.dispose(); peer.dispose(); bridge.platform.OS = before; }
+  }
+});
+
+test("narrow review headers shorten the badge without losing the count, time or open state", () => {
+  const sent = new Fixture('Review:\n\n[1] On: "First"\nComment: "Try again"', true, "review");
+  try {
+    const resize = (width: number) => {
+      const measure = sent.button().props.onLayout as (event: unknown) => void;
+      measure({ nativeEvent: { layout: { width } } });
+      sent.render();
+    };
+    const labels = () => descendants(sent.button()).filter(el => el.type === "Text").map(el => el.props.children);
+    const original = labels();
+    const accessible = sent.button().props.accessibilityLabel;
+    resize(294);
+    assert.deepEqual(labels(), ["Review", "1 comment", original[2]]);
+    assert.equal(sent.button().props.accessibilityLabel, accessible);
+    sent.press(); sent.render();
+    resize(376);
+    assert.deepEqual(labels(), original);
+    assert.equal(sent.button().props["aria-expanded"], true);
+    sent.props.theme = { ...sent.props.theme as object, fontSize: { base: 20, sm: 17 } };
+    sent.render();
+    assert.equal(labels()[0], "Review");
+    resize(294);
+    assert.deepEqual(labels(), ["1 comment", original[2]]);
+    assert.ok(descendants(sent.button()).some(el => el.props.name === "MessageSquareQuote"));
+    assert.equal(sent.button().props.accessibilityLabel, accessible);
+    resize(700);
+    assert.deepEqual(labels(), original);
+  } finally { sent.dispose(); }
+});
+
+test("sent reviews separate the original passages from the comments and keep the note in order", () => {
+  const message = 'Optional note\n\nReview:\n\n[1] On: "First passage"\nComment: "Try again"\n\n[2] On: "Second passage"\nComment: "Looks good"';
+  const sent = new Fixture(message, true, "review");
+  try {
+    sent.props.theme = { ...sent.props.theme as object, fontSize: { sm: 12, content: 19 } };
+    const labels = () => descendants(sent.tree).filter(el => el.type === "Text").map(el => el.props.children);
+    assert.ok(labels().includes("2 comments"));
+    assert.ok(!labels().includes("Optional note"));
+    sent.press(); sent.render();
+    assert.deepEqual(labels().slice(-5), ["Optional note", "First passage", "Try again", "Second passage", "Looks good"]);
+    const quotes = descendants(sent.tree).filter(el => el.type === "View" &&
+      (el.props.style as Record<string, unknown> | undefined)?.borderLeftWidth === 2);
+    assert.equal(quotes.length, 2);
+    for (const [index, node] of quotes.entries()) {
+      const style = node.props.style as Record<string, unknown>;
+      const quote = descendants(node)[1].props;
+      assert.equal(quote.children, ["First passage", "Second passage"][index]);
+      assert.ok(quote.selectable);
+      assert.ok((quote.style as { fontSize: number }).fontSize > 12, "passages respect larger content text");
+      assert.equal(style.borderLeftColor, ((sent.tree as Element).props.style as Record<string, unknown>).borderColor);
+    }
+    sent.press(); sent.render();
+    assert.ok(!labels().includes("Try again"));
+  } finally { sent.dispose(); }
+});
+
+test("sent reviews keep a full-width blue disclosure with the selected line highlighted", () => {
+  const { background, ink } = messageColors("review", "#aaaaaa");
   for (const compact of [false, true]) {
     const fixture = new Fixture('Review:\n\n[1] On: "Code block 1, line 1:\\n>>> example"\nComment: "Review this"', compact, "review");
     try {
@@ -928,6 +1034,8 @@ test("sent reviews keep a full-width disclosure in the user's blue palette", () 
         assert.equal(fixture.button().props["aria-expanded"], open);
         assert.equal(descendants(card).some(node => node.props.children === "Review this"), open);
         if (open) {
+          const scroll = descendants(card).find(node => node.type === "ScrollView" && node.props.horizontal);
+          assert.equal((scroll?.props.contentContainerStyle as { minWidth?: string })?.minWidth, "100%");
           const line = descendants(card).find(node => Array.isArray(node.props.style) && node.props.style[1]?.borderLeftColor);
           const selected = (line?.props.style as Record<string, string>[])[1];
           assert.equal(selected.backgroundColor, background);
