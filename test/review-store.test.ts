@@ -315,6 +315,26 @@ test("duplicate detection keeps identical comments on repeated code lines with d
   await unregister();
 });
 
+test("editing, relocating and sending in one conversation never reindex another", () => {
+  let visits = 0;
+  const other = {
+    id: "shared", agentId: "unrelated", get messageId() { visits++; return "other"; },
+    paragraphIndex: 0, paragraphText: "other", text: "other",
+    createdAt: "2026-01-01", revision: 1, status: "pending" as const,
+  };
+  hydrate(other.agentId, [other]);
+  const snapshot = getCommentsForSource(other.agentId, "other", "");
+  visits = 0;
+  const agentId = "local-changes";
+  const item = addComment({ agentId, messageId: "msg", paragraphIndex: 0, paragraphText: "body", text: "note" });
+  updateComment(item, "changed");
+  const relocated = relocateComment(item, "after", 2)!;
+  markCommentsSent([relocated]);
+  assert.equal(getCommentsForSource(agentId, "after", "")[0].status, "sent");
+  assert.equal(getCommentsForSource(other.agentId, "other", ""), snapshot);
+  assert.equal(visits, 0);
+});
+
 test("one comment mutation notifies only its mounted message source", () => {
   const agentId = `source-notifications-${Date.now()}`;
   const notifications = Array.from({ length: 300 }, () => 0);
@@ -502,7 +522,8 @@ test("sending one agent's review never changes another agent's copy of a legacy 
   assert.deepEqual(getCommentsForAgent(second.agentId), [second]);
 });
 
-test("delivery marks the original version, an older device clock cannot undo a later edit or reopen", () => {
+test("delivery marks the original version, an older device clock cannot undo a later edit or reopen", t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-03-01") });
   const agentId = "delivery-clock";
   const original = {
     agentId, id: "c", messageId: "m", paragraphIndex: 0, paragraphText: "body", text: "original",
@@ -511,17 +532,33 @@ test("delivery marks the original version, an older device clock cannot undo a l
   hydrate(agentId, [original]);
   markCommentsSent([original]);
   const sent = getCommentsForAgent(agentId)[0];
-  assert.deepEqual(sent, { ...original, status: "sent" });
+  assert.deepEqual(sent, { ...original, status: "sent", sentAtMs: Date.now() });
   hydrate(agentId, [original]);
   assert.equal(getCommentsForAgent(agentId)[0], sent);
   reopenComment(sent);
   hydrate(agentId, [sent]);
   const reopened = getCommentsForAgent(agentId)[0];
   assert.equal(reopened.status, "pending");
+  assert.equal(reopened.sentAtMs, undefined);
+  t.mock.timers.tick(1000);
   markCommentsSent([reopened]);
+  assert.equal(getCommentsForAgent(agentId)[0].sentAtMs, Date.now());
   const edited = { ...reopened, text: "edited", revision: reopened.revision + 1, updatedAt: "2025-01-01" };
   hydrate(agentId, [edited]);
   assert.equal(getCommentsForAgent(agentId)[0], edited);
+});
+
+test("a full refresh uses the daemon's receipt time when a client clock was ahead", () => {
+  const agentId = "receipt-clock";
+  const sent = {
+    agentId, id: "c", messageId: "m", paragraphIndex: 0, paragraphText: "body", text: "original",
+    revision: 1, createdAt: "2026-01-01", status: "sent" as const, sentAtMs: Date.parse("2026-03-01"),
+  };
+  hydrate(agentId, [{ ...sent, sentAtMs: sent.sentAtMs + 86_400_000 }]);
+  hydrate(agentId, [sent], [], { complete: true });
+  assert.equal(getCommentsForAgent(agentId)[0].sentAtMs, sent.sentAtMs);
+  const moved = relocateComment(sent, "linked", 1)!;
+  assert.equal(moved.sentAtMs, sent.sentAtMs);
 });
 
 test("a stale delete button cannot erase a remote edit or a comment that was just sent", () => {

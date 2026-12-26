@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import { useAgent, usePaseo, type PluginWorkspaceLayout } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { orderReviewComments } from "../shared/review";
 import { readStatus, retainReviewAgent, subscribeReviewSync } from "./review-sync";
-import { getCommentsForAgent, subscribe } from "./review-store";
+import { getCommentsForAgent, getPendingCount, subscribe } from "./review-store";
 import { isReviewBusy, sendReview, subscribeReviewBusy } from "./review-actions";
 import { useReviewTranslation } from "./translations";
 
@@ -22,9 +22,19 @@ export function useReviewReadStatus(agentId?: string) {
     () => agentId ? readStatus(agentId) : "ready");
 }
 
-export function useReviewComments(agentId: string) {
+function useReviewSubscription(agentId: string) {
   useReviewAgent(agentId);
-  const rows = useSyncExternalStore(subscribe, () => getCommentsForAgent(agentId));
+  return useCallback((listener: () => void) => subscribe(agentId, listener), [agentId]);
+}
+
+export function usePendingCount(agentId: string) {
+  const listen = useReviewSubscription(agentId);
+  return useSyncExternalStore(listen, () => getPendingCount(agentId));
+}
+
+export function useReviewComments(agentId: string) {
+  const listen = useReviewSubscription(agentId);
+  const rows = useSyncExternalStore(listen, () => getCommentsForAgent(agentId));
   return useMemo(() => {
     const comments = orderReviewComments(rows);
     return { comments, pending: comments.filter(comment => comment.status === "pending") };
@@ -38,15 +48,15 @@ export function useReviewSender(agentId: string) {
   const busy = useSyncExternalStore(subscribeReviewBusy, () => isReviewBusy(agentId));
   const status = useReviewReadStatus(agentId);
   const running = useAgent(agentId, agent => agent.status === "running");
-  async function send(note = "", behavior: "queue" | "interrupt" = "queue") {
+  async function send(note = "") {
     const result = await sendReview(agentId, (message, options) =>
-      paseo.agents.ref(agentId).send(message, options), note, behavior);
+      paseo.agents.ref(agentId).send(message, options), note);
     switch (result) {
       case "stale": toast.error(t("readFailed")); break;
       case "failed": toast.error(t("sendError")); break;
       case "unsaved": toast.error(t("unsaved")); break;
       case "empty": toast.error(t("nothing")); break;
-      case "sent": toast.show(t(running && behavior === "queue" ? "queued" : "sentReview"), { variant: "success" }); break;
+      case "sent": toast.show(t(running ? "queued" : "sentReview"), { variant: "success" }); break;
     }
     return result === "sent" || result === "unsaved";
   }

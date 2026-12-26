@@ -10,16 +10,16 @@ import {
 type Listener = () => void;
 type CommentKey = Pick<ReviewComment, "agentId" | "id">;
 
-let comments: ReviewComment[] = [];
-let commentsByAgent = new Map<string, ReviewComment[]>();
-let commentsBySource = new Map<string, ReviewComment[]>();
-const listeners = new Set<Listener>();
+type AgentComments = {
+  comments: ReviewComment[];
+  pending: number;
+  sources: Map<string, ReviewComment[]>;
+};
+const commentsByAgent = new Map<string, AgentComments>();
+const listeners = new Map<string, Set<Listener>>();
 const sourceListeners = new Map<string, Set<Listener>>();
 const persistenceListeners = new Set<(agentId: string, pending: boolean) => void>();
-/**
- * Comment ids deleted on any device (this one included). They travel with
- * every save and block resurrection from stale device copies.
- */
+/** Keep unacknowledged deletions until a complete refresh confirms the live list. */
 const tombstones = new Map<string, Set<string>>();
 
 function addTombstones(agentId: string, ids: string[]): void {
@@ -41,62 +41,54 @@ function reviewSourceIndexKey(
   ]);
 }
 
-function stableBuckets(
-  previous: Map<string, ReviewComment[]>,
-  next: Map<string, ReviewComment[]>,
-): Map<string, ReviewComment[]> {
-  for (const [key, bucket] of next) {
-    const old = previous.get(key);
-    if (
-      old &&
-      old.length === bucket.length &&
-      old.every((comment, index) => comment === bucket[index])
-    ) {
-      next.set(key, old);
-    }
-  }
-  return next;
-}
-
-function emit(): void {
-  const nextBySource = new Map<string, ReviewComment[]>();
-  const nextByAgent = new Map<string, ReviewComment[]>();
+/** Rebuild only this conversation. Reuse unchanged row snapshots for React. */
+function replaceComments(agentId: string, comments: ReviewComment[]) {
+  const previous = commentsByAgent.get(agentId)?.sources;
+  const sources = new Map<string, ReviewComment[]>();
+  let pending = 0;
   for (const comment of comments) {
-    const bucket = nextByAgent.get(comment.agentId) ?? [];
+    if (comment.status === "pending") pending++;
+    if (comment.messageId === null && !comment.sourceKey) continue;
+    const key = reviewSourceIndexKey(agentId, comment.messageId, comment.sourceKey);
+    const bucket = sources.get(key) ?? [];
     bucket.push(comment);
-    nextByAgent.set(comment.agentId, bucket);
-    if (comment.messageId !== null || comment.sourceKey) {
-      const key = reviewSourceIndexKey(comment.agentId, comment.messageId, comment.sourceKey);
-      const sourceBucket = nextBySource.get(key) ?? [];
-      sourceBucket.push(comment);
-      nextBySource.set(key, sourceBucket);
-    }
+    sources.set(key, bucket);
   }
-  commentsByAgent = stableBuckets(commentsByAgent, nextByAgent);
-  const previousBySource = commentsBySource;
-  commentsBySource = stableBuckets(commentsBySource, nextBySource);
-  for (const listener of listeners) listener();
   const changed = new Set<Listener>();
-  for (const [key, listenersForSource] of sourceListeners) {
-    if (previousBySource.get(key) === commentsBySource.get(key)) continue;
-    for (const listener of listenersForSource) changed.add(listener);
+  function notifySource(key: string) {
+    for (const listener of sourceListeners.get(key) ?? []) changed.add(listener);
   }
+  for (const [key, bucket] of sources) {
+    const old = previous?.get(key);
+    if (old && old.length === bucket.length && old.every((comment, i) => comment === bucket[i])) {
+      sources.set(key, old);
+    } else notifySource(key);
+  }
+  if (previous) for (const key of previous.keys()) if (!sources.has(key)) notifySource(key);
+  if (comments.length) commentsByAgent.set(agentId, { comments, pending, sources });
+  else commentsByAgent.delete(agentId);
+  for (const listener of listeners.get(agentId) ?? []) listener();
   for (const listener of changed) listener();
 }
 
 function touchComment(comment: ReviewComment, patch: Partial<ReviewComment>): ReviewComment {
-  return {
+  const updated = {
     ...comment,
     ...patch,
     revision: (comment.revision ?? 0) + 1,
     updatedAt: new Date().toISOString(),
   };
+  if (updated.status === "pending") delete updated.sentAtMs;
+  return updated;
 }
 
-export function subscribe(listener: Listener): () => void {
-  listeners.add(listener);
+export function subscribe(agentId: string, listener: Listener): () => void {
+  const bucket = listeners.get(agentId) ?? new Set<Listener>();
+  bucket.add(listener);
+  listeners.set(agentId, bucket);
   return () => {
-    listeners.delete(listener);
+    bucket.delete(listener);
+    if (!bucket.size) listeners.delete(agentId);
   };
 }
 
@@ -113,11 +105,15 @@ function emitPersistence(agentId: string): void {
 }
 
 export function getComments(): ReviewComment[] {
-  return comments;
+  return Array.from(commentsByAgent.values()).flatMap(bucket => bucket.comments);
 }
 
 export function getCommentsForAgent(agentId: string): ReviewComment[] {
-  return commentsByAgent.get(agentId) ?? EMPTY_COMMENTS;
+  return commentsByAgent.get(agentId)?.comments ?? EMPTY_COMMENTS;
+}
+
+export function getPendingCount(agentId: string): number {
+  return commentsByAgent.get(agentId)?.pending ?? 0;
 }
 
 // Older devices could allocate the same comment ID in different conversations.
@@ -131,9 +127,11 @@ export function getCommentsForSource(
   messageId: string | null,
   sourceKey: string,
 ): ReviewComment[] {
-  const streaming = commentsBySource.get(reviewSourceIndexKey(agentId, null, sourceKey));
+  const sources = commentsByAgent.get(agentId)?.sources;
+  if (!sources) return EMPTY_COMMENTS;
+  const streaming = sources.get(reviewSourceIndexKey(agentId, null, sourceKey));
   if (messageId === null) return streaming ?? EMPTY_COMMENTS;
-  const saved = commentsBySource.get(reviewSourceIndexKey(agentId, messageId, sourceKey));
+  const saved = sources.get(reviewSourceIndexKey(agentId, messageId, sourceKey));
   if (!saved) return streaming ?? EMPTY_COMMENTS;
   if (!streaming) return saved;
   // Keep the snapshot stable until relocation moves the last streaming anchor.
@@ -203,10 +201,10 @@ export function addComment(input: {
     status: "pending",
   };
   // Guard against accidental duplicates from double submissions.
+  const comments = getCommentsForAgent(comment.agentId);
   const duplicate = comments.find(
     (existing) =>
       existing.status === "pending" &&
-      existing.agentId === comment.agentId &&
       existing.messageId === comment.messageId &&
       existing.sourceKey === comment.sourceKey &&
       existing.paragraphIndex === comment.paragraphIndex &&
@@ -217,8 +215,7 @@ export function addComment(input: {
       existing.text === comment.text,
   );
   if (duplicate) return duplicate;
-  comments = [...comments, comment];
-  emit();
+  replaceComments(comment.agentId, [...comments, comment]);
   autoSave(comment.agentId);
   return comment;
 }
@@ -247,21 +244,24 @@ export function updateComment(key: CommentKey, text: string): ReviewComment | nu
   const existing = findComment(key);
   if (!existing || existing.text === trimmed) return existing ?? null;
   const updated = touchComment(existing, { text: trimmed, status: "pending" });
-  comments = comments.map((comment) => (comment === existing ? updated : comment));
-  emit();
-  autoSave(existing.agentId);
+  replaceComment(existing, updated);
   return updated;
+}
+
+function replaceComment(existing: ReviewComment, updated: ReviewComment) {
+  const { agentId } = existing;
+  replaceComments(agentId, getCommentsForAgent(agentId).map(comment => comment === existing ? updated : comment));
+  autoSave(agentId);
 }
 
 /** Move only this mounted stream's drafts, also when the provider never assigns an ID. */
 export function finishStreamingComments(agentId: string, streamKey: string, completedKey: string, messageId: string | null) {
   if (!getCommentsForSource(agentId, null, streamKey).length) return;
-  comments = comments.map(comment =>
-    comment.agentId === agentId && comment.messageId === null && comment.sourceKey === streamKey
+  replaceComments(agentId, getCommentsForAgent(agentId).map(comment =>
+    comment.messageId === null && comment.sourceKey === streamKey
       ? touchComment(comment, { messageId, sourceKey: messageId === null ? completedKey : null })
       : comment,
-  );
-  emit();
+  ));
   autoSave(agentId);
 }
 
@@ -298,49 +298,49 @@ export function relocateComment(
     ...(target === undefined ? {} : { target }),
     sourceKey: messageId === null ? existing.sourceKey : null,
   });
-  comments = comments.map((comment) => (comment === existing ? updated : comment));
-  emit();
-  autoSave(existing.agentId);
+  replaceComment(existing, updated);
   return updated;
 }
 
 /** Marks only the exact comment versions included in a successful send. */
 export function markCommentsSent(sentComments: readonly ReviewComment[]): void {
-  const key = ({ agentId, id }: CommentKey) => JSON.stringify([agentId, id]);
-  const expected = new Map(sentComments.map(comment => [key(comment), comment]));
-  const changedAgents = new Set<string>();
-  comments = comments.map(comment => {
-    if (comment.status !== "pending") return comment;
-    const sentVersion = expected.get(key(comment));
-    if (!sentVersion || compareReviewCommentVersions(comment, sentVersion) !== 0) return comment;
-    changedAgents.add(comment.agentId);
-    // Keep the content revision and timestamp. An edit made on another
-    // device while send was in flight must win in either arrival order.
-    return { ...comment, status: "sent" as const };
-  });
-  if (changedAgents.size === 0) return;
-  emit();
-  for (const agentId of changedAgents) autoSave(agentId);
+  const sentAtMs = Date.now();
+  const byAgent = new Map<string, Map<string, ReviewComment>>();
+  for (const comment of sentComments) {
+    const expected = byAgent.get(comment.agentId) ?? new Map<string, ReviewComment>();
+    expected.set(comment.id, comment);
+    byAgent.set(comment.agentId, expected);
+  }
+  for (const [agentId, expected] of byAgent) {
+    let changed = false;
+    const next = getCommentsForAgent(agentId).map(comment => {
+      const sentVersion = expected.get(comment.id);
+      if (comment.status !== "pending" || !sentVersion ||
+          compareReviewCommentVersions(comment, sentVersion) !== 0) return comment;
+      changed = true;
+      // Preserve the content revision so a concurrent edit still wins.
+      return { ...comment, status: "sent" as const, sentAtMs };
+    });
+    if (changed) {
+      replaceComments(agentId, next);
+      autoSave(agentId);
+    }
+  }
 }
 
 /** Reopening advances the revision so a delayed receipt cannot mark it sent again. */
 export function reopenComment(displayed: ReviewComment): void {
   const existing = findComment(displayed);
   if (!existing || existing.status !== "sent" || compareReviewCommentVersions(existing, displayed) !== 0) return;
-  comments = comments.map((comment) =>
-    comment === existing ? touchComment(comment, { status: "pending" }) : comment,
-  );
-  emit();
-  autoSave(existing.agentId);
+  replaceComment(existing, touchComment(existing, { status: "pending" }));
 }
 
 export function removeComment(displayed: ReviewComment): void {
   const removed = findComment(displayed);
   // Reopening or moving a comment can change its version without changing its text.
   if (!removed || removed.status !== "pending" || compareReviewCommentVersions(removed, displayed) !== 0) return;
-  comments = comments.filter(comment => comment !== removed);
-  emit();
   addTombstones(removed.agentId, [removed.id]);
+  replaceComments(removed.agentId, getCommentsForAgent(removed.agentId).filter(comment => comment !== removed));
   autoSave(removed.agentId);
 }
 
@@ -350,9 +350,8 @@ export function clearAgent(agentId: string, confirmed: readonly ReviewComment[])
   const included = new Set(confirmed);
   if (current.length !== included.size || current.some(comment => !included.has(comment))) return false;
   if (current.length) {
-    comments = comments.filter(comment => comment.agentId !== agentId);
     addTombstones(agentId, current.map(comment => comment.id));
-    emit();
+    replaceComments(agentId, []);
     autoSave(agentId);
   }
   return true;
@@ -500,6 +499,18 @@ export function hasSaveError(agentId: string): boolean {
   return retryAttempts.has(agentId);
 }
 
+/** Unmounting never deletes persisted data. Keep pending versions for a send
+ * that may still be awaiting acknowledgement after its tab was closed. */
+export function releaseSentHistory(agentId: string) {
+  if (hasPendingSaves(agentId)) return;
+  const bucket = commentsByAgent.get(agentId);
+  if (bucket && bucket.pending < bucket.comments.length) {
+    replaceComments(agentId, bucket.comments.filter(comment => comment.status === "pending"));
+  }
+  tombstones.delete(agentId);
+  localVersions.delete(agentId);
+}
+
 function saveSnapshot(agentId: string): {
   payload: { agentId: string; comments: ReviewComment[]; deleted: string[] };
   version: number;
@@ -589,13 +600,19 @@ export function persistAgentNow(agentId: string): Promise<void> {
 }
 
 /**
- * Merges persisted comments into the client store for one agent. The server
- * list is authoritative for ids the client does not have. For shared ids the
- * newest revision wins, preventing a stale device from overwriting an edit.
+ * A complete refresh follows the last local save and replaces the set of IDs.
+ * A partial refresh must retain local-only drafts. In both cases a newer
+ * edit wins, even if a stale device received a delivery receipt later.
  */
-export function hydrate(agentId: string, serverComments: ReviewComment[], deleted: string[] = []): void {
+export function hydrate(
+  agentId: string,
+  serverComments: ReviewComment[],
+  deleted: string[] = [],
+  { complete = false } = {},
+): void {
   // Deletions from other devices win over local copies, so a stale device
   // cannot resurrect a removed comment.
+  if (complete) tombstones.delete(agentId);
   addTombstones(agentId, deleted);
   const deletedIds = tombstones.get(agentId) ?? new Set<string>();
   const known = new Map(
@@ -610,14 +627,20 @@ export function hydrate(agentId: string, serverComments: ReviewComment[], delete
     if (serverComment.agentId !== agentId || deletedIds.has(serverComment.id)) continue;
     const local = known.get(serverComment.id);
     if (local) {
-      merged.push(compareReviewCommentVersions(serverComment, local) > 0 ? serverComment : local);
+      const order = compareReviewCommentVersions(serverComment, local);
+      // The daemon can clamp a fast client clock. Keep its time on later anchor moves.
+      const corrected = complete && order === 0 && serverComment.sentAtMs !== undefined &&
+        serverComment.sentAtMs !== local.sentAtMs;
+      merged.push(order > 0 || corrected ? serverComment : local);
       known.delete(serverComment.id);
     } else {
       merged.push(serverComment);
     }
   }
-  // Local comments the server has never seen (unsynced edits) stay pending.
-  for (const local of known.values()) merged.push(local);
+  if (!complete) {
+    // A partial merge cannot discard local comments the server has never seen.
+    for (const local of known.values()) merged.push(local);
+  }
   const previous = getCommentsForAgent(agentId);
   if (
     previous.length === merged.length &&
@@ -625,6 +648,5 @@ export function hydrate(agentId: string, serverComments: ReviewComment[], delete
   ) {
     return;
   }
-  comments = [...comments.filter((comment) => comment.agentId !== agentId), ...merged];
-  emit();
+  replaceComments(agentId, merged);
 }

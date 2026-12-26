@@ -2,7 +2,7 @@ import type { PluginClientContext, PluginSubscriptionHandle } from "@getpaseo/pl
 import { commentChanges, saveCommentDeltaRpc, syncCommentsRpc, type CommentChange } from "../shared/review.ts";
 import { createCommentDeltaAdapter } from "./comment-delta.ts";
 import { createCommentSyncController } from "./comment-sync.ts";
-import { hasPendingSaves, hydrate, registerPersist, subscribePersistence } from "./review-store.ts";
+import { hasPendingSaves, hydrate, registerPersist, releaseSentHistory, subscribePersistence } from "./review-store.ts";
 
 type Transport = Pick<PluginClientContext, "rpc" | "subscribe">;
 type Listener = () => void;
@@ -63,7 +63,9 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
     needsCounts: () => failures > 0 && listeners.size > 0,
     async sync(input) {
       const version = countVersion;
-      const result = await client.rpc(syncCommentsRpc, failures ? { ...input, includePending: true } : input);
+      const result = await client.rpc(syncCommentsRpc, {
+        ...input, ...(input.agents.length ? { omitDeleted: true } : {}), ...(failures ? { includePending: true } : {}),
+      });
       if (result.pending && version === countVersion && !sync.live) {
         replaceCounts(result.pending);
         for (const listener of listeners) listener();
@@ -71,8 +73,11 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
       return result;
     },
     hydrate(agentId, comments, deleted) {
+      // The controller only accepts a complete bucket after all local writes
+      // have settled. Missing IDs include comments retired while disconnected.
+      delta.forget(agentId);
       delta.seed(agentId, comments, deleted);
-      hydrate(agentId, comments, deleted);
+      hydrate(agentId, comments, deleted, { complete: true });
       // A stream snapshot can arrive while a fallback read is in flight.
       // Once live, only the stream should advance the badge.
       if (!sync.live && setCount(agentId, comments.filter(item => item.status === "pending").length)) {
@@ -88,8 +93,15 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
     hasPendingSaves,
   });
   const unsubscribePersistence = subscribePersistence((agentId, dirty) => {
-    if (!dirty) sync.notifySaveSettled(agentId);
+    if (dirty) return;
+    if (refs.has(agentId)) sync.notifySaveSettled(agentId);
+    else releaseHistory(agentId);
   });
+  function releaseHistory(agentId: string) {
+    if (hasPendingSaves(agentId)) return;
+    delta.forget(agentId);
+    releaseSentHistory(agentId);
+  }
   let active = initiallyActive;
   let disposed = false;
   let scheduled = false;
@@ -119,6 +131,7 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
         refs.delete(agentId);
         reads.delete(agentId);
         sync.removeAgent(agentId);
+        releaseHistory(agentId);
       }
     };
   }

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { runInThisContext } from "node:vm";
 import { build } from "esbuild";
 import type { PluginClientContext, PluginSubscribeOptions, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
@@ -110,7 +110,7 @@ test("two installations in one window isolate identical IDs, sends, badges and t
   } finally { await Promise.all([a.sync.dispose(), b.sync.dispose()]); }
 });
 
-test("a delayed send receipt cannot replace an edit already saved by another device", async t => {
+async function sharedReview(t: TestContext) {
   const load = await buildClient();
   const home = mkdtempSync(join(tmpdir(), "review-delivery-"));
   const previous = process.env.PASEO_HOME;
@@ -121,6 +121,7 @@ test("a delayed send receipt cannot replace an edit already saved by another dev
     rmSync(home, { recursive: true, force: true });
   });
   const server: typeof import("../server/review.ts") = await import(`../server/review.ts?delivery=${home}`);
+  t.after(() => server.disposeComments());
   const agentId = "shared-agent";
   const original = {
     agentId, id: "edited", messageId: "message", paragraphIndex: 0, paragraphText: "body",
@@ -133,12 +134,16 @@ test("a delayed send receipt cannot replace an edit already saved by another dev
     const api = load();
     const { client, events } = fakeClient();
     let hold: Promise<void> | undefined;
+    let writing: Promise<void> | undefined;
     client.rpc = (async ({ name }: { name: string }, input: unknown) => {
       if (name === "review.save-comment-delta") {
+        await writing;
         return server.saveCommentDelta(input as Parameters<typeof server.saveCommentDelta>[0]);
       }
       assert.equal(name, "review.sync-comments");
-      const response = await server.syncComments(input as Parameters<typeof server.syncComments>[0]);
+      const request = input as Parameters<typeof server.syncComments>[0];
+      assert.equal(request.omitDeleted, true);
+      const response = await server.syncComments(request);
       await hold;
       return structuredClone(response);
     }) as PluginClientContext["rpc"];
@@ -151,10 +156,17 @@ test("a delayed send receipt cannot replace an edit already saved by another dev
     await flush();
     assert.equal(api.readStatus(agentId), "ready");
     return {
-      api, delayReads(until: Promise<void>) { hold = until; },
+      api,
+      delayReads(until: Promise<void>) { hold = until; },
+      delayWrites(until: Promise<void>) { writing = until; },
       async close() { off(); await sync.dispose(); },
     };
   }
+  return { agentId, home, original, unchanged, server, connect };
+}
+
+test("a delayed send receipt cannot replace an edit already saved by another device", async t => {
+  const { agentId, home, original, unchanged, server, connect } = await sharedReview(t);
   const sender = await connect(), editor = await connect();
   let releaseRead!: () => void;
   sender.delayReads(new Promise<void>(resolve => { releaseRead = resolve; }));
@@ -177,7 +189,7 @@ test("a delayed send receipt cannot replace an edit already saved by another dev
     releaseRead();
     await flush();
     const reopened = await import(`../server/review.ts?reopen=${home}`);
-    const expected = [edited, { ...unchanged, status: "sent" }];
+    const expected = [edited, { ...unchanged, status: "sent", sentAtMs: Date.now() }];
     assert.deepEqual(await reopened.getAgentComments(agentId), expected);
     for (const { api } of [sender, editor]) {
       assert.equal(api.readStatus(agentId), "ready");
@@ -186,6 +198,45 @@ test("a delayed send receipt cannot replace an edit already saved by another dev
     }
   } finally {
     releaseRead();
+    await Promise.all([sender.close(), editor.close()]);
+  }
+});
+
+test("expiry updates live devices while a disconnected edit survives and starts a fresh period on resend", async t => {
+  const { agentId, original, server, connect } = await sharedReview(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-03-01") });
+  const retention = 30 * 86_400_000;
+  const sender = await connect(), editor = await connect();
+  let unblock!: () => void;
+  editor.delayWrites(new Promise<void>(resolve => { unblock = resolve; }));
+  try {
+    assert.equal(await sender.api.sendReview(agentId, async () => {}), "sent");
+    await flush();
+    assert.equal(editor.api.getCommentsForAgent(agentId)[0].status, "sent");
+    t.mock.timers.tick(retention - 1);
+    const edited = editor.api.updateComment(original, "offline change")!;
+    const saving = editor.api.persistAgentNow(agentId);
+    t.mock.timers.tick(1);
+    assert.deepEqual(await server.getAgentComments(agentId), []);
+    await flush();
+    assert.deepEqual(sender.api.getCommentsForAgent(agentId), []);
+    assert.equal(editor.api.getCommentsForAgent(agentId)[0], edited);
+    unblock();
+    await saving;
+    await flush();
+    for (const { api } of [sender, editor]) {
+      assert.deepEqual(api.getCommentsForAgent(agentId), [edited]);
+      assert.equal(api.pendingCount(agentId), 1);
+    }
+    assert.equal(await editor.api.sendReview(agentId, async () => {}), "sent");
+    t.mock.timers.tick(retention - 1);
+    assert.equal((await server.getAgentComments(agentId)).length, 1);
+    t.mock.timers.tick(1);
+    assert.deepEqual(await server.getAgentComments(agentId), []);
+    await server.saveCommentDelta({ agentId, upserts: [edited], deleted: [] });
+    assert.deepEqual(await server.getAgentComments(agentId), []);
+  } finally {
+    unblock();
     await Promise.all([sender.close(), editor.close()]);
   }
 });
@@ -245,6 +296,87 @@ test("unmounting an agent does not clear comments or send a deletion", async () 
   }
 });
 
+test("a clean full sync drops expired local copies without replaying them on the next save", async () => {
+  const agentId = "full-sync";
+  const { client, events } = fakeClient();
+  const old = {
+    agentId, id: "c", messageId: "m", paragraphText: "p", paragraphIndex: 0,
+    createdAt: "2020-01-01", text: "should expire", status: "sent", revision: 1,
+  };
+  let comments = [old];
+  const writes: unknown[] = [];
+  let revision = 0;
+  client.rpc = (async ({ name }: { name: string }, input: unknown) => {
+    if (name === "review.sync-comments") return {
+      epoch: "live", buckets: [{ agentId, revision: ++revision, comments, deleted: [] }],
+    };
+    writes.push(input);
+    return { ok: true };
+  }) as PluginClientContext["rpc"];
+  const sync = registerReviewSync(client, true);
+  try {
+    sync.retain(agentId);
+    await flush();
+    assert.deepEqual(getCommentsForAgent(agentId), [old]);
+    comments = [];
+    events[0]({ type: "changed", agentId, count: 0 });
+    await flush();
+    assert.deepEqual(getCommentsForAgent(agentId), []);
+    const fresh = add(agentId);
+    await persistAgentNow(agentId);
+    assert.deepEqual(writes, [{ agentId, upserts: [fresh], deleted: [] }]);
+  } finally { await sync.dispose(); }
+});
+
+test("closing the last surface releases sent history, including after a send in flight", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-03-01") });
+  const agentId = "closed-review";
+  const { client } = fakeClient();
+  const writes: { upserts: unknown[] }[] = [];
+  let saved: unknown[] = [];
+  const initial = {
+    agentId, id: "c", messageId: "m", paragraphText: "body", paragraphIndex: 0,
+    createdAt: "2020-01-01", text: "sent", status: "sent", revision: 1,
+  };
+  client.rpc = (async ({ name }: { name: string }, input: unknown) => {
+    if (name === "review.sync-comments") return {
+      epoch: "live", buckets: [{ agentId, revision: 1, comments: [initial, ...saved], deleted: [] }],
+    };
+    const write = input as { upserts: unknown[] };
+    writes.push(write);
+    saved = write.upserts;
+    return { ok: true };
+  }) as PluginClientContext["rpc"];
+  const sync = registerReviewSync(client, true);
+  try {
+    const off = sync.retain(agentId);
+    const panel = sync.retain(agentId);
+    await flush();
+    off();
+    assert.deepEqual(getCommentsForAgent(agentId), [initial]);
+    panel();
+    assert.deepEqual(getCommentsForAgent(agentId), []);
+    assert.deepEqual(writes, []);
+    const reopen = sync.retain(agentId);
+    await flush();
+    assert.deepEqual(getCommentsForAgent(agentId), [initial]);
+    const pending = add(agentId);
+    await persistAgentNow(agentId);
+    await flush();
+    let finish!: () => void;
+    const sending = sendReview(agentId, () => new Promise(resolve => { finish = resolve; }));
+    reopen();
+    assert.deepEqual(getCommentsForAgent(agentId), [pending]);
+    finish();
+    assert.equal(await sending, "sent");
+    assert.deepEqual(getCommentsForAgent(agentId), []);
+    assert.deepEqual(writes, [
+      { agentId, upserts: [pending], deleted: [] },
+      { agentId, upserts: [{ ...pending, status: "sent", sentAtMs: Date.now() }], deleted: [] },
+    ]);
+  } finally { await sync.dispose(); }
+});
+
 test("a pill and a panel cannot send twice or mark a concurrent edit sent", async () => {
   const sync = registerReviewSync(fakeClient().client, true);
   try {
@@ -266,12 +398,29 @@ test("a pill and a panel cannot send twice or mark a concurrent edit sent", asyn
     assert.equal(getComments().find(comment => comment.id === original.id)?.status, "pending");
     assert.equal(await sendReview("send", async (message, options) => {
       assert.match(message, /updated/);
-      assert.equal(options.activeTurnBehavior, "interrupt");
-    }, "", "interrupt"), "sent");
+      assert.equal(options.activeTurnBehavior, "queue");
+    }), "sent");
     assert.equal(await sendReview("send", async () => assert.fail()), "empty");
   } finally {
     await sync.dispose();
   }
+});
+
+test("a note-only review requests queue delivery once, including after a rejected send", async () => {
+  const sync = registerReviewSync(fakeClient().client, true);
+  try {
+    sync.retain("notes");
+    await flush();
+    const calls: unknown[] = [];
+    const send = async (message: string, options: unknown) => {
+      calls.push([message, options]);
+      if (calls.length === 1) throw new Error("queue unavailable");
+    };
+    assert.equal(await sendReview("notes", send, "  Full review  "), "failed");
+    assert.deepEqual(calls, [["Full review", { activeTurnBehavior: "queue" }]]);
+    assert.equal(await sendReview("notes", send, "Full review"), "sent");
+    assert.deepEqual(calls, Array(2).fill(["Full review", { activeTurnBehavior: "queue" }]));
+  } finally { await sync.dispose(); }
 });
 
 test("a sent review with a failed save is not offered for immediate redelivery", async () => {

@@ -3,8 +3,7 @@ import { formatReview, type ReviewComment } from "../shared/review.ts";
 import { getCommentsForAgent, markCommentsSent, persistAgentNow } from "./review-store.ts";
 import { readStatus } from "./review-sync.ts";
 
-type Delivery = "queue" | "interrupt";
-type Send = (message: string, options: { activeTurnBehavior: Delivery }) => Promise<void>;
+type Send = (message: string, options: { activeTurnBehavior: "queue" }) => Promise<void>;
 type SendResult = "empty" | "busy" | "stale" | "failed" | "sent" | "unsaved";
 
 const busyAgents = new Set<string>();
@@ -62,7 +61,6 @@ export async function sendReview(
   agentId: string,
   send: Send,
   note = "",
-  behavior: Delivery = "queue",
 ): Promise<SendResult> {
   if (isReviewBusy(agentId)) return "busy";
   if (readStatus(agentId) !== "ready") return "stale";
@@ -72,7 +70,8 @@ export async function sendReview(
   setBusy(agentId, true);
   try {
     try {
-      await send(message, { activeTurnBehavior: behavior });
+      // The agent may start a turn after the button was rendered.
+      await send(message, { activeTurnBehavior: "queue" });
     } catch {
       return "failed";
     }

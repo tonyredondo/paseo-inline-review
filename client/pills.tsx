@@ -8,7 +8,6 @@ import {
   type PluginChatFooterItemProps,
   type PluginClientContext,
   type PluginComposerPillItemProps,
-  type PluginComposerPillPopoverProps,
   type PluginWorkspaceRowBadgeItemProps,
 } from "@getpaseo/plugin/client";
 import { ComposerPill, Icon, useToast, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
@@ -19,7 +18,7 @@ import type { WideFrameLease } from "./host-cards";
 import { retainTurnIndex, turnFinalScopeKey } from "./turn-final-store";
 import { pendingCount, registerReviewSync, subscribeReviewSync } from "./review-sync";
 import { messages, useReviewTranslation } from "./translations";
-import { openReview, useReviewComments, useReviewSender } from "./use-review";
+import { openReview, usePendingCount, useReviewSender } from "./use-review";
 import { usePreferences } from "./preferences";
 import { hasTouchInput } from "./web";
 
@@ -34,10 +33,10 @@ function useOpenReview(workspaceId: string, agentId: string) {
 }
 
 function ReviewPill({ agentId, workspaceId, layout }: PluginComposerPillItemProps) {
-  const { pending } = useReviewComments(agentId);
+  const count = usePendingCount(agentId);
   const open = useOpenReview(workspaceId, agentId);
   const t = useReviewTranslation();
-  const label = pending.length ? `${t("review")} (${pending.length})` : t("review");
+  const label = count ? `${t("review")} (${count})` : t("review");
   return (
     <ComposerPill
       icon="MessageSquareQuote"
@@ -48,42 +47,20 @@ function ReviewPill({ agentId, workspaceId, layout }: PluginComposerPillItemProp
   );
 }
 
-function DeliveryChoices({ agentId, close, theme }: PluginComposerPillPopoverProps) {
-  const { busy, status, send } = useReviewSender(agentId);
-  const disabled = busy || status !== "ready";
-  const t = useReviewTranslation();
-  return (
-    <View style={{ padding: 14, gap: 12, maxWidth: 340 }}>
-      <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base }}>{t("busy")}</Text>
-      {(["queue", "interrupt"] as const).map(behavior => (
-        <Pressable key={behavior} accessibilityRole="button" disabled={disabled}
-          style={{ minHeight: 40, justifyContent: "center", opacity: disabled ? 0.5 : 1 }}
-          onPress={async () => { if (await send("", behavior)) close(); }}>
-          <Text style={{ color: behavior === "queue" ? readableInk(theme.colors.accent, theme.colors.surface1) : theme.colors.statusDanger }}>
-            {t(behavior)}
-          </Text>
-        </Pressable>
-      ))}
-    </View>
-  );
-}
-
-function SendPill({ agentId, openPopover }: PluginComposerPillItemProps) {
-  const { pending } = useReviewComments(agentId);
+function SendPill({ agentId }: PluginComposerPillItemProps) {
+  const count = usePendingCount(agentId);
   const { busy, running, status, send } = useReviewSender(agentId);
   const { showSend } = usePreferences();
   const t = useReviewTranslation();
-  if (!showSend || !pending.length) return null;
+  if (!showSend || !count) return null;
+  const label = t(running ? "queue" : "sendReview");
   return (
     <ComposerPill
       icon="Send"
-      label={t("sendReview")}
-      title={`${t("sendReview")} · ${t("pendingCount", { count: pending.length })}`}
+      label={label}
+      title={`${label} · ${t("pendingCount", { count })}`}
       disabled={busy || status !== "ready"}
-      onPress={() => {
-        if (running) openPopover(DeliveryChoices);
-        else void send();
-      }}
+      onPress={() => void send()}
     />
   );
 }
@@ -91,7 +68,7 @@ function SendPill({ agentId, openPopover }: PluginComposerPillItemProps) {
 function Footer({ agentId, theme, layout, host, hostCardLease }: PluginChatFooterItemProps & { hostCardLease: WideFrameLease }) {
   const { showFooter } = usePreferences();
   const workspaceId = useAgent(agentId, agent => agent.workspaceId);
-  const { pending } = useReviewComments(agentId);
+  const count = usePendingCount(agentId);
   // The first user upload can precede every assistant row. Anchor to this
   // chat even when the pending-review action is hidden. Reply rows share
   // the same timeline index and owner registry as the footer.
@@ -106,8 +83,8 @@ function Footer({ agentId, theme, layout, host, hostCardLease }: PluginChatFoote
       <View ref={anchor} style={{ display: "none" }} />
       <HostCardController {...{ agentId, theme, layout, host, hostCardLease }} anchorRef={anchor} />
     </>}
-    {showFooter && workspaceId && pending.length > 0
-      ? <FooterButton {...{ workspaceId, agentId, theme }} count={pending.length} />
+    {showFooter && workspaceId && count > 0
+      ? <FooterButton {...{ workspaceId, agentId, theme, count }} />
       : null}
   </>;
 }

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import type { Stats } from "node:fs";
-import { mkdtemp, open, readFile, rm, stat } from "node:fs/promises";
+import { type FileHandle, mkdtemp, open, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -39,28 +39,58 @@ type QueueItem = {
   resolve(result: ImagePreviewResult): void;
 };
 
-const SUPPORTED_SIGNATURE_BYTES = 12;
+const IMAGE_HEADER_BYTES = 64;
 const MAX_SOURCE_BYTES = 100 * 1024 * 1024;
 const execFileAsync = promisify(execFile);
 
-function versionOf(stats: Stats): string {
+export function versionOf(stats: Stats): string {
   return [stats.dev, stats.ino, stats.size, stats.mtimeMs, stats.ctimeMs].join(":");
 }
 
-function supportedImageSignature(header: Buffer): boolean {
-  if (header.length >= 8 && header[0] === 0x89 && header.subarray(1, 4).toString("ascii") === "PNG") return true;
-  if (header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) return true;
-  const gif = header.subarray(0, 6).toString("ascii");
-  if (gif === "GIF87a" || gif === "GIF89a") return true;
-  return header.length >= 12 && header.subarray(0, 4).toString("ascii") === "RIFF" && header.subarray(8, 12).toString("ascii") === "WEBP";
+// Paseo can store an attachment as a hash with a .bin suffix. Use the same
+// bounded signature check for file metadata, thumbnails and full images.
+export function imageMimeType(header: Buffer): string | null {
+  if (header.length >= 8 && header.readUInt32BE(0) === 0x89504e47 && header.readUInt32BE(4) === 0x0d0a1a0a) return "image/png";
+  if (header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) return "image/jpeg";
+  const gif = header.toString("latin1", 0, 6);
+  if (gif === "GIF87a" || gif === "GIF89a") return "image/gif";
+  if (header.toString("latin1", 0, 4) === "RIFF" && header.toString("latin1", 8, 12) === "WEBP") return "image/webp";
+  if (header.length >= 8 && (header.readUInt32BE(0) === 0x49492a00 || header.readUInt32BE(0) === 0x4d4d002a)) {
+    return "image/tiff";
+  }
+  if (header.length >= 18 && header.toString("latin1", 0, 2) === "BM" &&
+    [12, 40, 52, 56, 64, 108, 124].includes(header.readUInt32LE(14))) return "image/bmp";
+
+  // HEIF and MP4 both use an ftyp box. Only accept an image brand, and
+  // never interpret the minor version or the next box as a compatible brand.
+  if (header.length < 16 || header.toString("latin1", 4, 8) !== "ftyp") return null;
+  const end = header.readUInt32BE(0);
+  if (end < 16 || end % 4 || end > Math.min(header.length, IMAGE_HEADER_BYTES)) return null;
+  for (let offset = 8; offset < end; offset += 4) {
+    if (offset === 12) continue;
+    const brand = header.toString("latin1", offset, offset + 4);
+    if (brand === "avif" || brand === "avis") return "image/avif";
+    if (brand === "heic" || brand === "heix") return "image/heic";
+    if (offset === 8 && brand !== "mif1" && brand !== "msf1") return null;
+  }
+  return null;
+}
+
+export async function readImageMimeType(handle: FileHandle): Promise<string | null> {
+  const header = Buffer.alloc(IMAGE_HEADER_BYTES);
+  let length = 0;
+  while (length < header.length) {
+    const { bytesRead } = await handle.read(header, length, header.length - length, length);
+    if (!bytesRead) break;
+    length += bytesRead;
+  }
+  return imageMimeType(header.subarray(0, length));
 }
 
 async function hasSupportedSignature(path: string): Promise<boolean> {
   const handle = await open(path, "r");
   try {
-    const buffer = Buffer.alloc(SUPPORTED_SIGNATURE_BYTES);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    return supportedImageSignature(buffer.subarray(0, bytesRead));
+    return !!(await readImageMimeType(handle));
   } finally {
     await handle.close();
   }

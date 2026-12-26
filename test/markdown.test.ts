@@ -856,6 +856,35 @@ test("images and links preserve whole destinations, optional titles and escaped 
   assert.ok(!parseInline("![A](file:///Blue(1)").some(token => token.type === "image"));
 });
 
+test("Paseo assistant image outputs keep escaped closing parentheses and literal filename spaces", () => {
+  assert.deepEqual(parseInline("![Image](file:///photos/Screen%20(2\\).png)"),
+    [{ type: "image", alt: "Image", url: "file:///photos/Screen%20(2).png" }]);
+  assert.deepEqual(parseInline("![Image](photos/Screen (2\\).png)"),
+    [{ type: "image", alt: "Image", url: "photos/Screen (2).png" }]);
+  assert.deepEqual(parseInline("![Image](photos/Phone screen.jpg)"),
+    [{ type: "image", alt: "Image", url: "photos/Phone screen.jpg" }]);
+  assert.deepEqual(parseInline("![Image](file:///photos/Screen%20(2\\).png)![B](/two.png)").map(token =>
+    token.type === "image" ? token.url : null), ["file:///photos/Screen%20(2).png", "/two.png"]);
+});
+
+test("extensionless provider filenames can contain spaces and escaped closing parentheses", () => {
+  for (const [source, expected] of [
+    ["Fotos/Lago azul", "Fotos/Lago azul"],
+    ["Imagen(2\\)", "Imagen(2)"],
+    ["file:///tmp/Imagen%20(2\\)", "file:///tmp/Imagen%20(2)"],
+    ["Fotos/Atardecer #2.png", "Fotos/Atardecer %232.png"],
+  ]) {
+    const [image] = parseInline("![Image](" + source + ")");
+    assert.deepEqual(image, { type: "image", alt: "Image", url: expected });
+  }
+  for (const path of ["file:///tmp/partial(2", "file:///tmp/partial(2.png", "https://example.org/a b.png",
+    "data:image/png;base64,abc def", "foo/.env secret", "javascript:image here"]) {
+    assert.ok(!parseInline("![Image](" + path + ")").some(token => token.type === "image"), path);
+  }
+  assert.deepEqual(parseInline('![Image](photo "Title")'), [{ type: "image", alt: "Image", url: "photo" }]);
+  assert.deepEqual(parseInline("![Image](photo (Title))"), [{ type: "image", alt: "Image", url: "photo" }]);
+});
+
 test("captions can contain brackets and whitespace around destinations does not hide a photo", () => {
   const expected = { type: "image", alt: "Build [iOS]", url: "/one.jpg" };
   for (const title of ["", " 'First'", ' "First"', " (First)"]) {

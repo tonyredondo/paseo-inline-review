@@ -9,6 +9,11 @@ export function createCommentDeltaAdapter(
   const acknowledged = new Map<string, Map<string, ReviewComment>>();
   const acknowledgedDeletes = new Map<string, Set<string>>();
 
+  function forget(agentId: string) {
+    acknowledged.delete(agentId);
+    acknowledgedDeletes.delete(agentId);
+  }
+
   function seed(agentId: string, comments: ReviewComment[], deleted: string[] = []): void {
     const versions = acknowledged.get(agentId) ?? new Map<string, ReviewComment>();
     const tombstones = acknowledgedDeletes.get(agentId) ?? new Set<string>();
@@ -36,5 +41,5 @@ export function createCommentDeltaAdapter(
     seed(snapshot.agentId, upserts, deleted);
   }
 
-  return { seed, save };
+  return { seed, save, forget };
 }

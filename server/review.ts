@@ -22,88 +22,108 @@ import {
   type CommentChange,
   type ReviewComment,
 } from "../shared/review.ts";
-import { imagePreviewService } from "./image-preview.ts";
+import { imageMimeType, imagePreviewService, readImageMimeType, versionOf as fileVersion } from "./image-preview.ts";
+import { appendExpired, clearExpiredCache, readExpired } from "./expired-comments.ts";
 
 type StoredAgents = Record<string, ReviewComment[]>;
-/** Per-agent deleted-comment ids: deletions must beat stale copies on other devices. */
 type Tombstones = Record<string, string[]>;
-
+type Store = { agents: StoredAgents; deleted: Tombstones; expired: Record<string, number> };
+const RETENTION_MS = 30 * 86_400_000;
 const dataPath = path.join(
   process.env.PASEO_HOME ?? path.join(os.homedir(), ".paseo"),
   "plugin-data",
   "inline-review",
   "comments.json",
 );
+const expiryDirectory = path.join(path.dirname(dataPath), "expired");
 
-type Store = { agents: StoredAgents; deleted: Tombstones };
 let cache: Store | null = null;
 let loadPromise: Promise<Store> | null = null;
 let writeChain: Promise<void> = Promise.resolve();
 const syncEpoch = randomUUID();
 const agentRevisions = new Map<string, number>();
+const pendingCounts = new Map<string, number>();
+let nextExpiry = Infinity;
+let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+let sweeping: Promise<void> | undefined;
+let disposed = false;
 
 function validateComments(agentId: string, comments: unknown[]): ReviewComment[] {
   return comments.map(value => {
     const comment = reviewCommentSchema.parse(value);
     if (comment.agentId !== agentId) throw new Error("Review comments must belong to the requested agent.");
+    if (comment.status === "pending") delete comment.sentAtMs;
     return comment;
   });
 }
 
-async function load(): Promise<Store> {
-  if (cache) return cache;
-  if (loadPromise) return loadPromise;
-  loadPromise = (async () => {
-    try {
-      const parsed = JSON.parse(await readFile(dataPath, "utf8")) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("comment store root must be an object");
-      }
-      const record = parsed as { agents?: unknown; deleted?: unknown };
-      const agents: StoredAgents = Object.create(null);
-      const deleted: Tombstones = Object.create(null);
-      if (record.agents !== undefined) {
-        if (!record.agents || typeof record.agents !== "object" || Array.isArray(record.agents)) {
-          throw new Error("comment store agents must be an object");
-        }
-        for (const [agentId, value] of Object.entries(record.agents)) {
-          if (!Array.isArray(value)) throw new Error(`comments for ${agentId} must be an array`);
-          agents[agentId] = validateComments(agentId, value);
-        }
-      }
-      if (record.deleted !== undefined) {
-        if (!record.deleted || typeof record.deleted !== "object" || Array.isArray(record.deleted)) {
-          throw new Error("comment store tombstones must be an object");
-        }
-        for (const [agentId, value] of Object.entries(record.deleted)) {
-          if (!Array.isArray(value) || value.some((id) => typeof id !== "string")) {
-            throw new Error(`tombstones for ${agentId} must be a string array`);
-          }
-          deleted[agentId] = value;
-        }
-      }
-      cache = { agents, deleted };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        cache = { agents: Object.create(null), deleted: Object.create(null) };
-      } else {
-        throw new Error(`Could not load inline-review comments from ${dataPath}`, { cause: error });
+function record(value: unknown, name: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`comment store ${name} must be an object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+async function readStore(): Promise<Store> {
+  const store: Store = { agents: Object.create(null), deleted: Object.create(null), expired: Object.create(null) };
+  let text: string;
+  try {
+    text = await readFile(dataPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return store;
+    throw error;
+  }
+  const { agents = {}, deleted = {}, expired = {} } = record(JSON.parse(text), "root");
+  const now = Date.now();
+  let backfilled = false;
+  for (const [agentId, value] of Object.entries(record(agents, "agents"))) {
+    if (!Array.isArray(value)) throw new Error(`comments for ${agentId} must be an array`);
+    const comments = validateComments(agentId, value);
+    store.agents[agentId] = comments;
+    for (const comment of comments) {
+      // Old format only knew creation and edit dates. Persist the first observation
+      // before exposing it, so a restart never restarts the grace period.
+      if (comment.status === "sent" && comment.sentAtMs === undefined) {
+        comment.sentAtMs = now;
+        backfilled = true;
       }
     }
-    return cache;
-  })();
-  try {
-    return await loadPromise;
-  } finally {
-    loadPromise = null;
   }
+  for (const [agentId, value] of Object.entries(record(deleted, "tombstones"))) {
+    if (!Array.isArray(value) || value.some(id => typeof id !== "string")) {
+      throw new Error(`tombstones for ${agentId} must be a string array`);
+    }
+    store.deleted[agentId] = value;
+  }
+  for (const [agentId, length] of Object.entries(record(expired, "expired"))) {
+    if (typeof length !== "number" || !Number.isSafeInteger(length) || length <= 0) {
+      throw new Error("Invalid expired comment index length");
+    }
+    store.expired[agentId] = length;
+  }
+  const changed = new Set<string>();
+  const deadline = await prune(store, now, changed);
+  if (backfilled || changed.size) await persist(store);
+  for (const [agentId, comments] of Object.entries(store.agents)) updateCount(agentId, comments);
+  scheduleExpiry(deadline);
+  return store;
+}
+
+async function load(): Promise<Store> {
+  if (cache) return cache;
+  return loadPromise ??= readStore()
+    .then(store => cache = store)
+    .catch(error => {
+      throw new Error(`Could not load inline-review comments from ${dataPath}`, { cause: error });
+    })
+    .finally(() => { loadPromise = null; });
 }
 
 async function persist(store: Store): Promise<void> {
   await mkdir(path.dirname(dataPath), { recursive: true });
   const tmp = `${dataPath}.${randomUUID()}.tmp`;
   try {
-    await writeFile(tmp, JSON.stringify(store, null, 2));
+    await writeFile(tmp, JSON.stringify(store));
     await rename(tmp, dataPath);
   } catch (error) {
     await unlink(tmp).catch(() => {});
@@ -114,25 +134,25 @@ async function persist(store: Store): Promise<void> {
 type Subscriber = Pick<PluginSubscriptionContext<CommentChange>, "push" | "signal">;
 const subscribers = new Set<Subscriber>();
 
-function pendingCount(comments: ReviewComment[]): number {
-  return comments.reduce((total, comment) => total + Number(comment.status === "pending"), 0);
+function updateCount(agentId: string, comments: ReviewComment[]) {
+  const count = comments.reduce((total, comment) => total + Number(comment.status === "pending"), 0);
+  if (count) pendingCounts.set(agentId, count);
+  else pendingCounts.delete(agentId);
 }
 
-function pendingSnapshot(store: Store) {
-  return Object.entries(store.agents)
-    .map(([agentId, comments]) => ({ agentId, count: pendingCount(comments) }))
-    .filter(({ count }) => count > 0);
+function pendingSnapshot() {
+  return Array.from(pendingCounts, ([agentId, count]) => ({ agentId, count }));
 }
 
 export async function subscribeComments(_input: unknown, context: Subscriber) {
-  await load();
-  // Read the latest committed store and subscribe in one synchronous step.
-  const pending = pendingSnapshot(cache!);
   const release = () => { subscribers.delete(context); };
-  if (context.signal.aborted) return release;
+  if (disposed || context.signal.aborted) return release;
+  await currentStore();
+  // Read the latest committed store and subscribe in one synchronous step.
+  if (disposed || context.signal.aborted) return release;
   subscribers.add(context);
   try {
-    await context.push({ type: "snapshot", pending });
+    await context.push({ type: "snapshot", pending: pendingSnapshot() });
     return release;
   } catch (error) {
     release();
@@ -140,11 +160,11 @@ export async function subscribeComments(_input: unknown, context: Subscriber) {
   }
 }
 
-function publishChange(agentId: string, comments: ReviewComment[]): void {
-  const count = pendingCount(comments);
+function publishChange(agentId: string): void {
+  const count = pendingCounts.get(agentId) ?? 0;
   for (const subscriber of subscribers) {
-    if (subscriber.signal.aborted) continue;
-    void notify(subscriber, { type: "changed", agentId, count });
+    if (subscriber.signal.aborted) subscribers.delete(subscriber);
+    else void notify(subscriber, { type: "changed", agentId, count });
   }
 }
 
@@ -158,96 +178,206 @@ async function notify(subscriber: Subscriber, change: CommentChange): Promise<vo
 }
 
 export async function getAgentComments(agentId: string): Promise<ReviewComment[]> {
-  return (await load()).agents[agentId] ?? [];
+  return (await currentStore()).agents[agentId] ?? [];
 }
 
-// Serialize the entire read/merge/write transaction. A failed replacement leaves
-// both the previous cache and the revision visible to readers and retries.
-function setAgentComments(agentId: string, comments: ReviewComment[], deleted: string[] = []) {
-  const operation = writeChain.then(() => commitAgentComments(agentId, comments, deleted));
+function copy<T>(record: Record<string, T>): Record<string, T> {
+  return Object.assign(Object.create(null), record);
+}
+
+// Only the first read and an actual deadline scan unrelated conversations.
+// Keep just the ID and last revision so a stale receipt cannot restore its text.
+async function prune(store: Store, now: number, changed: Set<string>) {
+  let next = Infinity;
+  const batches: { agentId: string; rows: [string, number][] }[] = [];
+  for (const [agentId, comments] of Object.entries(store.agents)) {
+    const rows: [string, number][] = [];
+    const remaining = comments.filter(comment => {
+      if (comment.status !== "sent" || comment.sentAtMs === undefined) return true;
+      const deadline = comment.sentAtMs + RETENTION_MS;
+      if (deadline > now) {
+        next = Math.min(next, deadline);
+        return true;
+      }
+      rows.push([comment.id, comment.revision]);
+      return false;
+    });
+    if (!rows.length) continue;
+    if (remaining.length) store.agents[agentId] = remaining;
+    else delete store.agents[agentId];
+    batches.push({ agentId, rows });
+    changed.add(agentId);
+  }
+  // Many legacy conversations share their first deadline. Bound open files
+  // and drain every in-flight append before the next write is allowed to retry.
+  const width = 8;
+  for (let i = 0; i < batches.length; i += width) {
+    const results = await Promise.allSettled(batches.slice(i, i + width).map(async ({ agentId, rows }) => {
+      const offset = store.expired[agentId] ?? 0;
+      store.expired[agentId] = await appendExpired(expiryDirectory, agentId, offset, rows);
+    }));
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+  }
+  return next;
+}
+
+type Mutation = { agentId: string; comments: ReviewComment[]; deleted: string[] };
+
+async function merge(store: Store, input: Mutation, now: number) {
+  const { agentId, comments, deleted } = input;
+  const previous = store.agents[agentId] ?? [];
+  const tombstones = new Set(store.deleted[agentId]);
+  let changed = false;
+  for (const id of deleted) {
+    if (tombstones.has(id)) continue;
+    tombstones.add(id);
+    changed = true;
+  }
+  const merged = new Map(previous.map(comment => [comment.id, comment]));
+  let expired: ReadonlyMap<string, number> | undefined;
+  let next = Infinity;
+  for (const comment of validateComments(agentId, comments)) {
+    if (tombstones.has(comment.id)) continue;
+    const existing = merged.get(comment.id);
+    if (existing && compareReviewCommentVersions(comment, existing) <= 0) continue;
+    if (!existing && store.expired[agentId]) {
+      // Unlike explicit deletion, expiry must not erase a newer offline edit.
+      expired ??= await readExpired(expiryDirectory, agentId, store.expired[agentId]);
+      if (comment.revision <= (expired.get(comment.id) ?? -1)) continue;
+    }
+    if (comment.status === "sent") {
+      // Older clients have no receipt time. Replaying a receipt must not renew it.
+      comment.sentAtMs = Math.min(now, comment.sentAtMs ?? existing?.sentAtMs ?? now);
+      next = Math.min(next, comment.sentAtMs + RETENTION_MS);
+    }
+    merged.set(comment.id, comment);
+    changed = true;
+  }
+  if (!changed) return;
+  if (deleted.length) store.deleted[agentId] = [...tombstones];
+  const alive = [...merged.values()].filter(comment => !tombstones.has(comment.id));
+  if (alive.length) store.agents[agentId] = alive.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  else delete store.agents[agentId];
+  return next;
+}
+
+// Expiry shares the read/merge/rename transaction with saves. Never publish or
+// advance the visible revision until the replacement succeeds.
+async function commit(input?: Mutation) {
+  const current = await load();
+  const now = Date.now();
+  const store: Store = {
+    agents: copy(current.agents), deleted: copy(current.deleted), expired: copy(current.expired),
+  };
+  const changed = new Set<string>();
+  let deadline = nextExpiry;
+  if (input) {
+    const next = await merge(store, input, now);
+    if (next !== undefined) {
+      changed.add(input.agentId);
+      deadline = Math.min(deadline, next);
+    }
+  }
+  if (deadline <= now) deadline = await prune(store, now, changed);
+  if (changed.size) {
+    await persist(store);
+    cache = store;
+    for (const agentId of changed) {
+      agentRevisions.set(agentId, agentRevision(agentId, current) + 1);
+      updateCount(agentId, store.agents[agentId] ?? []);
+    }
+    for (const agentId of changed) publishChange(agentId);
+  }
+  scheduleExpiry(deadline);
+}
+
+function enqueue(input?: Mutation) {
+  const operation = writeChain.then(() => commit(input));
   writeChain = operation.catch(() => {});
   return operation;
 }
 
-async function commitAgentComments(agentId: string, comments: ReviewComment[], deleted: string[]) {
-  const validated = validateComments(agentId, comments);
-  const current = await load();
-  const store: Store = {
-    agents: Object.assign(Object.create(null), current.agents),
-    deleted: Object.assign(Object.create(null), current.deleted),
-  };
-  const before = JSON.stringify({
-    comments: store.agents[agentId] ?? [],
-    deleted: store.deleted[agentId] ?? [],
-  });
-  // A stale device re-sending a deleted comment must not resurrect it: the
-  // tombstone wins over any comment body.
-  const tombstones = new Set(store.deleted[agentId] ?? []);
-  for (const id of deleted) tombstones.add(id);
-  // An offline client can replay any deleted ID, including those in a large clear.
-  store.deleted[agentId] = [...tombstones];
-  // Merge instead of replace: a stale device that failed to hydrate would
-  // otherwise push an empty list and wipe comments another device still has.
-  // Deletions are always explicit through tombstones, never implicit by
-  // omitting a comment from the incoming list.
-  const merged = new Map((store.agents[agentId] ?? []).map((comment) => [comment.id, comment]));
-  for (const comment of validated) {
-    const existing = merged.get(comment.id);
-    if (!existing || compareReviewCommentVersions(comment, existing) >= 0) {
-      merged.set(comment.id, comment);
-    }
-  }
-  const alive = [...merged.values()].filter((comment) => !tombstones.has(comment.id));
-  if (alive.length === 0) {
-    delete store.agents[agentId];
-  } else {
-    store.agents[agentId] = alive.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  }
-  const after = JSON.stringify({
-    comments: store.agents[agentId] ?? [],
-    deleted: store.deleted[agentId] ?? [],
-  });
-  if (before === after) return;
-  await persist(store);
-  cache = store;
-  agentRevisions.set(agentId, agentRevision(agentId, current) + 1);
-  publishChange(agentId, alive);
+function sweep() {
+  return sweeping ??= enqueue().finally(() => { sweeping = undefined; });
+}
+
+async function currentStore(): Promise<Store> {
+  await load();
+  if (nextExpiry <= Date.now()) await sweep();
+  return cache!;
+}
+
+function scheduleExpiry(deadline: number, retry = false) {
+  if (disposed || (deadline === nextExpiry && expiryTimer !== undefined)) return;
+  nextExpiry = deadline;
+  if (expiryTimer !== undefined) clearTimeout(expiryTimer);
+  expiryTimer = undefined;
+  if (!Number.isFinite(deadline)) return;
+  // A full 30-day delay overflows Node's timer. Recheck the absolute deadline
+  // on waking, including when a sleeping computer resumes with a live chat.
+  const delay = retry ? 60_000 : Math.min(2_147_483_647, Math.max(0, deadline - Date.now()));
+  expiryTimer = setTimeout(() => {
+    expiryTimer = undefined;
+    void sweep().catch(() => {
+      console.error("inline-review: could not persist expired comments, retrying");
+      scheduleExpiry(nextExpiry, true);
+    });
+  }, delay);
+  expiryTimer.unref?.();
+}
+
+export async function disposeComments() {
+  disposed = true;
+  if (expiryTimer !== undefined) clearTimeout(expiryTimer);
+  subscribers.clear();
+  // A first read can also be persisting a grace period or retiring old rows.
+  await Promise.allSettled([loadPromise, writeChain]);
+  clearExpiredCache();
+}
+
+async function deletedIds(store: Store, agentId: string) {
+  const deleted = store.deleted[agentId] ?? [];
+  const length = store.expired[agentId];
+  if (!length) return deleted;
+  const expired = await readExpired(expiryDirectory, agentId, length);
+  const ids = new Set(deleted);
+  for (const id of expired.keys()) ids.add(id);
+  for (const comment of store.agents[agentId] ?? []) ids.delete(comment.id);
+  return [...ids];
 }
 
 export async function loadComments(
   input: RpcInput<typeof loadCommentsRpc>,
 ): Promise<{ comments: ReviewComment[]; deleted: string[] }> {
-  const store = await load();
-  return { comments: store.agents[input.agentId] ?? [], deleted: store.deleted[input.agentId] ?? [] };
+  const store = await currentStore();
+  return { comments: store.agents[input.agentId] ?? [], deleted: await deletedIds(store, input.agentId) };
 }
 
 export async function saveComments(
   input: RpcInput<typeof saveCommentsRpc>,
 ): Promise<{ ok: boolean }> {
-  await setAgentComments(input.agentId, input.comments, input.deleted ?? []);
+  await enqueue({ agentId: input.agentId, comments: input.comments, deleted: input.deleted ?? [] });
   return { ok: true };
 }
 
 export async function saveCommentDelta(
   input: RpcInput<typeof saveCommentDeltaRpc>,
 ): Promise<{ ok: boolean }> {
-  await setAgentComments(input.agentId, input.upserts, input.deleted);
+  await enqueue({ agentId: input.agentId, comments: input.upserts, deleted: input.deleted });
   return { ok: true };
 }
 
 function agentRevision(agentId: string, store: Store): number {
   const existing = agentRevisions.get(agentId);
   if (existing !== undefined) return existing;
-  const initial = (store.agents[agentId]?.length ?? 0) > 0 || (store.deleted[agentId]?.length ?? 0) > 0 ? 1 : 0;
-  agentRevisions.set(agentId, initial);
-  return initial;
+  return store.agents[agentId]?.length || store.deleted[agentId]?.length || store.expired[agentId] ? 1 : 0;
 }
 
 /** Returns only buckets whose opaque server revision differs from the client. */
 export async function syncComments(
   input: RpcInput<typeof syncCommentsRpc>,
 ): Promise<RpcOutput<typeof syncCommentsRpc>> {
-  await load();
+  await currentStore();
   // Keep the comment data and its revision from the same commit.
   const store = cache!;
   const epochChanged = input.epoch !== syncEpoch;
@@ -258,10 +388,17 @@ export async function syncComments(
       agentId,
       revision,
       comments: store.agents[agentId] ?? [],
-      deleted: store.deleted[agentId] ?? [],
+      deleted: input.omitDeleted ? [] : store.deleted[agentId] ?? [],
     }];
   });
-  return { epoch: syncEpoch, buckets, ...(input.includePending ? { pending: pendingSnapshot(store) } : {}) };
+  const response = { epoch: syncEpoch, buckets, ...(input.includePending ? { pending: pendingSnapshot() } : {}) };
+  if (!input.omitDeleted) {
+    // Capture counts, revisions and data before the first asynchronous read.
+    for (const bucket of buckets) {
+      if (store.expired[bucket.agentId]) bucket.deleted = await deletedIds(store, bucket.agentId);
+    }
+  }
+  return response;
 }
 
 export async function localImagePreview(
@@ -318,47 +455,30 @@ export async function openLocalFile(
 }
 
 function expandHome(filePath: string): string | null {
-  const trimmed = filePath.trim();
-  if (trimmed.startsWith("~/") || trimmed === "~") {
-    return path.join(os.homedir(), trimmed.slice(1));
+  // Markdown whitespace is removed before decoding. A decoded trailing
+  // space is part of the filename, including when downloading the original.
+  if (filePath.startsWith("~/") || filePath === "~") {
+    return path.join(os.homedir(), filePath.slice(1));
   }
-  if (process.platform === "win32" && trimmed.startsWith("~\\")) {
-    return path.join(os.homedir(), trimmed.slice(2));
+  if (process.platform === "win32" && filePath.startsWith("~\\")) {
+    return path.join(os.homedir(), filePath.slice(2));
   }
   // A drive path is relative on POSIX. A single leading slash on Windows
   // would silently select the daemon process's current drive.
-  if (!path.isAbsolute(trimmed)) return null;
-  if (process.platform === "win32" && !/^(?:[A-Za-z]:|[\\/]{2})/.test(trimmed)) return null;
-  return trimmed;
+  if (!path.isAbsolute(filePath)) return null;
+  if (process.platform === "win32" && !/^(?:[A-Za-z]:|[\\/]{2})/.test(filePath)) return null;
+  return filePath;
 }
 
-function imageMimeType(buffer: Buffer): string | null {
-  if (
-    buffer.length >= 8 &&
-    buffer[0] === 0x89 &&
-    buffer.subarray(1, 4).toString("ascii") === "PNG" &&
-    buffer[4] === 0x0d &&
-    buffer[5] === 0x0a &&
-    buffer[6] === 0x1a &&
-    buffer[7] === 0x0a
-  ) return "image/png";
-  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
-    return "image/jpeg";
+async function viewerPreview(path: string, maxBytes: number, stats: Stats) {
+  const preview = await imagePreviewService.request({ path, variant: "viewer", maxBytes });
+  if (preview.ok && preview.fileVersion !== fileVersion(stats)) {
+    return { ok: false, error: "The image changed while it was being read" };
   }
-  if (buffer.length >= 6) {
-    const signature = buffer.subarray(0, 6).toString("ascii");
-    if (signature === "GIF87a" || signature === "GIF89a") return "image/gif";
-  }
-  if (
-    buffer.length >= 12 &&
-    buffer.subarray(0, 4).toString("ascii") === "RIFF" &&
-    buffer.subarray(8, 12).toString("ascii") === "WEBP"
-  ) return "image/webp";
-  return null;
-}
-
-function fileVersion(stats: Stats): string {
-  return [stats.dev, stats.ino, stats.size, stats.mtimeMs, stats.ctimeMs].join(":");
+  return {
+    ok: preview.ok, error: preview.error, size: preview.thumbnailSize ?? stats.size,
+    base64: preview.base64, mimeType: preview.mimeType, fileVersion: preview.fileVersion,
+  };
 }
 
 /** Returns one complete image, or confirms that its cached version is unchanged. */
@@ -382,10 +502,7 @@ async function readLocalImage(absolutePath: string, optimizeImage = false, image
       return { ok: true, fileVersion: initialVersion, unchanged: true };
     }
     if (stats.size > maxBytes) {
-      if (optimizeImage) {
-        const preview = await imagePreviewService.request({ path: absolutePath, variant: "viewer", maxBytes });
-        return { ok: preview.ok, error: preview.error, size: preview.thumbnailSize ?? stats.size, base64: preview.base64, mimeType: preview.mimeType, fileVersion: preview.fileVersion };
-      }
+      if (optimizeImage) return await viewerPreview(absolutePath, maxBytes, stats);
       return { ok: false, error: `Image is larger than the ${maxBytes / (1024 * 1024)} MiB viewer limit`, size: stats.size };
     }
     const buffer = Buffer.alloc(stats.size);
@@ -403,6 +520,11 @@ async function readLocalImage(absolutePath: string, optimizeImage = false, image
     const content = buffer.subarray(0, bytesRead);
     const mimeType = imageMimeType(content);
     if (!mimeType) return { ok: false, error: "Unsupported local image format" };
+    // Even small provider images may need a browser-compatible encoding.
+    // Keep originals available to direct reads and clients on other daemons.
+    if (optimizeImage && process.platform === "darwin" && /^image\/(?:bmp|tiff|heic|avif)$/.test(mimeType)) {
+      return await viewerPreview(absolutePath, maxBytes, stats);
+    }
     return { ok: true, size: stats.size, base64: content.toString("base64"), mimeType, fileVersion: finalVersion };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -428,14 +550,7 @@ async function readLocalFile(absolutePath: string, imageMetadataOnly = false): P
     if (!stats.isFile()) return { ok: false, error: "Path is not a regular file" };
     const size = stats.size;
     if (imageMetadataOnly) {
-      const header = Buffer.alloc(Math.min(size, 32));
-      let bytesRead = 0;
-      while (bytesRead < header.length) {
-        const result = await handle.read(header, bytesRead, header.length - bytesRead, bytesRead);
-        if (result.bytesRead === 0) break;
-        bytesRead += result.bytesRead;
-      }
-      const mimeType = imageMimeType(header.subarray(0, bytesRead));
+      const mimeType = await readImageMimeType(handle);
       if (mimeType) {
         if (fileVersion(await handle.stat()) !== fileVersion(stats)) {
           return { ok: false, error: "The file changed while it was being read" };

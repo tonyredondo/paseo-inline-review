@@ -26,10 +26,10 @@ the full message, copy it or collapse it again.
    Command Center. Edit the comments, reopen a sent comment, or add an
    optional note. The tab preserves the note when you switch away.
 4. **Send** the pending comments and the note, or press Cmd/Ctrl+Shift+Enter
-   in the note field. General feedback comes first. If the agent is busy,
-   the panel queues the review. The quick-send button above the composer
-   sends pending comments without the note and offers an explicit interrupt
-   action when the agent is working.
+   in the note field. General feedback comes first. Quick send above the
+   composer sends pending comments without the note. All three actions
+   use the queue. An idle agent starts immediately and a busy agent finishes
+   its current turn first.
 
 **Insert in composer** appends the review to the existing draft so you can
 edit it before sending. Insertion leaves the comments pending. If you send
@@ -40,8 +40,14 @@ decide, review the updated list and confirm again.
 
 If another device changes or deletes a comment while you edit it, the
 editor keeps your draft. Choose **Save as new** to add it as a separate
-comment or **Cancel** to discard your draft. A queued review counts as
-sent once Paseo accepts it.
+comment or **Cancel** to discard your draft.
+
+**Sent comments stay in the review for 30 days.** The clock starts when
+Paseo accepts the review, including a queued review, or when you mark the
+comments as sent. Older sent comments without a delivery date get 30 days
+from the first time the updated plugin loads them. Pending and reopened
+comments never expire. Sending a reopened comment starts a new 30-day
+period. Cleanup leaves the messages in your chat intact.
 
 The interface follows Paseo’s language (English and Spanish) and font sizes.
 Under **Settings → Plugins → Inline review**, you can hide quick send, show
@@ -99,11 +105,15 @@ stay in the editor while you wait.
 - For missing attachments, the plugin checks the public timeline first.
   For Codex, it can recover an image from the local session on the daemon
   when there is a unique match. Older or ambiguous images may be unavailable.
-- The daemon stores comments, passage snapshots, statuses and deleted IDs in
-  `$PASEO_HOME/plugin-data/inline-review/comments.json`. The default home is
-  `~/.paseo`. If a save fails, the panel shows a warning and retries
-  automatically. Keep the app open until it clears.
-  Comments reach the agent only through a message you send.
+- The daemon stores comments, quoted passages and manual deletions in
+  `$PASEO_HOME/plugin-data/inline-review/comments.json`. The default home
+  is `~/.paseo`. When comments expire, the daemon removes their text and
+  quotes. It keeps only IDs and revision numbers in the adjacent `expired/`
+  directory so an offline device cannot restore an old copy. Back up the
+  whole `inline-review/` directory together.
+- If a save fails, the panel shows a warning and retries automatically.
+  Keep the app open until it clears. Comments reach the agent only through
+  a message you send.
 
 ## Install
 

@@ -12,6 +12,7 @@ import {
   syncCommentsRpc,
 } from "./shared/review";
 import {
+  disposeComments,
   downloadChunk,
   downloadInfo,
   loadComments,
@@ -39,5 +40,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(downloadChunkRpc, downloadChunk);
   server.handle(localImagePreviewRpc, async input => { await userImageService.preparePath(input.path); return localImagePreview(input); });
   server.handle(openLocalFileRpc, async input => { await userImageService.preparePath(input.path); return openLocalFile(input); });
-  return async () => { imagePreviewService.dispose(); await userImageService.dispose(); };
+  return async () => {
+    imagePreviewService.dispose();
+    await Promise.all([disposeComments(), userImageService.dispose()]);
+  };
 }

@@ -4,7 +4,8 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 
-import { classifyLocalFileLink } from "../shared/markdown-parse.ts";
+import { classifyLocalFileLink, type LocalFileTarget } from "../shared/markdown-parse.ts";
+import { openFileTab } from "../client/file-tabs.ts";
 import { buildReadingPlan, projectSections } from "../client/reading-sections.ts";
 import { COMPACT_FILE_TRANSFER_CHUNK_BYTES, COMPACT_IMAGE_VIEWER_MAX_BYTES, DESKTOP_FILE_TRANSFER_CHUNK_BYTES, FILE_TRANSFER_CHUNK_BYTES } from "../shared/review.ts";
 
@@ -453,6 +454,68 @@ function visibleText(tree: unknown): string {
   return visibleText((tree as Element).props.children);
 }
 
+test("extensionless assistant images use the workspace for previews and the expanded viewer", async () => {
+  const hash = "c9".repeat(32);
+  const localFileResolver = (href: string, options?: { image: true }) =>
+    classifyLocalFileLink(href, { workspaceRoot: "/demo", ...options });
+  for (const compact of [false, true]) {
+    const output = render("![Image](./Imagen)![Image](photos/" + hash + ")", { compact, localFileResolver });
+    const gallery = output.elements.find(el => el.type === module.exports.ImageGallery)!;
+    const thumbnails = output.elements.filter(el =>
+      typeof el.type === "function" && el.type.name === "ImagePreview" && el.props.thumbnail);
+    assert.deepEqual(thumbnails.map(el => (el.props.target as { path: string } | null)?.path),
+      ["/demo/Imagen", "/demo/photos/" + hash]);
+    const fixture = new GalleryFixture(compact);
+    try {
+      fixture.props = gallery.props;
+      fixture.render();
+      fixture.press("Next image");
+      fixture.press("Enlarge image");
+      assert.equal(fixture.requests[0].path, "/demo/photos/" + hash);
+      fixture.requests[0].resolve({ ok: true, mimeType: "image/png", base64: "FULL" });
+      await fixture.settle();
+      assert.equal(descendants(fixture.fullTree)[0].props.uri, "data:image/png;base64,FULL");
+    } finally { fixture.dispose(); }
+  }
+});
+
+test("only explicit image sources opt in to extensionless workspace paths", () => {
+  const localFileResolver = (href: string, options?: { image: true }) =>
+    classifyLocalFileLink(href, { workspaceRoot: "/project", ...options });
+  const image = (url: string) => {
+    const output = render("![Image](" + url + ")", { localFileResolver });
+    return output.elements.find(el => typeof el.type === "function" && el.type.name === "ImagePreview")!;
+  };
+  assert.equal((image("images/Blue%20%231").props.target as { path: string }).path, "/project/images/Blue #1");
+  assert.equal((image("file:///tmp/Photo(2)").props.target as { path: string }).path, "/tmp/Photo(2)");
+  for (const url of ["https://example.org/Imagen", "//example.org/Imagen", "data:image/png;base64,ABCD", "blob:local",
+    "ftp://example.org/photo", "user@example.org", "#section", "../private", "img/", "a/%2e%2e/private"]) {
+    assert.equal(image(url).props.target, null, url);
+  }
+  assert.equal(localFileResolver("Imagen"), null);
+  const links = render("[Imagen](Imagen) [![Image](./Imagen)](destination)", { localFileResolver,
+    onLocalFilePress: () => assert.fail("ordinary links should not become file actions") });
+  for (const el of links.elements.filter(el => el.props.accessibilityRole === "link" && el.props.onPress)) {
+    (el.props.onPress as () => void)();
+  }
+});
+
+test("provider image paths retain filename characters that also occur in links", () => {
+  const localFileResolver = (href: string, options?: { image: true }) =>
+    classifyLocalFileLink(href, { workspaceRoot: "/project", ...options });
+  for (const name of ["Imagen#1", "fotos/Imagen#", "x#1.png", "photo 2[3].png", "user@2x.png", "photo.heif", "./captura.móvil"]) {
+    const row = render("![Image](" + name + ")", { localFileResolver });
+    const preview = row.elements.find(el => typeof el.type === "function" && el.type.name === "ImagePreview");
+    assert.equal((preview?.props.target as { path: string } | null)?.path, "/project/" + name.replace(/^\.\//, ""), name);
+  }
+  assert.equal(localFileResolver("photo.png#overview", { image: true })?.path, "/project/photo.png");
+  assert.equal(localFileResolver("user@2x.png"), null);
+  assert.equal(localFileResolver("./captura.móvil"), null);
+  assert.equal(localFileResolver("./.private", { image: true }), null);
+  assert.equal(localFileResolver("other/../private.data", { image: true }), null);
+  assert.equal(localFileResolver("src/app.ts#L3")?.lineStart, 3);
+});
+
 test("user attachment viewers open the selected daemon image without adding another inline gallery", () => {
   hooks.platform.OS = "ios";
   const scope = new HookScope();
@@ -897,6 +960,163 @@ test("returning to a loaded full image and reopening it reuses the cached payloa
   } finally { fixture.dispose(); }
 });
 
+test("an image arriving after its preview failed recovers on the first successful open", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fixture = new GalleryFixture();
+  const scope = new HookScope();
+  try {
+    fixture.props.images = [{ type: "image", alt: "Image", url: "/project/Imagen" }];
+    fixture.render();
+    const preview = descendants(fixture.tree).find(el =>
+      typeof el.type === "function" && el.type.name === "ImagePreview")!;
+    const renderPreview = () => scope.render(preview.type as Component, preview.props);
+    renderPreview();
+    t.mock.timers.tick(80);
+    fixture.requests[0].resolve({ ok: false, error: "ENOENT: not ready" });
+    await fixture.settle();
+    assert.ok(descendants(renderPreview()).some(el => el.props.accessibilityLabel === "Retry image preview"));
+
+    fixture.press("Enlarge image");
+    assert.equal(fixture.requests[1].input.mode, "image");
+    fixture.requests[1].resolve({ ok: true, base64: "FULL", mimeType: "image/png", fileVersion: "v1" });
+    await fixture.settle();
+    fixture.press("Close image viewer");
+    assert.equal(fixture.requests[2]?.input.maxEdge, 640);
+    fixture.requests[2].resolve({ ok: true, base64: "SMALL", mimeType: "image/jpeg", fileVersion: "v1" });
+    await fixture.settle();
+    const image = descendants(renderPreview()).find(el => el.props.source)!;
+    assert.equal((image.props.source as { uri: string }).uri, "data:image/jpeg;base64,SMALL");
+  } finally { scope.dispose(); fixture.dispose(); }
+});
+
+test("retrying a missing full image also recovers its failed preview without reloading healthy thumbnails", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const compact of [false, true]) {
+    const fixture = new GalleryFixture(compact);
+    const scope = new HookScope();
+    try {
+      fixture.press("Enlarge image");
+      const preview = descendants(fixture.tree).find(el =>
+        typeof el.type === "function" && el.type.name === "ImagePreview")!;
+      const renderPreview = () => scope.render(preview.type as Component, preview.props);
+      renderPreview();
+      t.mock.timers.tick(80);
+      const missing = { ok: false, error: "ENOENT: file not found" };
+      fixture.requests[0].resolve(missing);
+      fixture.requests[1].resolve(missing);
+      await fixture.settle();
+      assert.ok(descendants(renderPreview()).some(el => el.props.accessibilityLabel === "Retry image preview"));
+      fixture.press("Retry full image", fixture.fullTree);
+      const retries = fixture.requests.slice(2);
+      const full = retries.find(request => request.input.mode === "image")!;
+      full.resolve({ ok: true, base64: "FULL", mimeType: "image/png", fileVersion: "restored" });
+      await fixture.settle();
+      const thumbnails = fixture.requests.slice(2).filter(request => request.input.maxEdge);
+      assert.equal(thumbnails.length, 1);
+      assert.equal(thumbnails[0].path, full.path);
+      assert.equal(thumbnails[0].input.maxEdge, compact ? 320 : 640);
+      thumbnails[0].resolve({ ok: true, base64: "SMALL", mimeType: "image/png", fileVersion: "restored" });
+      await fixture.settle();
+      const image = descendants(renderPreview()).find(el => el.props.source)!;
+      assert.equal((image.props.source as { uri: string }).uri, "data:image/png;base64,SMALL");
+      (descendants(fixture.fullTree)[0].props.onError as () => void)();
+      fixture.render();
+      fixture.press("Retry full image", fixture.fullTree);
+      assert.equal(fixture.requests.filter(request => request.input.maxEdge).length, 2);
+    } finally { scope.dispose(); fixture.dispose(); }
+  }
+});
+
+test("a missing encoded image can use a literal percent filename in the same folder", async () => {
+  for (const [source, decoded, literal] of [["Img%23", "Img#", "Img%23"], ["photo%20", "photo ", "photo%20"]]) {
+    const fixture = new GalleryFixture();
+    try {
+      fixture.props.resolveFile = (href: string, options?: { image: true }) =>
+        classifyLocalFileLink(href, { workspaceRoot: "/project", ...options });
+      fixture.props.images = [{ type: "image", alt: "Image", url: "photos/" + source }];
+      fixture.render();
+      fixture.press("Enlarge image");
+      const first = fixture.requests[0];
+      assert.equal(first.path, "/project/photos/" + decoded);
+      first.resolve({ ok: false, error: "EACCES: denied" });
+      await fixture.settle();
+      assert.equal(fixture.requests.length, 1, "a read error must not select a different file");
+      fixture.press("Retry full image", fixture.fullTree);
+      fixture.requests[1].resolve({ ok: false, error: "ENOENT: missing file" });
+      await fixture.settle();
+      const path = "/project/photos/" + literal;
+      assert.equal(fixture.requests[2]?.path, path);
+      assert.equal(fixture.requests[2].input.mode, undefined, "verify existence before switching the whole gallery");
+      fixture.requests[2].resolve({ size: 12, fileVersion: "v1" });
+      await fixture.settle();
+      assert.equal(fixture.requests[3].path, path);
+      fixture.requests[3].resolve({ ok: true, base64: "LITERAL", mimeType: "image/png" });
+      await fixture.settle();
+      assert.equal(descendants(fixture.fullTree)[0].props.uri, "data:image/png;base64,LITERAL");
+      assert.equal(descendants(fixture.fullTree)[0].props.label, literal);
+      const caption = descendants(fixture.tree).find(el => typeof el.type === "function" && el.type.name === "ImageCaption")!;
+      assert.equal(visibleText((caption.type as Component)(caption.props)), literal);
+      const preview = descendants(fixture.tree).find(el => typeof el.type === "function" && el.type.name === "ImagePreview")!;
+      assert.equal((preview.props.target as { path: string }).path, path);
+    } finally { fixture.dispose(); }
+  }
+});
+
+test("a missing encoded image and its late fallback stay on their original host", async () => {
+  const fixture = new GalleryFixture();
+  try {
+    fixture.props.resolveFile = (href: string, options?: { image: true }) =>
+      classifyLocalFileLink(href, { workspaceRoot: "/project", ...options });
+    fixture.props.images = [{ type: "image", alt: "Lake", url: "photos/Img%23" }];
+    fixture.render();
+    fixture.press("Enlarge image");
+    const missing = { ok: false, error: "ENOENT: missing file" };
+    fixture.requests[0].resolve(missing);
+    await fixture.settle();
+    const firstHost = fixture.requests[1];
+    assert.equal(firstHost.path, "/project/photos/Img%23");
+
+    const load = hooks.rpc("openLocalFile");
+    const otherHost = (input: Record<string, unknown>) => load(input);
+    hooks.rpc = () => otherHost;
+    fixture.render();
+    assert.deepEqual(fixture.requests.slice(2).map(request => request.path), ["/project/photos/Img#"]);
+    fixture.requests[2].resolve(missing);
+    await fixture.settle();
+    fixture.requests[3].resolve({ size: 12, fileVersion: "v2" });
+    await fixture.settle();
+    fixture.requests[4].resolve({ ok: true, base64: "SECOND", mimeType: "image/png" });
+    await fixture.settle();
+    firstHost.resolve({ size: 12, fileVersion: "v1" });
+    await fixture.settle();
+    assert.equal(fixture.requests.length, 5);
+    assert.equal(fixture.fullKey, "/project/photos/Img%23");
+    assert.equal(descendants(fixture.fullTree)[0].props.uri, "data:image/png;base64,SECOND");
+    assert.equal(descendants(fixture.fullTree)[0].props.label, "Lake");
+  } finally { fixture.dispose(); }
+});
+
+test("a missing encoded image can recover the decoded name if neither filename existed", async () => {
+  const fixture = new GalleryFixture();
+  try {
+    fixture.props.resolveFile = (href: string, options?: { image: true }) =>
+      classifyLocalFileLink(href, { workspaceRoot: "/project", ...options });
+    fixture.props.images = [{ type: "image", alt: "", url: "photos/Lake%201" }];
+    fixture.render();
+    fixture.press("Enlarge image");
+    fixture.requests[0].resolve({ ok: false, error: "ENOENT: not ready" });
+    await fixture.settle();
+    fixture.requests[1].reject(new Error("ENOENT: not ready"));
+    await fixture.settle();
+    fixture.press("Retry full image", fixture.fullTree);
+    assert.equal(fixture.requests[2].path, "/project/photos/Lake 1");
+    fixture.requests[2].resolve({ ok: true, base64: "PRIMARY", mimeType: "image/png" });
+    await fixture.settle();
+    assert.equal(descendants(fixture.fullTree)[0].props.label, "Lake 1");
+    assert.equal(fixture.requests.length, 3);
+  } finally { fixture.dispose(); }
+});
+
 test("the viewer explains missing images without rendering the daemon's filesystem paths", async () => {
   for (const [locale, expected] of [["es", "No se encontró la imagen."], ["en", "Image not found."]]) {
     hooks.locale = locale;
@@ -953,6 +1173,28 @@ test("full-image errors support retry, decode errors, and the existing file-prev
     fixture.press("Open image in file preview", fixture.fullTree);
     assert.deepEqual(fixture.openedFiles, ["/tmp/one.png"]);
     assert.equal(fixture.fullTree, null);
+  } finally { fixture.dispose(); }
+});
+
+test("the image recovery action opens the plugin preview for extensionless workspace files", async () => {
+  const fixture = new GalleryFixture();
+  try {
+    const path = "/project/" + "c2".repeat(32);
+    const tabs: string[] = [];
+    const layout = { open({ panelId }: { panelId: string }) {
+      tabs.push(panelId);
+      return { tabId: "tab", paneId: null };
+    } };
+    fixture.props.images = [{ type: "image", alt: "Image", url: path }];
+    fixture.props.onLocalFilePress = (target: LocalFileTarget) => openFileTab(layout, "a", target, "/project", true);
+    fixture.render();
+    fixture.press("Enlarge image");
+    fixture.requests[0].resolve({ ok: false, error: "ENOENT: not ready" });
+    await fixture.settle();
+    fixture.press("Open image in file preview", fixture.fullTree);
+    assert.equal(fixture.fullTree, null);
+    openFileTab(layout, "a", { path }, "/project", true);
+    assert.deepEqual(tabs, ["file-preview", "paseo/file"], "the same path as an ordinary file still respects native tabs");
   } finally { fixture.dispose(); }
 });
 

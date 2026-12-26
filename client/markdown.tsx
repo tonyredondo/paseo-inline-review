@@ -1,6 +1,6 @@
 import { readableInk, withAlpha } from "./colors";
 import { useReviewTranslation } from "./translations";
-import { extractRefDefs, type Block, type InlineToken, type LocalFileTarget } from "../shared/markdown-parse";
+import { extractRefDefs, type Block, type InlineToken, type LocalFileResolver, type LocalFileTarget } from "../shared/markdown-parse";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Fragment, useMemo, useState, type ReactNode } from "react";
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
@@ -104,8 +104,7 @@ function InlineRun({
   refs?: Map<string, string>;
   /** Native: each word becomes its own selectable Text (word-level selection). */
   selectable?: boolean;
-  /** Classifies a link href as a local file target (null = external). */
-  localFileResolver?: (href: string) => LocalFileTarget | null;
+  localFileResolver?: LocalFileResolver;
   /** Pressed a local file link: (path, lineStart?, lineEnd?). */
   onLocalFilePress?: (target: LocalFileTarget) => void;
 }): ReactNode {
@@ -265,7 +264,7 @@ function DetailsView({
   compact: boolean;
   refs?: Map<string, string>;
   selectable?: boolean;
-  localFileResolver?: (href: string) => LocalFileTarget | null;
+  localFileResolver?: LocalFileResolver;
   onLocalFilePress?: (target: LocalFileTarget) => void;
   onComment?: () => void;
   reviewProps?: MarkdownReviewProps;
@@ -850,7 +849,7 @@ function Cell({
   theme: PluginTheme;
   styles: ReturnType<typeof useStyles>;
   flex: number;
-  localFileResolver?: (href: string) => LocalFileTarget | null;
+  localFileResolver?: LocalFileResolver;
   onLocalFilePress?: (target: LocalFileTarget) => void;
   onPress?: (event?: unknown) => void;
   onComment?: () => void;
@@ -996,8 +995,8 @@ export function MarkdownText({
   onListItemPress?: (itemIndex: number, itemText: string, event?: unknown) => void;
   /** Per-item extras (comment cards) rendered below each list item. */
   listItemExtras?: (itemIndex: number) => ReactNode;
-  /** Classifies a link href as a local file target (null = external). */
-  localFileResolver?: (href: string) => LocalFileTarget | null;
+  /** Only the source of an explicit image can omit the usual file extension. */
+  localFileResolver?: LocalFileResolver;
   /** Pressed a local file link: (path, lineStart?, lineEnd?). */
   onLocalFilePress?: (target: LocalFileTarget) => void;
   /** Stable only for complete history; streaming text is never globally cached. */

@@ -25,7 +25,7 @@ and the 0.22.3 host determine availability.
 | 0.14–0.15 | Agent tools, MCP and lifecycle hooks expanded. Worktree creation became customizable. The app started caching smaller client bundles and preserving plugin state across disconnections. | Review stays a user action. Keep the smaller prebundle and explicitly reconcile state after reconnects. |
 | 0.16 | Subscriptions, binary RPCs, entity references and queries, workspace badges, new workspace items, sidebar views, composer access and form controls arrived. The host changed how plugins read completed turns. | Subscribe once per installation, batch changed comment buckets, transfer original files as bytes, scope badges by host and workspace, and append reviews to drafts. Use whole turns only for terminal reconciliation. |
 | 0.17 | Worktree managers, launch wrappers, session instructions, provider inspection and usage reporting expanded. The host preserved actions and timing on transformed replies. | Keep the agent’s prompt, provider, tools and workspace lifecycle unchanged. Preserve source identity and distinguish the plugin’s complete-response copy action from a fragment. |
-| 0.18 | Plugins gained notifications, tunnels, richer provider events, workspace metadata and queued sends for active turns. | Queue by default. Interrupt only on explicit selection. Review requires neither a tunnel nor a notification permission. |
+| 0.18 | Plugins gained notifications, tunnels, richer provider events, workspace metadata and queued sends for active turns. | Send every review with `activeTurnBehavior: "queue"`. Review requires neither a tunnel nor a notification permission. |
 | 0.19 | Host-specific approval, workspace layout commands, provider icons and lifecycle changes arrived. | Open tabs through `workspaceLayout.open`. Let the host handle placement and closure. Handle a rejected open without losing the clicked link. |
 | 0.20 | Typed panel parameters and identity, pane retargeting, scoped actions, shortcuts, declarative composer pills, chat footers, embedded chat and HTML, navigation and bounded popovers arrived. | Use agent panels, tab revisions, scoped shortcuts, a Command Center action, two composer pills and an optional footer. Keep one review surface per agent. |
 | 0.21 | Host font scales, project icons, sidebar navigation, forward-compatible contributions and host-scoped lifetimes improved. The SDK changed its Zod peer. Notifications and plugin rows can interrupt a named stream without splitting the reply. | Use host typography, the exact peer version, and sequence-based streaming. Preserve repeated text and stop at tool or user boundaries. |
@@ -66,13 +66,24 @@ and the 0.22.3 host determine availability.
   file and only then acknowledges the save and publishes a change. If a
   remote edit or deletion arrives during editing, the draft can be saved
   under a new ID. Concurrent offline writes to the same ID resolve by
-  revision, then timestamp and finally a stable content comparison. Deleted
-  IDs must outlive offline copies, so they can grow with the number of
-  deletions. The existing JSON schema, historical review message parser
-  and full read/write RPCs remain available for stored data and rollback.
-- **Sending.** The panel, keyboard shortcut and quick action share an
-  guard with insertion. A successful send marks only the versions it
-  carried. The receipt preserves their revision and timestamp so a newer
+  revision, then timestamp and finally a stable content comparison.
+  A clean client requests complete live lists for changed conversations
+  with `omitDeleted`. This lets it drop missing comments without downloading
+  all past deletions. Older clients still receive deletion IDs. Closing the
+  last view releases sent comments once outstanding saves finish.
+- **Retention.** Expire sent comments 30 days after `sentAtMs`. On the first
+  read, persist a full grace period for older sent comments that lack this
+  field. Reopening clears the date. An anchor move keeps it. The daemon
+  checks the deadline on reads, on writes and with one timer while idle.
+  Keep manual deletions permanent. For expired comments, retain the ID and
+  revision so a later offline edit can still win. Store them per conversation
+  in `expired/` and sync those writes before replacing `comments.json`.
+  The replacement commits byte lengths. Readers ignore uncommitted tails
+  after a failure and retries overwrite them. Keep these files together.
+- **Sending.** The panel, keyboard shortcut and quick action share a guard
+  with insertion. All sends use the queue, even if the agent looked idle
+  when the button appeared. A successful send marks only the versions it
+  carried. The receipt preserves their revision and edit time so a newer
   edit from another device stays pending. Reopening advances the revision.
   Wait for a current read before sending, deleting or replacing comments.
   After focus resolves, request a fresh composer for the same agent and

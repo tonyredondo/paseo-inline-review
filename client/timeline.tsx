@@ -109,7 +109,7 @@ const NO_COMMENTS: ReviewComment[] = [];
 function useMessageComments(agentId: string, data: ReviewItemData, sourceKey: string, gallery?: TimelineGallery) {
   const owner = gallery?.owner.id === data.messageId;
   const subscribeToSource = useCallback(
-    (listener: () => void) => owner ? subscribeComments(listener)
+    (listener: () => void) => owner ? subscribeComments(agentId, listener)
       : subscribeCommentsForSource(agentId, data.messageId, sourceKey, listener),
     [agentId, data.messageId, sourceKey, owner],
   );
@@ -420,7 +420,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
       onCodeLinePress={openCodeLineEditor}
       codeBlockExtras={codeExtras}
       annotatedCodeLines={annotatedCodeLines}
-      localFileResolver={(url) => classifyLocalFileLink(url, { workspaceRoot })}
+      localFileResolver={(url, options) => classifyLocalFileLink(url, { workspaceRoot, ...options })}
       onLocalFilePress={onLocalFilePress}
       onListItemPress={(itemIndex, itemText, event) =>
         onCommentPress({ paragraphIndex: index, paragraphText: itemText, itemIndex }, event)}

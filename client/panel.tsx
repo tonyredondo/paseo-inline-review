@@ -16,7 +16,7 @@ import {
   shortenQuote,
   type ReviewComment,
 } from "../shared/review";
-import { classifyLocalFileLink, type LocalFileTarget } from "../shared/markdown-parse";
+import { classifyLocalFileLink, type LocalFileResolver, type LocalFileTarget } from "../shared/markdown-parse";
 import {
   clearAgent,
   hasSaveError,
@@ -123,9 +123,8 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
     // validate the directory, including homes resolved by the daemon.
     return normalized.slice(0, normalized.lastIndexOf("/") + 1);
   }, [target.path]);
-  const resolveMarkdownLink = useCallback(
-    (href: string): LocalFileTarget | null =>
-      classifyLocalFileLink(href, { workspaceRoot: markdownRoot }),
+  const resolveMarkdownLink = useCallback<LocalFileResolver>(
+    (href, options) => classifyLocalFileLink(href, { workspaceRoot: markdownRoot, ...options }),
     [markdownRoot],
   );
   useEffect(() => {
@@ -338,10 +337,7 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
     }
   }, [comments, confirmClear, toast, t]);
   const conflict = editing ? editConflict(editing.original) : false;
-  // Keep the draft in its slot when another device deletes the source.
-  // Moving a focused editor to the end of a long review puts it offscreen.
-  const cards = editing && !comments.some(comment => comment.id === editing.original.id)
-    ? [...comments.slice(0, editing.index), editing.original, ...comments.slice(editing.index)] : comments;
+
   const hasContent = pending.length > 0 || note.trim().length > 0;
   const canSend = hasContent && !busy && !editing && !confirmClear && status === "ready";
   const title = pending.length ? `${t("review")} (${pending.length})` : t("title");
@@ -410,6 +406,101 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
     void persistAgentNow(agentId).then(() => {
       if (marked) toast.show(t("marked"), { variant: "success" });
     }).catch(() => toast.error(t("statusError")));
+  }
+
+  const showCardActions = !editing && !confirmClear;
+
+  function renderCard(comment: ReviewComment, index: number, draft: typeof editing) {
+    return (
+      <View key={comment.id} style={{
+        borderRadius: 10, backgroundColor: colors.surface1, borderColor: colors.border, borderWidth: 1,
+        borderLeftWidth: 3, borderLeftColor: comment.status === "pending" ? colors.accent : colors.border,
+        padding: 12, gap: 8,
+      }}>
+        {draft && conflict
+          ? <Text accessibilityRole="alert" style={muted}>{t("editConflict")}</Text>
+          : <Text style={muted}>{t(comment.status)}</Text>}
+        {comment.codeAnchor ? (
+          <>
+            <Text style={muted}>{t("codeLine", { block: comment.codeAnchor.blockIndex + 1, line: comment.codeAnchor.lineIndex + 1 })}</Text>
+            <Text style={{ ...muted, fontFamily: "monospace" }} numberOfLines={3}>{comment.codeAnchor.lineText}</Text>
+          </>
+        ) : comment.target?.kind === "response" || comment.target?.kind === "image" ? (
+          <Text style={muted}>{targetLabel(comment.target, t)}</Text>
+        ) : (
+          <Text style={{ ...muted, fontStyle: "italic" }} numberOfLines={4}>
+            {comment.target ? targetLabel(comment.target, t) + " · " : ""}
+            {shortenQuote(comment.target && "text" in comment.target ? comment.target.text : comment.paragraphText)}
+          </Text>
+        )}
+        {draft ? (
+          <>
+            <CommentInput
+              value={draft.text}
+              onChangeText={text => setEdit({ ...draft, text })}
+              save={saveEdit}
+              cancel={cancelEdit}
+              style={input}
+            />
+            <View style={row}>
+              <Pressable accessibilityRole="button" accessibilityLabel={t(conflict ? "saveAsNew" : "saveComment")} style={changeAction} hitSlop={6}
+                disabled={stale || !draft.text.trim()} onPress={saveEdit}>
+                <Text style={button}>{t(conflict ? "saveAsNew" : "save")}</Text>
+              </Pressable>
+              <Shortcut action="save-comment" />
+              <Pressable accessibilityRole="button" style={action} hitSlop={6} onPress={cancelEdit}>
+                <Text style={muted}>{t("cancel")}</Text>
+              </Pressable>
+            </View>
+          </>
+        ) : (
+          <>
+            <Text selectable style={{ color: colors.foreground, fontSize: fontSize?.content ?? 14 }}>{comment.text}</Text>
+            {showCardActions && (
+              <View style={row}>
+                <Pressable ref={actionRef(editAction(comment))} accessibilityRole="button" style={action} hitSlop={6}
+                  onPress={() => setEdit({ original: comment, text: comment.text, index })}>
+                  <Text style={button}>{t("edit")}</Text>
+                </Pressable>
+                {comment.status === "sent" ? (
+                  <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale} onPress={() => {
+                    if (readStatus(agentId) !== "ready") return;
+                    returnFocus.current = editAction(comment);
+                    reopenComment(comment);
+                    saveStatus();
+                  }}>
+                    <Text style={button}>{t("reopen")}</Text>
+                  </Pressable>
+                ) : (
+                  <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale}
+                    onPress={() => {
+                      if (readStatus(agentId) !== "ready") return;
+                      returnFocus.current = editAction(comments[index + 1] ?? comments[index - 1]);
+                      removeComment(comment);
+                    }}>
+                    <Text style={danger}>{t("delete")}</Text>
+                  </Pressable>
+                )}
+              </View>
+            )}
+          </>
+        )}
+      </View>
+    );
+  }
+
+  // The host updates the tab on every keystroke. Keep the read-only rows
+  // mounted and render only the editor with the current draft and handlers.
+  const staticCards = useMemo(() => comments.map((comment, index) => renderCard(comment, index, null)),
+    [comments, showCardActions, stale, agentId, t, toast, colors, fontSize, layout.compact, layout.platform]);
+  let cards = staticCards;
+  if (editing) {
+    const index = comments.findIndex(comment => comment.id === editing.original.id);
+    // Keep a remotely deleted draft in its slot until the user decides.
+    const card = renderCard(comments[index] ?? editing.original, index, editing);
+    cards = staticCards.slice();
+    if (index < 0) cards.splice(editing.index, 0, card);
+    else cards[index] = card;
   }
 
   const [noteFocused, setNoteFocused] = useState(false);
@@ -493,82 +584,7 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
             {t("empty")} {t(hasTouchInput(layout) ? "touchHint" : "desktopHint")}
           </Text>
         )}
-        {cards.map((comment, index) => (
-          <View key={comment.id} style={{
-            borderRadius: 10, backgroundColor: colors.surface1, borderColor: colors.border, borderWidth: 1,
-            borderLeftWidth: 3, borderLeftColor: comment.status === "pending" ? colors.accent : colors.border,
-            padding: 12, gap: 8,
-          }}>
-            {conflict && editing?.original.id === comment.id
-              ? <Text accessibilityRole="alert" style={muted}>{t("editConflict")}</Text>
-              : <Text style={muted}>{t(comment.status)}</Text>}
-            {comment.codeAnchor ? (
-              <>
-                <Text style={muted}>{t("codeLine", { block: comment.codeAnchor.blockIndex + 1, line: comment.codeAnchor.lineIndex + 1 })}</Text>
-                <Text style={{ ...muted, fontFamily: "monospace" }} numberOfLines={3}>{comment.codeAnchor.lineText}</Text>
-              </>
-            ) : comment.target?.kind === "response" || comment.target?.kind === "image" ? (
-              <Text style={muted}>{targetLabel(comment.target, t)}</Text>
-            ) : (
-              <Text style={{ ...muted, fontStyle: "italic" }} numberOfLines={4}>
-                {comment.target ? targetLabel(comment.target, t) + " · " : ""}
-                {shortenQuote(comment.target && "text" in comment.target ? comment.target.text : comment.paragraphText)}
-              </Text>
-            )}
-            {editing?.original.id === comment.id ? (
-              <>
-                <CommentInput
-                  value={editing.text}
-                  onChangeText={text => setEdit({ ...editing, text })}
-                  save={saveEdit}
-                  cancel={cancelEdit}
-                  style={input}
-                />
-                <View style={row}>
-                  <Pressable accessibilityRole="button" accessibilityLabel={t(conflict ? "saveAsNew" : "saveComment")} style={changeAction} hitSlop={6}
-                    disabled={stale || !editing.text.trim()} onPress={saveEdit}>
-                    <Text style={button}>{t(conflict ? "saveAsNew" : "save")}</Text>
-                  </Pressable>
-                  <Shortcut action="save-comment" />
-                  <Pressable accessibilityRole="button" style={action} hitSlop={6} onPress={cancelEdit}>
-                    <Text style={muted}>{t("cancel")}</Text>
-                  </Pressable>
-                </View>
-              </>
-            ) : (
-              <>
-                <Text selectable style={{ color: colors.foreground, fontSize: fontSize?.content ?? 14 }}>{comment.text}</Text>
-                {!editing && !confirmClear && (
-                  <View style={row}>
-                    <Pressable ref={actionRef(editAction(comment))} accessibilityRole="button" style={action} hitSlop={6}
-                      onPress={() => setEdit({ original: comment, text: comment.text, index })}>
-                      <Text style={button}>{t("edit")}</Text>
-                    </Pressable>
-                    {comment.status === "sent" ? (
-                      <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale} onPress={() => {
-                        if (readStatus(agentId) !== "ready") return;
-                        returnFocus.current = editAction(comment);
-                        reopenComment(comment);
-                        saveStatus();
-                      }}>
-                        <Text style={button}>{t("reopen")}</Text>
-                      </Pressable>
-                    ) : (
-                      <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale}
-                        onPress={() => {
-                          if (readStatus(agentId) !== "ready") return;
-                          returnFocus.current = editAction(comments[index + 1] ?? comments[index - 1]);
-                          removeComment(comment);
-                        }}>
-                        <Text style={danger}>{t("delete")}</Text>
-                      </Pressable>
-                    )}
-                  </View>
-                )}
-              </>
-            )}
-          </View>
-        ))}
+        {cards}
       </ScrollView>
       {!editing && !confirmClear && (
         <>

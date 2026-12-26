@@ -342,6 +342,11 @@ const destination = /\([ \t]*(<[^>\n]*>|(?:[^\s()<>]|\((?:[^\s()<>]|\([^\s()<>]*
 const linkLabel = /\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]/.source;
 const reference = /\[([^\]\n]*)\]/.source;
 const imageDestination = "(?:" + destination + "|" + reference + ")";
+// Paseo escapes closing parentheses on provider paths but leaves opening
+// parentheses and relative filename spaces literal. Only try this after a
+// normal destination fails. Never span a closing delimiter or the next image.
+const providerImagePath = /\(((?:[^)\n<>"\[\]]|\[[^\[\]()\n]*\])+)\)/.source;
+const imageFileSuffix = /\.(?:avif|bmp|gif|heic|jpe?g|png|tiff?|webp|bin)$/i;
 const partialImage = /\([ \t]*<?data:image\/[^\s)<>]*$/.source;
 const quotedImage = new RegExp("!" + linkLabel + "(?:" + destination + "|" + partialImage + ")", "gi");
 
@@ -360,7 +365,7 @@ const inlinePattern = new RegExp([
   /\*\*(?:[^*]|\*(?!\*))+\*\*|__[^_]+__|~~[^~]+~~|`[^`]+`|\*[^*\n]+\*|_[^_\n]+_|<br\s*\/?>/.source,
   /\[!/.source + linkLabel + imageDestination + "?" + /\]/.source + imageDestination,
   /(!?)/.source + linkLabel + destination,
-  "!" + linkLabel + "(?:" + reference + ")?",
+  "!" + linkLabel + "(?:" + reference + "|" + providerImagePath + ")?",
   /\[[^\]]+\]\[[^\]]*\]|\[\^[^\]\s]+\]|\[[^\]]+\]|<https?:\/\/[^>\s]+>|https?:\/\/[^\s]+|www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:\/[^\s)]*)?|[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/.source,
 ].join("|"), "g");
 
@@ -516,7 +521,7 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
   const tokens: InlineToken[] = [];
   let lastIndex = 0;
   for (const match of masked.matchAll(inlinePattern)) {
-    const [token, linkedAlt, thumbnail, thumbnailRef, target, targetRef, bang, label, url, imageAlt, imageRef] = match;
+    const [token, linkedAlt, thumbnail, thumbnailRef, target, targetRef, bang, label, url, imageAlt, imageRef, providerPath] = match;
     const start = match.index ?? 0;
     if (start > lastIndex) {
       tokens.push({ type: "text", text: masked.slice(lastIndex, start) });
@@ -529,6 +534,13 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
       tokens.push(bang
         ? { type: "image", alt: label, url: href(url) }
         : { type: "link", text: label, url: href(url), tokens: nested(label) });
+    } else if (providerPath !== undefined) {
+      const path = restore(providerPath).trim();
+      const local = /^file:\/\//i.test(path) || !/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(path);
+      const complete = path.lastIndexOf("(") <= path.lastIndexOf(")");
+      tokens.push(local && complete && (imageFileSuffix.test(path) || workspaceImagePath(path))
+        ? { type: "image", alt: imageAlt, url: path.replace(/#/g, "%23") }
+        : { type: "text", text: token });
     } else if (imageAlt !== undefined) {
       // Keep the leading bang with its label while the destination is
       // incomplete, so an unrelated shortcut link cannot take it over.
@@ -638,11 +650,15 @@ export type LocalFileTarget = {
   path: string;
   lineStart?: number;
   lineEnd?: number;
+  /** Keep the gallery's file-preview action on the content-aware viewer. */
+  image?: true;
 };
+
+export type LocalFileResolver = (href: string, options?: { image: true }) => LocalFileTarget | null;
 
 /** Keep relative link recognition and the workspace tab choice in sync. */
 export function needsFilePreview(path: string): boolean {
-  return /\.(avif|bmp|gif|heic|jpe?g|png|tiff?|webp|zip|gz|tar|7z|bin|pdf)$/i.test(path);
+  return imageFileSuffix.test(path) || /\.(zip|gz|tar|7z|pdf)$/i.test(path);
 }
 
 const LOCAL_FILE_EXTENSIONS = new Set([
@@ -712,19 +728,29 @@ function hasKnownFileExtension(path: string): boolean {
   return LOCAL_FILE_EXTENSIONS.has(lower.slice(dot + 1)) || needsFilePreview(base);
 }
 
+// A provider may supply a bare hash or an explicit path whose suffix
+// isn't an extension. Don't infer files from bare domains or hidden names.
+function workspaceImagePath(path: string): boolean {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  return !!name && !/[?\0]/.test(path) && !/(?:^|\/)\.(?!\/)/.test(path) &&
+    (!name.includes(".") || path.startsWith("./") || /\.heif$/i.test(name));
+}
+
 /**
  * Classifies a link href as a local file target: `file://` URLs, absolute
  * paths (with VSCode-style line suffixes), home-relative paths, or
- * workspace-relative paths with a known file extension. Web URLs return
- * null.
+ * workspace-relative paths with a known file extension. Explicit Markdown
+ * images can also name an extensionless file inside the workspace.
  */
 export function classifyLocalFileLink(
   href: string,
-  options: { workspaceRoot?: string | null } = {},
+  options: { workspaceRoot?: string | null; image?: boolean } = {},
 ): LocalFileTarget | null {
   const raw = (href ?? "").trim();
   if (!raw) return null;
-  if (/^https?:\/\//i.test(raw) || raw.startsWith("#") || /^[A-Za-z0-9._%+-]+@/.test(raw)) return null;
+  if (options.image && raw.startsWith("//")) return null;
+  if (/^https?:\/\//i.test(raw) || raw.startsWith("#")) return null;
+  if (/^[A-Za-z0-9._%+-]+@/.test(raw) && !(options.image && /@\d+x\./i.test(raw) && imageFileSuffix.test(raw))) return null;
 
   let path = "";
   let lineStart: number | undefined;
@@ -747,7 +773,7 @@ export function classifyLocalFileLink(
     } else if (/^\/[A-Za-z]:\//.test(decodedPath)) {
       decodedPath = decodedPath.slice(1);
     }
-    const suffix = parseInlineLineSuffix(decodedPath);
+    const suffix = options.image ? null : parseInlineLineSuffix(decodedPath);
     if (suffix) {
       path = suffix.path;
       lineStart = suffix.lineStart;
@@ -759,17 +785,25 @@ export function classifyLocalFileLink(
       lineEnd = fragmentLines?.lineEnd;
     }
   } else {
-    const suffix = parseInlineLineSuffix(raw);
+    const suffix = options.image ? null : parseInlineLineSuffix(raw);
     if (suffix) {
       path = suffix.path;
       lineStart = suffix.lineStart;
       lineEnd = suffix.lineEnd;
     } else {
       const { path: hashless, fragment } = splitHash(raw);
-      path = hashless;
-      const fragmentLines = parseFragmentLines(fragment);
-      lineStart = fragmentLines?.lineStart;
-      lineEnd = fragmentLines?.lineEnd;
+      // The provider emits relative filenames verbatim. Never silently
+      // select "Imagen" for "Imagen#1". Keep ordinary URL fragments on
+      // names such as "photo.png#overview" and line links unchanged.
+      if (options.image && raw.includes("#") && !/[\\/]/.test(fragment) &&
+        (!hasKnownFileExtension(hashless) || imageFileSuffix.test(fragment))) {
+        path = raw;
+      } else {
+        path = hashless;
+        const fragmentLines = parseFragmentLines(fragment);
+        lineStart = fragmentLines?.lineStart;
+        lineEnd = fragmentLines?.lineEnd;
+      }
     }
     // Split off line fragments before decoding a literal %23 in the filename.
     path = decodeMarkdownPath(path);
@@ -785,10 +819,11 @@ export function classifyLocalFileLink(
   }
 
   // A URL scheme is not a workspace path, even if it ends in a known extension.
-  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(path) || !hasKnownFileExtension(path)) return null;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(path)) return null;
+  const normalizedPath = path.replace(/\\/g, "/");
+  if (!hasKnownFileExtension(path) && !(options.image && workspaceImagePath(normalizedPath))) return null;
   const root = options.workspaceRoot?.trim().replace(/\\/g, "/");
   if (!root || (!root.startsWith("/") && !/^[A-Za-z]:\//.test(root) && !isHomeRelative(root))) return null;
   const normalizedRoot = root.replace(/\/+$/, "");
-  const normalizedPath = path.replace(/\\/g, "/").replace(/^\.\//, "");
-  return { path: `${normalizedRoot}/${normalizedPath}`, lineStart, lineEnd };
+  return { path: `${normalizedRoot}/${normalizedPath.replace(/^\.\//, "")}`, lineStart, lineEnd };
 }

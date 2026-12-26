@@ -54,6 +54,8 @@ export const reviewCommentSchema = z.object({
   sourceKey: z.string().nullable().optional(),
   /** Pending comments join the next review. Sent includes queued or manually marked comments. */
   status: z.enum(["pending", "sent"]),
+  /** Receipt time, independent of the content revision and the device's last edit. */
+  sentAtMs: z.number().int().nonnegative().optional(),
 });
 
 export type ReviewComment = z.output<typeof reviewCommentSchema>;
@@ -192,6 +194,7 @@ function commentContentKey(comment: ReviewComment): string {
     codeAnchor: parsed.codeAnchor ?? undefined,
     target: parsed.target ?? undefined,
     status: undefined,
+    sentAtMs: undefined,
   });
 }
 
@@ -326,6 +329,8 @@ export const syncCommentsRpc = defineRpc({
     epoch: z.string().optional(),
     /** Piggyback badge counts only while the live subscription is unavailable. */
     includePending: z.boolean().optional(),
+    /** A clean client can reconcile against the complete live list without old deletion IDs. */
+    omitDeleted: z.boolean().optional(),
     agents: z.array(z.object({
       agentId: z.string(),
       revision: z.number().int().nonnegative().optional(),

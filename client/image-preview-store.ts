@@ -30,6 +30,8 @@ export type ThumbnailOptions = {
   variant?: string;
 };
 
+type RetryOptions = ThumbnailOptions & { onlyIfFailed?: boolean };
+
 type Entry = {
   path: string;
   maxEdge: number;
@@ -248,10 +250,10 @@ export function createImagePreviewStore({
     };
   }
 
-  function retry(path: string, options: ThumbnailOptions = {}): void {
+  function retry(path: string, options: RetryOptions = {}): void {
     const key = entryKey(path, options.maxEdge ?? 640, options.quality ?? 78, options.scope, options.variant);
     const entry = entries.get(key);
-    if (!entry) return;
+    if (!entry || (options.onlyIfFailed && entry.state.status !== "error")) return;
     enqueue(key, true);
   }
 
@@ -345,7 +347,7 @@ export function retainImagePreview(
   return defaultStore.retain(path, loader, listener, options);
 }
 
-export function retryImagePreview(path: string, options: ThumbnailOptions = {}): void {
+export function retryImagePreview(path: string, options: RetryOptions = {}): void {
   defaultStore.retry(path, options);
 }
 

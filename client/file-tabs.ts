@@ -29,7 +29,7 @@ export function openFileTab(
   const { path, lineStart, lineEnd } = target;
   const params = { path, lineStart, lineEnd: lineStart && lineEnd && lineEnd >= lineStart ? lineEnd : undefined };
   const options = { placement: { type: "beside" } } as const;
-  if (nativeFiles && !needsFilePreview(path) && isWorkspaceFile(path, workspaceRoot)) {
+  if (nativeFiles && !target.image && !needsFilePreview(path) && isWorkspaceFile(path, workspaceRoot)) {
     try {
       layout.open({ panelId: "paseo/file", params }, options);
       return true;

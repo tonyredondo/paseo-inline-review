@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   utimesSync,
   writeFileSync,
@@ -306,6 +307,93 @@ test("image metadata detection never transfers small or oversized image payloads
   }
 });
 
+test("image identification uses bounded file headers, including HEIF compatible brands", async () => {
+  const root = tempRoot(), server = await importServer("image-headers");
+  const path = join(root, "Imagen");
+  for (const [mime, header] of [
+    ["image/heic", "00000018667479706d696631000000006d69663168656963"],
+    ["image/avif", "000000146674797061766966000000006d696631"],
+    ["image/tiff", "49492a0008000000"],
+    ["image/tiff", "4d4d002a00000008"],
+    ["image/bmp", "424d3a000000000000003600000028000000"],
+  ]) {
+    const bytes = Buffer.alloc(58);
+    Buffer.from(header, "hex").copy(bytes);
+    writeFileSync(path, bytes);
+    const meta = await server.openLocalFile({ path, mode: "read", imageMetadataOnly: true });
+    assert.deepEqual(meta, { ok: true, mimeType: mime, size: bytes.length });
+    const direct = await server.openLocalFile({ path, mode: "image" });
+    assert.equal(direct.mimeType, mime);
+    assert.deepEqual(Buffer.from(direct.base64 ?? "", "base64"), bytes);
+  }
+  for (const bytes of [
+    Buffer.from("BMP is a file format"), Buffer.from("MM\0*"), Buffer.from("<svg></svg>"),
+    Buffer.from("00000010667479706d6966310000000061766966", "hex"), // outside ftyp
+    Buffer.from("000000106674797069736f6d00000000", "hex"), // MP4
+    Buffer.from("000000106674797068656963", "hex"), // truncated
+  ]) {
+    writeFileSync(path, bytes);
+    assert.equal((await server.openLocalFile({ path, mode: "read", imageMetadataOnly: true })).mimeType, undefined);
+    assert.equal((await server.openLocalFile({ path, mode: "image" })).ok, false);
+    assert.equal((await server.localImagePreview({ path })).error, "Unsupported local image format");
+  }
+});
+
+test("macOS previews convert small provider attachments even under a generated .bin name", {
+  skip: process.platform !== "darwin", timeout: 60_000,
+}, async () => {
+  const root = tempRoot(), server = await importServer("provider-attachments");
+  const png = join(root, "source.png");
+  writeFileSync(png, noisyPng(48, 32, false));
+  const sips = (...args: string[]) => execFileSync("/usr/bin/sips", args, { encoding: "utf8", timeout: 10_000 });
+  for (const format of ["bmp", "tiff", "heic", "avif"]) {
+    const generated = join(root, "source." + format);
+    sips("-s", "format", format, png, "--out", generated);
+    const path = join(root, "c4".repeat(32) + ".bin");
+    const original = readFileSync(generated);
+    writeFileSync(path, original);
+    const thumbnail = await server.localImagePreview({ path, maxEdge: 320 });
+    assert.ok(thumbnail.ok, format + " " + thumbnail.error);
+    assert.match(thumbnail.mimeType!, /^image\/(png|jpeg)$/);
+    assert.ok(thumbnail.base64);
+    const request = { path, mode: "image", optimizeImage: true, imageMaxBytes: COMPACT_IMAGE_VIEWER_MAX_BYTES } as const;
+    const viewer = await server.openLocalFile(request);
+    assert.ok(viewer.ok, format + " " + viewer.error);
+    assert.match(viewer.mimeType!, /^image\/(png|jpeg)$/);
+    const output = Buffer.from(viewer.base64!, "base64");
+    assert.ok(output.length > 0 && output.length <= request.imageMaxBytes);
+    const preview = join(root, "result");
+    writeFileSync(preview, output);
+    assert.match(sips("-g", "pixelWidth", "-g", "pixelHeight", preview), /pixelWidth: 48\s+pixelHeight: 32/);
+    const cached = await server.openLocalFile({ ...request, fileVersion: viewer.fileVersion });
+    assert.equal(cached.unchanged, true);
+    assert.equal(cached.base64, undefined);
+    assert.deepEqual(readFileSync(path), original);
+  }
+});
+
+test("a failed optimized preview keeps the file size without returning invalid image data", async () => {
+  const root = tempRoot(), server = await importServer("failed-preview-size");
+  const path = join(root, "Imagen");
+  const bytes = Buffer.from("Not an image");
+  writeFileSync(path, bytes);
+  const result = await server.openLocalFile({ path, mode: "image", optimizeImage: true, imageMaxBytes: 4 });
+  assert.equal(result.ok, false);
+  assert.equal(result.size, bytes.length);
+  assert.equal(result.base64, undefined);
+});
+
+test("an encoded space at the end of an image name never selects its trimmed neighbor", async () => {
+  if (process.platform === "win32") return;
+  const root = tempRoot(), server = await importServer("trailing-space");
+  const path = join(root, "image ");
+  const first = Buffer.from("GIF89a12"), second = Buffer.from("GIF89a34");
+  writeFileSync(path.trim(), first);
+  writeFileSync(path, second);
+  const image = await server.openLocalFile({ path, mode: "image" });
+  assert.equal(image.base64, second.toString("base64"));
+});
+
 test("image metadata detection keeps text, binary, missing-file and directory previews intact", async () => {
   const root = tempRoot();
   process.env.PASEO_HOME = root;
@@ -436,6 +524,317 @@ test("delta saves merge only changed comments and keep tombstones authoritative"
   assert.deepEqual(loaded.deleted, ["one"]);
   await server.saveCommentDelta({ agentId: "a1", upserts: [first], deleted: [] });
   assert.deepEqual((await server.loadComments({ agentId: "a1" })).comments.map((comment: { id: string }) => comment.id), ["two"]);
+});
+
+const DAY = 86_400_000;
+const now = Date.parse("2026-03-01T10:00:00Z");
+function feedback(id: string, agentId = "a") {
+  return reviewCommentSchema.parse({
+    id, agentId, messageId: "m", paragraphIndex: 0, paragraphText: "quote " + id,
+    text: "note " + id, createdAt: "2020-01-01", updatedAt: "2020-01-02", revision: 1, status: "pending",
+  });
+}
+
+test("legacy sent comments get one full grace period, even across restarts", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const root = process.env.PASEO_HOME = tempRoot();
+  const directory = join(root, "plugin-data/inline-review");
+  const file = join(directory, "comments.json");
+  mkdirSync(directory, { recursive: true });
+  const sent = { ...feedback("legacy"), status: "sent" as const };
+  const draft = feedback("pending");
+  writeFileSync(file, JSON.stringify({ agents: { a: [sent, draft] }, deleted: { a: ["old"] } }));
+  const first = await importServer("legacy-retention");
+  const initial = await first.loadComments({ agentId: "a" });
+  assert.equal(initial.comments[0].sentAtMs, now);
+  assert.deepEqual(initial.comments[1], draft);
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).agents.a[0].sentAtMs, now);
+  t.mock.timers.tick(30 * DAY - 1);
+  const reopened = await importServer("legacy-restart");
+  await reopened.saveComments({ agentId: "a", comments: [sent] });
+  assert.deepEqual(await reopened.getAgentComments("a"), initial.comments);
+  t.mock.timers.tick(1);
+  assert.deepEqual(await reopened.getAgentComments("a"), [draft]);
+  const stored = readFileSync(file, "utf8");
+  assert.doesNotMatch(stored, /quote legacy|note legacy/);
+  const restarted = await importServer("legacy-expired");
+  await restarted.saveCommentDelta({ agentId: "a", upserts: [sent, feedback("old")], deleted: [] });
+  assert.deepEqual(await restarted.getAgentComments("a"), [draft]);
+});
+
+test("expiry changes only affected revisions and publishes after removing the stored text", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const root = process.env.PASEO_HOME = tempRoot();
+  const server: typeof import("../server/review.ts") = await importServer("expiry-revisions");
+  const sent = { ...feedback("sent"), status: "sent" as const, sentAtMs: now };
+  const pending = feedback("draft");
+  await server.saveCommentDelta({ agentId: "a", upserts: [sent, pending], deleted: [] });
+  t.mock.timers.tick(DAY);
+  await server.saveComments({ agentId: "b", comments: [{ ...sent, agentId: "b", sentAtMs: now + DAY }] });
+  const { epoch, buckets } = await server.syncComments({ agents: [{ agentId: "a" }, { agentId: "b" }] });
+  const agents = buckets.map(({ agentId, revision }) => ({ agentId, revision }));
+  const events: unknown[] = [];
+  const off = await server.subscribeComments({}, {
+    signal: new AbortController().signal,
+    async push(event) {
+      events.push(event);
+      if (event.type === "changed") {
+        const saved = JSON.parse(readFileSync(join(root, "plugin-data/inline-review/comments.json"), "utf8"));
+        events.push(saved.agents.a.length);
+      }
+    },
+  });
+  t.mock.timers.tick(29 * DAY);
+  const [updates, concurrent] = await Promise.all([
+    server.syncComments({ epoch, agents, includePending: true }),
+    server.loadComments({ agentId: "a" }),
+  ]);
+  assert.deepEqual(updates.buckets, [{ ...agents[0], revision: agents[0].revision + 1, comments: [pending], deleted: ["sent"] }]);
+  assert.deepEqual(concurrent, { comments: [pending], deleted: ["sent"] });
+  assert.deepEqual(updates.pending, [{ agentId: "a", count: 1 }]);
+  assert.deepEqual(events, [
+    { type: "snapshot", pending: [{ agentId: "a", count: 1 }] },
+    { type: "changed", agentId: "a", count: 1 }, 1,
+  ]);
+  off();
+  assert.equal((await server.getAgentComments("b")).length, 1);
+});
+
+test("an offline reopen survives expiry, but stale copies and explicitly deleted IDs stay out", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  process.env.PASEO_HOME = tempRoot();
+  const server = await importServer("expiry-reopen");
+  const sent = { ...feedback("c"), status: "sent" as const, sentAtMs: now };
+  await server.saveComments({ agentId: "a", comments: [sent], deleted: ["manual"] });
+  t.mock.timers.tick(31 * DAY);
+  assert.deepEqual(await server.getAgentComments("a"), []);
+  const resumed = await importServer("expiry-offline");
+  await resumed.saveCommentDelta({ agentId: "a", upserts: [feedback("c"), sent], deleted: [] });
+  assert.deepEqual(await resumed.getAgentComments("a"), []);
+  const edited = { ...feedback("c"), revision: 2, text: "offline draft" };
+  await resumed.saveCommentDelta({ agentId: "a", upserts: [edited, { ...edited, id: "manual" }], deleted: [] });
+  assert.deepEqual(await resumed.getAgentComments("a"), [edited]);
+  t.mock.timers.tick(35 * DAY);
+  assert.deepEqual(await resumed.loadComments({ agentId: "a" }), { comments: [edited], deleted: ["manual"] });
+});
+
+test("delivery time is independent of creation and a duplicate receipt cannot extend it", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  process.env.PASEO_HOME = tempRoot();
+  const server = await importServer("expiry-receipt");
+  const sent = { ...feedback("sent"), status: "sent" as const, sentAtMs: now };
+  await server.saveComments({ agentId: "a", comments: [sent] });
+  t.mock.timers.tick(29 * DAY);
+  await server.saveCommentDelta({ agentId: "a", upserts: [{ ...sent, sentAtMs: Date.now() }], deleted: [] });
+  assert.deepEqual(await server.getAgentComments("a"), [sent]);
+  t.mock.timers.tick(DAY);
+  assert.deepEqual(await server.getAgentComments("a"), []);
+});
+
+test("compact sync leaves historical deletion markers on the daemon", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  process.env.PASEO_HOME = tempRoot();
+  const server = await importServer("retention-compact");
+  const deleted = Array.from({ length: 500 }, (_, i) => "old-" + i);
+  const draft = feedback("draft");
+  await server.saveComments({ agentId: "a", comments: [draft], deleted });
+  const args = { agents: [{ agentId: "a" }], omitDeleted: true };
+  const { buckets } = await server.syncComments(args);
+  assert.deepEqual(buckets[0].comments, [draft]);
+  assert.deepEqual(buckets[0].deleted, []);
+  assert.deepEqual((await server.syncComments({ agents: args.agents })).buckets[0].deleted, deleted);
+});
+
+test("idle expiry spans the 32-bit timer limit and plugin shutdown cancels later work", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  const root = process.env.PASEO_HOME = tempRoot();
+  const file = join(root, "plugin-data/inline-review/comments.json");
+  const server = await importServer("idle-expiry");
+  const sent = { ...feedback("first"), status: "sent" as const, sentAtMs: now };
+  await server.saveComments({ agentId: "a", comments: [sent] });
+  t.mock.timers.tick(DAY);
+  await server.saveComments({ agentId: "b", comments: [{ ...sent, agentId: "b", sentAtMs: Date.now() }] });
+  t.mock.timers.tick(25 * DAY);
+  // Drain the first bounded timer without performing a read at the deadline.
+  await server.saveComments({ agentId: "a", comments: [] });
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).agents.a.length, 1);
+  t.mock.timers.tick(4 * DAY);
+  await server.disposeComments();
+  const after = JSON.parse(readFileSync(file, "utf8"));
+  assert.equal(after.agents.a, undefined);
+  assert.equal(after.agents.b.length, 1);
+  t.mock.timers.tick(2 * DAY);
+  await server.disposeComments();
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), after);
+});
+
+test("shutdown drains the first legacy write without attaching a late subscriber", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const root = process.env.PASEO_HOME = tempRoot();
+  const directory = join(root, "plugin-data/inline-review");
+  const file = join(directory, "comments.json");
+  mkdirSync(directory, { recursive: true });
+  const sent = { ...feedback("legacy"), status: "sent" };
+  writeFileSync(file, JSON.stringify({ agents: { a: [sent] } }));
+  const server: typeof import("../server/review.ts") = await importServer("shutdown-during-load");
+  const events: unknown[] = [];
+  const subscribing = server.subscribeComments({}, {
+    signal: new AbortController().signal,
+    async push(event) { events.push(event); },
+  });
+  await server.disposeComments();
+  const saved = JSON.parse(readFileSync(file, "utf8"));
+  const off = await subscribing;
+  off();
+  assert.equal(saved.agents.a[0].sentAtMs, now);
+  assert.deepEqual(events, []);
+});
+
+test("a failed expiry write publishes nothing and a retry keeps a concurrent reopen", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const root = process.env.PASEO_HOME = tempRoot();
+  const file = join(root, "plugin-data/inline-review/comments.json");
+  const server: typeof import("../server/review.ts") = await importServer("expiry-retry");
+  const sent = { ...feedback("first"), status: "sent" as const, sentAtMs: now };
+  const alsoSent = { ...sent, id: "second" };
+  await server.saveComments({ agentId: "a", comments: [sent, alsoSent] });
+  const first = await server.syncComments({ agents: [{ agentId: "a" }] });
+  const events: unknown[] = [];
+  const off = await server.subscribeComments({}, {
+    signal: new AbortController().signal, async push(event) { events.push(event); },
+  });
+  const original = readFileSync(file);
+  rmSync(file);
+  mkdirSync(file);
+  t.mock.timers.tick(30 * DAY);
+  await assert.rejects(server.loadComments({ agentId: "a" }));
+  assert.deepEqual(events, [{ type: "snapshot", pending: [] }]);
+  rmSync(file, { recursive: true });
+  writeFileSync(file, original);
+  const reopened = { ...feedback("second"), revision: 2 };
+  await server.saveCommentDelta({ agentId: "a", upserts: [reopened], deleted: [] });
+  const last = await server.syncComments({
+    agents: [{ agentId: "a", revision: first.buckets[0].revision }], epoch: first.epoch,
+  });
+  assert.deepEqual(last.buckets, [{
+    agentId: "a", revision: first.buckets[0].revision + 1, deleted: ["first"], comments: [reopened],
+  }]);
+  assert.deepEqual(events, [{ type: "snapshot", pending: [] }, { type: "changed", agentId: "a", count: 1 }]);
+  off();
+});
+
+test("malformed expiry metadata never gets overwritten during legacy backfill", async () => {
+  const root = process.env.PASEO_HOME = tempRoot();
+  const file = join(root, "plugin-data/inline-review/comments.json");
+  mkdirSync(join(root, "plugin-data/inline-review"), { recursive: true });
+  const sent = { ...feedback("old"), status: "sent" as const };
+  const original = JSON.stringify({ agents: { a: [sent] }, expired: { a: { id: "broken" } } });
+  writeFileSync(file, original);
+  const server = await importServer("bad-retention-state");
+  await assert.rejects(server.loadComments({ agentId: "a" }), /Could not load/);
+  assert.equal(readFileSync(file, "utf8"), original);
+});
+
+test("expiry keeps replay protection out of the active file and away from ordinary edits", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const root = process.env.PASEO_HOME = tempRoot();
+  const agentId = "../agent/β";
+  const directory = join(root, "plugin-data/inline-review");
+  const file = join(directory, "comments.json");
+  const server = await importServer("expiry-index");
+  const sent = Array.from({ length: 1_000 }, (_, i) => ({
+    ...feedback("archived-" + i, agentId), status: "sent" as const, sentAtMs: now,
+  }));
+  const pending = feedback("pending", agentId);
+  await server.saveComments({ agentId, comments: [...sent, pending] });
+  t.mock.timers.tick(30 * DAY);
+  assert.deepEqual(await server.getAgentComments(agentId), [pending]);
+  const active = readFileSync(file, "utf8");
+  assert.doesNotMatch(active, /archived-/);
+  assert.ok(active.length < 1_000);
+  const index = join(directory, "expired");
+  const files = readdirSync(index);
+  assert.equal(files.length, 1);
+  const path = join(index, files[0]);
+  const data = readFileSync(path, "utf8");
+  assert.doesNotMatch(data, /quote |note /);
+  assert.match(data, /archived-0/);
+  const restarted = await importServer("expiry-index-restart");
+  await restarted.saveCommentDelta({ agentId, upserts: sent, deleted: [] });
+  assert.deepEqual(await restarted.getAgentComments(agentId), [pending]);
+  const known = await restarted.syncComments({ agents: [{ agentId }], omitDeleted: true });
+  assert.deepEqual(known.buckets[0].deleted, []);
+  assert.equal((await restarted.loadComments({ agentId })).deleted.length, sent.length);
+  rmSync(path);
+  const edit = { ...pending, revision: 2, text: "latest" };
+  await restarted.saveCommentDelta({ agentId, upserts: [edit], deleted: [] });
+  assert.deepEqual(await restarted.getAgentComments(agentId), [edit]);
+  await assert.rejects(restarted.saveCommentDelta({ agentId, upserts: [sent[0]], deleted: [] }));
+  writeFileSync(path, data.slice(0, -1));
+  await assert.rejects(restarted.saveCommentDelta({ agentId, upserts: [sent[0]], deleted: [] }));
+  writeFileSync(path, data);
+  assert.deepEqual((await restarted.loadComments({ agentId })).comments, [edit]);
+});
+
+test("expiry stays atomic across conversations when one archive is unavailable", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const root = process.env.PASEO_HOME = tempRoot();
+  const directory = join(root, "plugin-data/inline-review");
+  const file = join(directory, "comments.json");
+  mkdirSync(directory, { recursive: true });
+  const agents = Array.from({ length: 10 }, (_, i) => ({ agentId: "chat-" + i }));
+  const rows = Object.fromEntries(agents.map(({ agentId }) => [agentId, [
+    { ...feedback("same", agentId), status: "sent", sentAtMs: now },
+    feedback("pending", agentId),
+  ]]));
+  const original = JSON.stringify({ agents: rows });
+  writeFileSync(file, original);
+  const server: typeof import("../server/review.ts") = await importServer("expiry-batch");
+  const first = await server.syncComments({ agents, omitDeleted: true });
+  const { appendExpired } = await import("../server/expired-comments.ts");
+  const index = join(directory, "expired");
+  await appendExpired(index, "chat-4", 0, [["orphan", 1]]);
+  const blocked = join(index, readdirSync(index)[0]);
+  rmSync(blocked);
+  mkdirSync(blocked);
+  t.mock.timers.tick(30 * DAY);
+  await assert.rejects(server.syncComments({ agents, omitDeleted: true }));
+  assert.equal(readFileSync(file, "utf8"), original);
+  rmSync(blocked, { recursive: true });
+  const retried = await server.syncComments({ agents, epoch: first.epoch });
+  assert.equal(retried.buckets.length, agents.length);
+  for (const bucket of retried.buckets) {
+    assert.equal(bucket.revision, 2);
+    assert.deepEqual(bucket.comments, [feedback("pending", bucket.agentId)]);
+    assert.deepEqual(bucket.deleted, ["same"]);
+  }
+});
+
+test("repeated inserts reuse only a verified committed index and ignore failed tails", async () => {
+  const { appendExpired, readExpired } = await import("../server/expired-comments.ts");
+  const directory = join(tempRoot(), "expired");
+  const agentId = "review";
+  const first = await appendExpired(directory, agentId, 0, [["old-β", 1]]);
+  const known = await readExpired(directory, agentId, first);
+  assert.equal(await readExpired(directory, agentId, first), known);
+  // A concurrent legacy read can still request the previous committed prefix.
+  await appendExpired(directory, agentId, first, [["abandoned-after-failure", 2]]);
+  assert.deepEqual(await readExpired(directory, agentId, first), new Map([["old-β", 1]]));
+  const next = await appendExpired(directory, agentId, first, [["next", 2]]);
+  const actual = await readExpired(directory, agentId, next);
+  assert.deepEqual(actual, new Map([["old-β", 1], ["next", 2]]));
+  const file = join(directory, readdirSync(directory)[0]);
+  const committed = readFileSync(file);
+  assert.equal(committed.length, next);
+  // An invalid checkpoint must never overwrite the middle of a record.
+  await assert.rejects(appendExpired(directory, agentId, next - 1, [["invalid", 3]]));
+  assert.deepEqual(readFileSync(file), committed);
+  rmSync(file);
+  await assert.rejects(readExpired(directory, agentId, next));
+  writeFileSync(file, committed.toString().replace("next", "else"));
+  assert.deepEqual(await readExpired(directory, agentId, next), new Map([["old-β", 1], ["else", 2]]));
+  writeFileSync(file, committed.toString().replace("2]", "x]"));
+  await assert.rejects(readExpired(directory, agentId, next));
 });
 
 test("server file and store I/O uses asynchronous handles", () => {

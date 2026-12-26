@@ -8,32 +8,82 @@ import {
   ActivityIndicator, Image, Modal, PanResponder, Platform, Pressable, SafeAreaView, ScrollView, Text, View,
   type FlatList as NativeFlatList, type ImageStyle, type StyleProp,
 } from "react-native";
-import { decodeMarkdownPath, type InlineToken, type LocalFileTarget } from "../shared/markdown-parse";
-import { COMPACT_IMAGE_VIEWER_MAX_BYTES, FILE_TRANSFER_CHUNK_BYTES, localImagePreviewRpc, openLocalFileRpc } from "../shared/review";
+import { decodeMarkdownPath, type InlineToken, type LocalFileResolver, type LocalFileTarget } from "../shared/markdown-parse";
+import { COMPACT_IMAGE_VIEWER_MAX_BYTES, FILE_TRANSFER_CHUNK_BYTES, downloadInfoRpc, localImagePreviewRpc, openLocalFileRpc } from "../shared/review";
 import { retainFullImage, retainImagePreview, retryFullImage, retryImagePreview, type FullImageLoader, type ThumbnailState } from "./image-preview-store";
 import { listenImageViewerKeys, useStepFocus } from "./web";
 import { useDownload } from "./use-download";
 import { ZoomableImage } from "./image-zoom";
 
 export type GalleryImage = Extract<InlineToken, { type: "image" }> & { sourceId?: string };
+type ImageTarget = LocalFileTarget & { literalPath?: string; checkLiteral?(path: string): void };
+
+// Provider paths can contain a literal "%23" whereas Markdown uses it for
+// "#". Prefer Markdown. Only consider another basename in the same folder
+// after ENOENT, never another directory or an alternate URL.
+function literalImagePath(url: string, path: string): string | undefined {
+  if (!url.includes("%") || /^(?:[a-z][a-z0-9+.-]*:|[~/\\])/i.test(url) || /[?#]/.test(url)) return;
+  const name = url.split(/[\\/]/).pop()!;
+  const decoded = decodeMarkdownPath(name);
+  if (name === decoded || /[\\/\0]/.test(decoded) || !path.endsWith("/" + decoded)) return;
+  return path.slice(0, -decoded.length) + name;
+}
+
+function checkMissingImage(target: ImageTarget, next: ThumbnailState) {
+  if (target.literalPath && next.status === "error" && next.message.startsWith("ENOENT:")) {
+    target.checkLiteral?.(target.literalPath);
+  }
+}
+
+function useImageTarget(resolveFile?: LocalFileResolver) {
+  const info = useRpc(downloadInfoRpc);
+  const [literals, setLiterals] = useState<{ owner: typeof info; paths: Set<string> }>();
+  const lookup = useMemo(() => {
+    const pending = new Set<string>();
+    function checkLiteral(path: string) {
+      if (pending.has(path)) return;
+      pending.add(path);
+      // Check existence without fetching the original. If neither name
+      // exists, keep the first one so Retry can recover a delayed file.
+      void info({ path }).then(() => {
+        if (!pending.delete(path)) return;
+        setLiterals(current => ({
+          owner: info, paths: new Set(current?.owner === info ? current.paths : []).add(path),
+        }));
+      }, () => pending.delete(path));
+    }
+    return { pending, checkLiteral };
+  }, [info]);
+  // Late replies from the old host must not replace the new host's choices.
+  useEffect(() => () => lookup.pending.clear(), [lookup]);
+  return (item: GalleryImage): ImageTarget | null => {
+    const target = resolveFile?.(item.url, { image: true });
+    if (!target) return null;
+    const literalPath = literalImagePath(item.url, target.path);
+    if (!literalPath) return target;
+    if (literals?.owner === info && literals.paths.has(literalPath)) return { path: literalPath };
+    return { ...target, literalPath, checkLiteral: lookup.checkLiteral };
+  };
+}
+
 const THUMBNAIL_WIDTH = 76;
 const THUMBNAIL_HEIGHT = 58;
 const GENERATED_IMAGE_NAME = /^(?:[a-f0-9]{24,}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})(?:\.[a-z0-9]+)?$/i;
 
-function imageLabel(image: GalleryImage, t: ReturnType<typeof useReviewTranslation>): string {
+function imageLabel(image: GalleryImage, t: ReturnType<typeof useReviewTranslation>, target: LocalFileTarget | null): string {
   const alt = image.alt.trim();
   const label = alt && !/^image$/i.test(alt) ? alt
+    : target ? target.path.split(/[\\/]/).pop()
     : /^data:/i.test(image.url) ? ""
     : decodeMarkdownPath(image.url.split(/[?#]/)[0].split(/[\\/]/).pop() || "");
   return !label || GENERATED_IMAGE_NAME.test(label) ? t("unnamedImage") : label;
 }
 
-function ImageCaption({ image, theme, fontSize = 12 }: {
-  image: GalleryImage;
+function ImageCaption({ label, theme, fontSize = 12 }: {
+  label: string;
   theme: PluginTheme;
   fontSize?: number;
 }) {
-  const label = imageLabel(image, useReviewTranslation());
   const extension = /\.[a-z0-9]{1,10}$/i.exec(label)?.[0] ?? "";
   const name = extension ? label.slice(0, -extension.length) : label;
   const textStyle = { color: theme.colors.foreground, fontSize, fontWeight: "500" as const };
@@ -45,9 +95,15 @@ function ImageCaption({ image, theme, fontSize = 12 }: {
   );
 }
 
+function previewProfile(compact: boolean) {
+  const maxEdge = compact ? 320 : 640;
+  const quality = compact ? 65 : 78;
+  return { maxEdge, quality };
+}
+
 function ImagePreview({ image, target, theme, compact, enabled, thumbnail, onLoad, onOpen, buttonRef }: {
   image: GalleryImage;
-  target: LocalFileTarget | null;
+  target: ImageTarget | null;
   theme: PluginTheme;
   compact: boolean;
   enabled: boolean;
@@ -64,16 +120,18 @@ function ImagePreview({ image, target, theme, compact, enabled, thumbnail, onLoa
   const [state, setState] = useState<ThumbnailState>({ status: "idle" });
   const [remoteError, setRemoteError] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const maxEdge = compact ? 320 : 640;
-  const quality = compact ? 65 : 78;
+  const { maxEdge, quality } = previewProfile(compact);
   useEffect(() => {
     if (!target) return;
-    return retainImagePreview(target.path, loadThumbnail, setState, {
+    return retainImagePreview(target.path, loadThumbnail, next => {
+      if (enabled) checkMissingImage(target, next);
+      setState(next);
+    }, {
       autoLoad: enabled, maxEdge, quality, scope,
     });
-  }, [enabled, loadThumbnail, maxEdge, quality, scope, target?.path]);
+  }, [enabled, loadThumbnail, maxEdge, quality, scope, target?.path, target?.literalPath, target?.checkLiteral]);
 
-  const label = imageLabel(image, t);
+  const label = imageLabel(image, t, target);
   const uri = remoteError ? null : target
     ? (state.status === "ready" ? state.dataUri : null)
     : (enabled ? image.url : null);
@@ -115,7 +173,7 @@ function ImagePreview({ image, target, theme, compact, enabled, thumbnail, onLoa
 /** Shared detailed image preview for galleries, file tabs and linked-file sheets. */
 export function FullImage({ image, target, theme, compact, openFile, onOpenFile, onNavigate, sideControlWidth }: {
   image: GalleryImage;
-  target: LocalFileTarget | null;
+  target: ImageTarget | null;
   theme: PluginTheme;
   compact: boolean;
   openFile: FullImageLoader;
@@ -125,6 +183,7 @@ export function FullImage({ image, target, theme, compact, openFile, onOpenFile,
 }) {
   const [attempt, setAttempt] = useState(0);
   const t = useReviewTranslation();
+  const scope = usePaseo();
   const [state, setState] = useState<{ uri?: string; error?: string }>({});
   const imageMaxBytes = compact || Platform.OS === "ios" || Platform.OS === "android" ? COMPACT_IMAGE_VIEWER_MAX_BYTES : FILE_TRANSFER_CHUNK_BYTES;
   useEffect(() => {
@@ -136,14 +195,19 @@ export function FullImage({ image, target, theme, compact, openFile, onOpenFile,
       // Releasing a subscription ignores late replies while retaining the
       // bounded payload for navigation and sharing any pending request.
       return retainFullImage(target.path, openFile, (next) => {
-        if (next.status === "ready") setState({ uri: next.dataUri });
-        else if (next.status === "error") setState({ error: next.message });
+        checkMissingImage(target, next);
+        if (next.status === "ready") {
+          setState({ uri: next.dataUri });
+          // A provider can finish writing after the thumbnail failed, even
+          // before the user opens the viewer for the first time.
+          retryImagePreview(target.path, { ...previewProfile(compact), scope, onlyIfFailed: true });
+        } else if (next.status === "error") setState({ error: next.message });
         else setState({});
       }, imageMaxBytes);
     }
-  }, [attempt, image.url, imageMaxBytes, openFile, target?.path]);
+  }, [attempt, compact, image.url, imageMaxBytes, openFile, scope, target?.path, target?.literalPath, target?.checkLiteral]);
   if (state.uri) {
-    return <ZoomableImage key={attempt} uri={state.uri} label={imageLabel(image, t)} theme={theme} sideControlWidth={sideControlWidth} onNavigate={onNavigate} onError={() => setState({ error: t("fullImageError") })} />;
+    return <ZoomableImage key={attempt} uri={state.uri} label={imageLabel(image, t, target)} theme={theme} sideControlWidth={sideControlWidth} onNavigate={onNavigate} onError={() => setState({ error: t("fullImageError") })} />;
   }
   // Filesystem errors can include the daemon's absolute path. Keep specific
   // viewer guidance such as size limits, but don't print system diagnostics.
@@ -172,7 +236,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   images: GalleryImage[];
   theme: PluginTheme;
   compact: boolean;
-  resolveFile?: (href: string) => LocalFileTarget | null;
+  resolveFile?: LocalFileResolver;
   onLocalFilePress?: (target: LocalFileTarget) => void;
   onLinkPress?: (href: string) => void;
   onImageComment?: (image: GalleryImage, index: number) => void;
@@ -206,7 +270,8 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   const moved = interacted.current && selected.image && !matches(images[selected.index]) ? images.findIndex(matches) : -1;
   const index = moved >= 0 ? moved : Math.max(0, Math.min(selected.index, images.length - 1));
   const image = images[index];
-  const target = image ? resolveFile?.(image.url) ?? null : null;
+  const imageTarget = useImageTarget(resolveFile);
+  const target = image ? imageTarget(image) : null;
   const canDownload = supported && target !== null;
   const closeRef = useRef<View>(null);
   const previewRef = useRef<View>(null);
@@ -263,6 +328,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
     onPanResponderTerminationRequest: () => true,
   }), [index, images]);
   if (!image) return null;
+  const label = imageLabel(image, t, target);
   const enable = () => { interacted.current = true; setEnabled(true); };
   const open = (source: "preview" | "controls"): void => { enable(); setExpanded(source); };
   const controlSize = compact ? 44 : 36;
@@ -298,17 +364,20 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
       contentContainerStyle={sideControls ? undefined : { paddingHorizontal: 12 }}
       keyExtractor={(item, itemIndex) => `${itemIndex}:${item.url}`}
       getItemLayout={(_data, itemIndex) => ({ length: stride, offset: stride * itemIndex, index: itemIndex })}
-      renderItem={({ item, index: itemIndex }) => (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("showImage", { index: itemIndex + 1, total: images.length, label: imageLabel(item, t) })}
-          accessibilityState={{ selected: itemIndex === index }}
-          onPress={() => { select(itemIndex); setEnabled(true); }}
-          style={{ width: thumbnailWidth, height: THUMBNAIL_HEIGHT, marginRight: sideControls ? 0 : 8, marginBottom: sideControls ? 8 : 0, padding: 3, borderRadius: 8, borderWidth: 2, borderColor: itemIndex === index ? theme.colors.accent : theme.colors.border, backgroundColor: theme.colors.surface0, overflow: "hidden" }}
-        >
-          <ImagePreview image={item} target={resolveFile?.(item.url) ?? null} theme={theme} compact={compact} enabled={enabled} thumbnail onLoad={() => setEnabled(true)} onOpen={() => open("controls")} />
-        </Pressable>
-      )}
+      renderItem={({ item, index: itemIndex }) => {
+        const itemTarget = imageTarget(item);
+        return (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("showImage", { index: itemIndex + 1, total: images.length, label: imageLabel(item, t, itemTarget) })}
+            accessibilityState={{ selected: itemIndex === index }}
+            onPress={() => { select(itemIndex); setEnabled(true); }}
+            style={{ width: thumbnailWidth, height: THUMBNAIL_HEIGHT, marginRight: sideControls ? 0 : 8, marginBottom: sideControls ? 8 : 0, padding: 3, borderRadius: 8, borderWidth: 2, borderColor: itemIndex === index ? theme.colors.accent : theme.colors.border, backgroundColor: theme.colors.surface0, overflow: "hidden" }}
+          >
+            <ImagePreview image={item} target={itemTarget} theme={theme} compact={compact} enabled={enabled} thumbnail onLoad={() => setEnabled(true)} onOpen={() => open("controls")} />
+          </Pressable>
+        );
+      }}
     />
   ) : null;
   const controls = (focus: typeof previewFocus, size = controlSize, spread = false) => images.length > 1 ? (
@@ -320,7 +389,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   ) : null;
   // Keep the 44-point navigation targets out of the caption row on narrow screens.
   const navigationRow = (focus: typeof previewFocus) => <View style={{ alignItems: "center" }}>{controls(focus)}</View>;
-  const caption = <ImageCaption image={image} theme={theme} fontSize={14} />;
+  const caption = <ImageCaption label={label} theme={theme} fontSize={14} />;
   return (
     <View ref={previewFocus.group} accessibilityLabel={t("gallery")}
       onLayout={viewerOnly ? undefined : event => setNarrowPane(event.nativeEvent.layout.width < 352)}
@@ -330,7 +399,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
         <ImagePreview key={target?.path ?? image.url} buttonRef={previewRef} image={image} target={target} theme={theme} compact={compact} enabled={enabled} onLoad={enable} onOpen={() => open("preview")} />
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 10, padding: 12 }}>
-        <ImageCaption image={image} theme={theme} />
+        <ImageCaption label={label} theme={theme} />
         {stackPreview ? null : controls(previewFocus)}
         {onImageComment ? <Pressable accessibilityRole="button" accessibilityLabel={t("commentImage")} onPress={() => { interacted.current = true; onImageComment(image, index); }} style={{ width: controlSize, height: controlSize, alignItems: "center", justifyContent: "center", borderRadius: 8, backgroundColor: theme.colors.surface2 }}><Icon name="MessageSquare" size={17} color={theme.colors.foreground} /></Pressable> : null}
         <Pressable ref={enlargeRef} accessibilityRole="button" accessibilityLabel={t("enlarge")} onPress={() => open("controls")} style={{ width: controlSize, height: controlSize, borderRadius: 8, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.surface2 }}><Icon name="Maximize2" size={17} color={theme.colors.foreground} /></Pressable>
@@ -362,7 +431,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
                 {!stackCaption && caption}
                 {sideControls ? controls(viewerFocus, 44, stackCaption) : compact ? null : controls(viewerFocus)}
                 {canDownload ? <Pressable accessibilityRole="button" accessibilityLabel={t("original")} accessibilityState={{ disabled: downloadProgress !== null }}
-                  disabled={downloadProgress !== null} onPress={() => download(target.path, imageLabel(image, t))}
+                  disabled={downloadProgress !== null} onPress={() => download(target.path, label)}
                   style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
                   {downloadProgress === null ? <Icon name="Download" size={18} color={theme.colors.foreground} /> : <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{`${Math.round(downloadProgress * 100)}%`}</Text>}
                 </Pressable> : null}
@@ -382,7 +451,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
                 <FullImage key={target?.path ?? image.url} image={image} target={target} theme={theme} compact={compact} openFile={openFile}
                   sideControlWidth={sideWidth}
                   onNavigate={(direction) => select(index + direction)}
-                  onOpenFile={target && onLocalFilePress ? () => dismiss(() => onLocalFilePress(target)) : undefined} />
+                  onOpenFile={target && onLocalFilePress ? () => dismiss(() => onLocalFilePress({ path: target.path, image: true })) : undefined} />
               </View>
               {strip}
             </View>

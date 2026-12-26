@@ -17,7 +17,8 @@ const bridge = {
   notices: [] as string[],
   copy: (_text: string): Promise<void> => Promise.reject(new Error("Missing fixture")),
   provider: "claude",
-  agents: [] as { id: string; hostId: string; title: string }[],
+  agents: [] as { id: string; hostId: string; title: string; status?: string }[],
+  send: undefined as ((message: string, options: { activeTurnBehavior: string }) => Promise<void>) | undefined,
   loadImages: async (_input: unknown) => ({ status: "ready", images: [{ path: "/daemon/photo.png", alt: "Image" }] }),
 };
 const hostModules: Record<string, string> = {
@@ -26,21 +27,27 @@ const hostModules: Record<string, string> = {
     export const useEffect=(effect,deps)=>__bridge.current.effect(effect,deps), useLayoutEffect=useEffect;
     export const useSyncExternalStore=(_subscribe,snapshot)=>snapshot();`,
   "react/jsx-runtime": "export const Fragment='Fragment', jsx=(type,props,key)=>({type,props,key}), jsxs=jsx;",
-  "react-native": `export const View='View', Text='Text', Pressable='Pressable', Image='Image', ScrollView='ScrollView', Modal='Modal', SafeAreaView='SafeAreaView', ActivityIndicator='ActivityIndicator';
+  "react-native": `export const AppState={}, View='View', Text='Text', Pressable='Pressable', Image='Image', ScrollView='ScrollView', Modal='Modal', SafeAreaView='SafeAreaView', ActivityIndicator='ActivityIndicator';
     export const Dimensions={get:()=>({height:844})}, Platform=__bridge.platform, StyleSheet={hairlineWidth:1,create:v=>v}, PanResponder={create:v=>({panHandlers:v})}, Linking={openURL:()=>{}};`,
   "@getpaseo/plugin": "export const defineRpc=v=>v, defineSettings=v=>v, defineSubscription=v=>v;",
-  "@getpaseo/plugin/client": `export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null, useTabState=(tab,schema,fallback)=>[fallback,()=>{}], defineTranslations=v=>v, useTranslation=({resources})=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources.en[key]??resources.en[key+(args.count===1?'_one':'_other')])}); export const useRpc=contract=>contract.name==='review.user-images'?__bridge.loadImages:()=>{}, usePaseo=()=>({agents:{ref:()=>({timeline:{subscribe:()=>Object.assign(()=>{},{ready:new Promise(()=>{})})}})}}), useSettings=()=>{};
+  "@getpaseo/plugin/client": `export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null,
+      useTabState=(tab,schema,fallback)=>__bridge.current.state(fallback), defineTranslations=v=>v,
+      useTranslation=({resources})=>__bridge.current.memo(()=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources.en[key]??resources.en[key+(args.count===1?'_one':'_other')])}),[resources]);
+    export const useRpc=contract=>contract.name==='review.user-images'?__bridge.loadImages:()=>{}, usePaseo=()=>({agents:{ref:()=>({send:__bridge.send,timeline:{subscribe:()=>Object.assign(()=>{},{ready:new Promise(()=>{})})}})}}), useSettings=()=>({status:'loading'});
     export const useHosts=()=>[{serverId:"remote",label:"Build Mac"}],
       useAgents=({hosts,where})=>__bridge.agents.filter(a=>hosts.includes(a.hostId)&&where(a)),
       useAgent=(ref,selector)=>selector({provider:__bridge.provider,...(typeof ref==="string"
         ?__bridge.agents.find(a=>a.hostId==="host"&&a.id===ref):ref)});`,
-  "@getpaseo/plugin/client/ui": `export const ScrollView='ScrollView', Loading='Loading', SettingsRow='SettingsRow', SettingsSection='SettingsSection', SettingsSwitch='SettingsSwitch', Shortcut='Shortcut', Markdown='Markdown'; export const copyText=text=>__bridge.copy(text), useToast=()=>({error:message=>__bridge.errors.push(message),show:message=>__bridge.notices.push(message)});
+  "@getpaseo/plugin/client/ui": `export const WorkspaceRowBadge='WorkspaceRowBadge', ComposerPill='ComposerPill', ScrollView='ScrollView', Loading='Loading', SettingsRow='SettingsRow', SettingsSection='SettingsSection', SettingsSwitch='SettingsSwitch', Shortcut='Shortcut', Markdown='Markdown';
+    export const copyText=text=>__bridge.copy(text), useToast=()=>__bridge.current.memo(()=>({error:message=>__bridge.errors.push(message),show:message=>__bridge.notices.push(message)}),[]);
     export const Icon='Icon', Modal='Modal', TextInput='TextInput', FlatList='FlatList';`,
 };
 const bundle = await build({
   stdin: { contents: `
     export { AgentMessageCard } from "./client/agent-message";
     export { ReviewPanel } from "./client/panel";
+    export { SendPill } from "./client/pills";
+    export { registerReviewSync } from "./client/review-sync";
     export { hydrate } from "./client/review-store";
     export { UserMessageCard, SentReviewCard, registerTimeline } from "./client/timeline";
     export { publishTimelineUsers } from "./client/timeline-users";
@@ -50,6 +57,9 @@ const bundle = await build({
   bundle: true, write: false, format: "cjs", platform: "node", jsx: "automatic",
   plugins: [{ name: "user-copy-host", setup(builder) {
     // Export the private components only in this test bundle.
+    builder.onLoad({ filter: /client\/pills\.tsx$/ }, args => ({
+      contents: readFileSync(args.path, "utf8").replace("function SendPill(", "export function SendPill("), loader: "tsx",
+    }));
     builder.onLoad({ filter: /client\/timeline\.tsx$/ }, args => ({
       contents: readFileSync(args.path, "utf8").replace(/function (UserMessageCard|SentReviewCard)\(/g, "export function $1("), loader: "tsx",
     }));
@@ -61,6 +71,8 @@ type Card = (props: Record<string, unknown>) => Element;
 const module = { exports: {} as {
   AgentMessageCard: Card;
   ReviewPanel: Card;
+  SendPill: Card;
+  registerReviewSync: typeof import("../client/review-sync.ts").registerReviewSync;
   hydrate: typeof import("../client/review-store.ts").hydrate;
   registerTimeline(client: object, lease: symbol, cleanups: unknown[]): void;
   UserMessageCard: Card;
@@ -151,6 +163,43 @@ class Fixture {
   async settle(): Promise<void> { await new Promise<void>(resolve => setImmediate(resolve)); this.render(); }
   dispose(): void { this.scope.dispose(); module.exports.disposeTurnIndexes(); }
 }
+
+test("pressing quick send on a running agent queues one review without opening a chooser", async () => {
+  const agentId = "quick-queue";
+  const scope = new HookScope();
+  const comment = {
+    agentId, id: "c", messageId: "m", paragraphText: "body", paragraphIndex: 0,
+    text: "Check this", status: "pending", createdAt: "2026-03-01", revision: 1,
+  };
+  const deliveries: string[] = [];
+  bridge.agents.push({ id: agentId, hostId: "host", title: "Test", status: "running" });
+  bridge.send = async (message, options) => { deliveries.push(options.activeTurnBehavior + " " + message); };
+  const sync = module.exports.registerReviewSync({
+    subscribe: () => Object.assign(() => {}, { ready: Promise.resolve(), async release() {} }),
+    rpc: async () => ({ epoch: "live", buckets: [{ agentId, revision: 1, comments: [comment], deleted: [] }] }),
+  } as unknown as Parameters<typeof module.exports.registerReviewSync>[0], true);
+  try {
+    const render = () => scope.run(() => module.exports.SendPill({
+      agentId, openPopover() { assert.fail("a running agent must queue on the first press"); },
+    }));
+    render();
+    await sync.refresh();
+    const pill = render();
+    assert.equal(pill.props.disabled, false);
+    (pill.props.onPress as () => void)();
+    (pill.props.onPress as () => void)();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(pill.props.label, "Queue review");
+    assert.equal(deliveries.length, 1);
+    assert.match(deliveries[0], /^queue Review:[\s\S]*Check this/);
+  } finally {
+    scope.dispose();
+    await sync.dispose();
+    bridge.send = undefined;
+    bridge.agents.pop();
+    bridge.notices.length = 0;
+  }
+});
 
 test("phone and tablet user cards copy the original Markdown and confirm only clipboard success", async () => {
   const text = '**Hola**\n\n```ts\nconst price = "20 €";\n```';
@@ -707,6 +756,29 @@ test("clearing a review focuses Cancel first and returns to Clear on cancellatio
     actions();
     actions();
     assert.deepEqual(focused, ["Cancel", "Clear"]);
+  } finally { scope.dispose(); }
+});
+
+test("typing a note or an edit reuses every unaffected review card", () => {
+  const { scope, render } = panelFixture("panel-typing");
+  const rows = () => render().filter(node => node.type === "View" && node.key);
+  try {
+    const initial = rows();
+    const note = render().find(node => node.type === "TextInput")!;
+    (note.props.onChangeText as (text: string) => void)("Optional context");
+    const updated = rows();
+    assert.equal(updated.length, 3);
+    assert.ok(updated.every((node, i) => node === initial[i]), "the note must not redraw cards");
+    const edit = descendants(updated[1]).find(node => node.type === "Pressable")!;
+    (edit.props.onPress as () => void)();
+    const active = rows();
+    const input = descendants(active[1]).find(node => typeof node.props.save === "function")!;
+    (input.props.onChangeText as (text: string) => void)("Still typing");
+    const changed = rows();
+    assert.equal(changed[0], active[0]);
+    assert.notEqual(changed[1], active[1]);
+    assert.equal(changed[2], active[2]);
+    assert.equal(descendants(changed[1]).find(node => typeof node.props.save === "function")!.props.value, "Still typing");
   } finally { scope.dispose(); }
 });
 
