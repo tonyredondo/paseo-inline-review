@@ -17,6 +17,7 @@ const bridge = {
   notices: [] as string[],
   copy: (_text: string): Promise<void> => Promise.reject(new Error("Missing fixture")),
   provider: "claude",
+  settings: undefined as { readInParts?: boolean } | undefined,
   agents: [] as { id: string; hostId: string; title: string; status?: string }[],
   send: undefined as ((message: string, options: { activeTurnBehavior: string }) => Promise<void>) | undefined,
   loadImages: async (_input: unknown) => ({ status: "ready", images: [{ path: "/daemon/photo.png", alt: "Image" }] }),
@@ -33,7 +34,8 @@ const hostModules: Record<string, string> = {
   "@getpaseo/plugin/client": `export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null,
       useTabState=(tab,schema,fallback)=>__bridge.current.state(fallback), defineTranslations=v=>v,
       useTranslation=({resources})=>__bridge.current.memo(()=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources.en[key]??resources.en[key+(args.count===1?'_one':'_other')])}),[resources]);
-    export const useRpc=contract=>contract.name==='review.user-images'?__bridge.loadImages:()=>{}, usePaseo=()=>({agents:{ref:()=>({send:__bridge.send,timeline:{subscribe:()=>Object.assign(()=>{},{ready:new Promise(()=>{})})}})}}), useSettings=()=>({status:'loading'});
+    export const useRpc=contract=>contract.name==='review.user-images'?__bridge.loadImages:()=>{}, usePaseo=()=>({agents:{ref:()=>({send:__bridge.send,timeline:{subscribe:()=>Object.assign(()=>{},{ready:new Promise(()=>{})})}})}});
+    export const useSettings=contract=>__bridge.settings===undefined ? {status:'loading'} : {status:'ready',values:contract.schema.parse(__bridge.settings)};
     export const useHosts=()=>[{serverId:"remote",label:"Build Mac"}],
       useAgents=({hosts,where})=>__bridge.agents.filter(a=>hosts.includes(a.hostId)&&where(a)),
       useAgent=(ref,selector)=>selector({provider:__bridge.provider,...(typeof ref==="string"
@@ -468,7 +470,7 @@ test("only final replies expand into the touch gutter, including after a resize"
   } finally { delete device.maxTouchPoints; release(); f.dispose(); }
 });
 
-test("the reading switch waits for completion and measurement, retains drafts and resets on reflow", async () => {
+test("eligible replies start in Sections, respect device and card choices and retain drafts on reflow", async () => {
   const text = "## One\n\nFirst\n\n## Two\n\nSecond";
   const release = module.exports.retainTurnIndex("4:hostagent", {
     subscribe: () => () => {},
@@ -478,8 +480,14 @@ test("the reading switch waits for completion and measurement, retains drafts an
     }),
   });
   const f = draftFixture(true);
+  const selector = new HookScope();
   const mode = () => f.elements().find(node => node.props.onDefault)?.props;
   const footer = () => f.elements().find(node => node.props.onRead)?.props;
+  function applySettings(settings?: { readInParts?: boolean }) {
+    bridge.settings = settings;
+    const node = f.elements().find(node => node.props.onDefault)!;
+    selector.run(() => (node.type as Card)(node.props));
+  }
   function measure(width: number, height: number) {
     const probe = f.elements().find(node => node.props.onLayout);
     assert.ok(probe);
@@ -495,7 +503,19 @@ test("the reading switch waits for completion and measurement, retains drafts an
     measure(360, 250);
     assert.equal(mode(), undefined);
     measure(360, 900);
-    assert.equal(mode()?.parts, false);
+    assert.equal(mode()?.parts, true, "fold on the first eligible layout");
+    assert.equal(footer()?.open, 0);
+    applySettings();
+    assert.equal(mode()?.parts, true, "loading preferences keep the default");
+    applySettings({ readInParts: false });
+    assert.equal(mode()?.parts, false, "honor a saved preference for Full");
+    applySettings({});
+    assert.equal(mode()?.parts, true, "a missing preference defaults to Sections");
+    (mode()!.onSelect as (parts: boolean) => void)(false);
+    assert.equal(f.paragraphs()[1].reading, undefined);
+    applySettings({ readInParts: false });
+    applySettings({ readInParts: true });
+    assert.equal(mode()?.parts, false, "the selector overrides a later device preference");
     f.start(3);
     (f.input(3)!.onChangeText as (text: string) => void)("Draft");
     (footer()!.onRead as () => void)();
@@ -517,7 +537,7 @@ test("the reading switch waits for completion and measurement, retains drafts an
     (mode()!.onSelect as (parts: boolean) => void)(false);
     assert.equal(mode()?.parts, false);
     assert.equal(f.elements().find(node => node.props.hoverKey)?.props.text, text);
-  } finally { release(); f.dispose(); }
+  } finally { bridge.settings = undefined; selector.dispose(); release(); f.dispose(); }
 });
 
 test("the reading switch excludes visible notes in either layout order and ignores unmounted notes", async () => {
@@ -558,7 +578,8 @@ test("the reading switch excludes visible notes in either layout order and ignor
       if (!noteFirst) measureNote();
       assert.equal(mode(), undefined);
       measure(1500);
-      assert.equal(mode()?.parts, false, "an annotated long reply stays eligible");
+      assert.equal(mode()?.parts, true, "an annotated long reply stays eligible");
+      (mode()!.onSelect as (parts: boolean) => void)(false);
       noteScope.dispose();
       measure(900);
       assert.equal(mode()?.parts, false, "a closed details block can hide a note without deleting it");

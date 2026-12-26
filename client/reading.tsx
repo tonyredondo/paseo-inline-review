@@ -4,7 +4,7 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExterna
 import { Dimensions, Platform, Pressable, Text, View, type LayoutChangeEvent } from "react-native";
 import type { CommentAnchor, ReviewComment } from "../shared/review";
 import { readableInk, readingColors } from "./colors";
-import { usePreferences } from "./preferences";
+import { defaultPreferences, usePreferences } from "./preferences";
 import { needsReadingControl, projectSections, sectionsForAnchor, type ReadingPlan, type SectionHeader } from "./reading-sections";
 import { useReviewTranslation } from "./translations";
 import { getReadingChoice, rememberReadingChoice, type ReadingChoice } from "./turn-final-store";
@@ -38,7 +38,7 @@ export function useReading(
   const height = useSyncExternalStore(plan ? subscribeHeight : noSubscription, plan ? windowHeight : noHeight);
   const [size, setSize] = useState<Measurement>();
   const [choice, setChoice] = useState<{ plan: ReadingPlan; value: ReadingChoice }>();
-  const [preferred, setPreferred] = useState(false);
+  const [preferred, setPreferred] = useState(defaultPreferences.readInParts);
   const sectionsButton = useRef<View>(null);
   const fontSize = appearance.theme.fontSize?.content ?? 15;
   const eligible = plan && size?.plan === plan && size.fontSize === fontSize && needsReadingControl(size.height, height);
