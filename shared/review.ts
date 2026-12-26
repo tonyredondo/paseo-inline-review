@@ -1,6 +1,6 @@
 import { defineRpc, defineSubscription, type SubscriptionEvent } from "@getpaseo/plugin";
 import { z } from "zod";
-import { compactQuotedImages, extractRefDefs, parseBlocks, parseInline, reviewParagraphSource, type InlineToken } from "./markdown-parse.ts";
+import { compactQuotedImages, createBlockScanner, extractRefDefs, parseBlocks, parseInline, reviewParagraphSource, type InlineToken } from "./markdown-parse.ts";
 import { locateReviewTarget, reviewTargetQuote, reviewTargetSchema, sameReviewTarget } from "./review-target.ts";
 export { blockReviewTarget, imageReviewTarget, locateReviewTarget, reviewTargetLabel, sameReviewTarget, tableCellReviewTarget } from "./review-target.ts";
 export type { ReviewTarget } from "./review-target.ts";
@@ -362,6 +362,10 @@ export const saveCommentDeltaRpc = defineRpc({
     agentId: z.string(),
     upserts: z.array(reviewCommentSchema),
     deleted: z.array(z.string()),
+    /** Reject the entire delta without writing if another save or restart intervened. */
+    deleteFrom: z.object({ epoch: z.string(), revision: z.number().int().nonnegative() }).optional(),
+    /** After a conflict, delete only the matching acknowledged versions. */
+    deleteIfUnchanged: z.array(reviewCommentSchema).optional(),
   }),
   output: z.object({ ok: z.boolean() }),
 });
@@ -528,26 +532,10 @@ export function splitParagraphs(text: string): string[] {
   const refs = text.includes("![") ? extractRefDefs(text) : undefined;
   let current: string[] = [];
   let previousImages = false;
-  let inFence = false;
-  let fenceLength = 3;
-  let inDetails = false;
+  const scope = createBlockScanner();
   for (const line of text.split("\n")) {
-    const fence = /^\s*(`{3,})/.exec(line);
-    if (fence) {
-      if (!inFence) {
-        inFence = true;
-        fenceLength = fence[1].length;
-      } else if (fence[1].length >= fenceLength) {
-        inFence = false;
-      }
-      current.push(line);
-      continue;
-    }
-    if (!inFence) {
-      if (/^\s*<details\b/i.test(line)) inDetails = true;
-      else if (/^\s*<\/details>/i.test(line)) inDetails = false;
-    }
-    if (!inFence && !inDetails && line.trim().length === 0) {
+    scope.read(line);
+    if (!scope.inside && line.trim().length === 0) {
       if (current.length > 0) {
         const chunk = reviewParagraphSource(current.join("\n"));
         if (chunk.length > 0) previousImages = appendReviewParagraph(chunks, chunk, previousImages, isImageParagraph(chunk, refs));

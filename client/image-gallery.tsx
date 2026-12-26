@@ -9,6 +9,7 @@ import {
   type FlatList as NativeFlatList, type ImageStyle, type StyleProp,
 } from "react-native";
 import { decodeMarkdownPath, type InlineToken, type LocalFileResolver, type LocalFileTarget } from "../shared/markdown-parse";
+import { descriptiveImageAlt } from "../shared/review-target";
 import { COMPACT_IMAGE_VIEWER_MAX_BYTES, FILE_TRANSFER_CHUNK_BYTES, downloadInfoRpc, localImagePreviewRpc, openLocalFileRpc } from "../shared/review";
 import { retainFullImage, retainImagePreview, retryFullImage, retryImagePreview, type FullImageLoader, type ThumbnailState } from "./image-preview-store";
 import { listenImageViewerKeys, useStepFocus } from "./web";
@@ -71,8 +72,8 @@ const THUMBNAIL_HEIGHT = 58;
 const GENERATED_IMAGE_NAME = /^(?:[a-f0-9]{24,}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})(?:\.[a-z0-9]+)?$/i;
 
 function imageLabel(image: GalleryImage, t: ReturnType<typeof useReviewTranslation>, target: LocalFileTarget | null): string {
-  const alt = image.alt.trim();
-  const label = alt && !/^image$/i.test(alt) ? alt
+  const alt = descriptiveImageAlt(image.alt);
+  const label = alt ? alt
     : target ? target.path.split(/[\\/]/).pop()
     : /^data:/i.test(image.url) ? ""
     : decodeMarkdownPath(image.url.split(/[?#]/)[0].split(/[\\/]/).pop() || "");

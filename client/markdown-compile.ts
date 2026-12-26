@@ -1,12 +1,15 @@
 import { parseBlocks, parseInline, type Block, type InlineToken } from "../shared/markdown-parse.ts";
+import { isReferenceSnapshot } from "./markdown-stream.ts";
 
 export type CompiledMarkdown = {
   blocks: Block[];
   inline(text: string): InlineToken[];
 };
 
-type CacheEntry = { document: CompiledMarkdown; characters: number };
+type ReferenceTable = { key: string; characters: number; users: number };
+type CacheEntry = { document: CompiledMarkdown; characters: number; table?: ReferenceTable };
 const completed = new Map<string, CacheEntry>();
+let tables = new WeakMap<Map<string, string>, ReferenceTable>();
 const MAX_CACHE_CHARACTERS = 2_000_000;
 let cachedCharacters = 0;
 let hits = 0;
@@ -24,6 +27,16 @@ function hashText(text: string): string {
 /** Stable across virtualization, scoped to one agent by the comment store. */
 export function completedSourceKey(timestamp: number, text: string): string {
   return `row:${timestamp}:${hashText(text)}`;
+}
+
+function referenceTable(refs: Map<string, string>) {
+  const cached = tables.get(refs);
+  if (cached) return cached;
+  // Both labels and destinations may contain "=". Preserve their boundaries.
+  const data = JSON.stringify([...refs]);
+  const table = { key: hashText(data), characters: data.length, users: 0 };
+  if (isReferenceSnapshot(refs)) tables.set(refs, table);
+  return table;
 }
 
 function createDocument(text: string, refs?: Map<string, string>): CompiledMarkdown {
@@ -49,8 +62,8 @@ export function compileMarkdown(
     misses += 1;
     return createDocument(text, refs);
   }
-  const refsKey = refs ? [...refs].map(([key, value]) => `${key}=${value}`).join("\u0001") : "";
-  const key = `${completedIdentity}:${hashText(text)}:${hashText(refsKey)}`;
+  const table = refs?.size ? referenceTable(refs) : undefined;
+  const key = `${completedIdentity}:${hashText(text)}:${table?.key ?? ""}`;
   const cached = completed.get(key);
   if (cached) {
     hits += 1;
@@ -60,21 +73,26 @@ export function compileMarkdown(
   }
   misses += 1;
   const document = createDocument(text, refs);
-  const characters = text.length + refsKey.length;
-  completed.set(key, { document, characters });
+  const characters = text.length + key.length;
+  completed.set(key, { document, characters, table });
+  // Every paragraph in this answer retains the same definitions. Charge
+  // them once, until the last cached paragraph using them is evicted.
+  if (table && table.users++ === 0) cachedCharacters += table.characters;
   cachedCharacters += characters;
   while (cachedCharacters > MAX_CACHE_CHARACTERS && completed.size > 0) {
     const oldest = completed.keys().next().value as string | undefined;
     if (!oldest) break;
-    const removed = completed.get(oldest);
+    const removed = completed.get(oldest)!;
     completed.delete(oldest);
-    cachedCharacters -= removed?.characters ?? 0;
+    cachedCharacters -= removed.characters;
+    if (removed.table && --removed.table.users === 0) cachedCharacters -= removed.table.characters;
   }
   return document;
 }
 
 export function clearMarkdownCache(): void {
   completed.clear();
+  tables = new WeakMap();
   cachedCharacters = 0;
   hits = 0;
   misses = 0;

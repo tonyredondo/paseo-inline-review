@@ -9,7 +9,7 @@ import { build } from "esbuild";
 import type { PluginClientContext, PluginSubscribeOptions, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
 import { type CommentChange } from "../shared/review.ts";
 import { pendingCount, readStatus, registerReviewSync, retainReviewAgent, retryRead, subscribeReviewSync } from "../client/review-sync.ts";
-import { addComment, getComments, getCommentsForAgent, persistAgentNow, updateComment } from "../client/review-store.ts";
+import { addComment, clearAgent, getComments, getCommentsForAgent, persistAgentNow, removeComment, updateComment } from "../client/review-store.ts";
 import { insertReview, sendReview } from "../client/review-actions.ts";
 
 function add(agentId: string) {
@@ -46,7 +46,7 @@ async function buildClient() {
   const bundle = await build({
     stdin: {
       contents: `export { registerReviewSync, pendingCount, readStatus } from "./client/review-sync";
-        export { getCommentsForAgent, persistAgentNow, updateComment } from "./client/review-store";
+        export { addComment, clearAgent, getCommentsForAgent, persistAgentNow, removeComment, updateComment } from "./client/review-store";
         export { sendReview } from "./client/review-actions";`,
       resolveDir: process.cwd(),
     },
@@ -59,7 +59,10 @@ async function buildClient() {
     registerReviewSync: typeof registerReviewSync;
     pendingCount: typeof pendingCount;
     readStatus: typeof readStatus;
+    addComment: typeof addComment;
     getCommentsForAgent: typeof getCommentsForAgent;
+    clearAgent: typeof clearAgent;
+    removeComment: typeof removeComment;
     persistAgentNow: typeof persistAgentNow;
     updateComment: typeof updateComment;
     sendReview: typeof sendReview;
@@ -135,10 +138,21 @@ async function sharedReview(t: TestContext) {
     const { client, events } = fakeClient();
     let hold: Promise<void> | undefined;
     let writing: Promise<void> | undefined;
+    let beforeFailure: (() => Promise<void>) | undefined;
+    const writes: Parameters<typeof server.saveCommentDelta>[0][] = [];
     client.rpc = (async ({ name }: { name: string }, input: unknown) => {
       if (name === "review.save-comment-delta") {
         await writing;
-        return server.saveCommentDelta(input as Parameters<typeof server.saveCommentDelta>[0]);
+        const request = input as Parameters<typeof server.saveCommentDelta>[0];
+        writes.push(request);
+        const result = await server.saveCommentDelta(request);
+        if (beforeFailure) {
+          const run = beforeFailure;
+          beforeFailure = undefined;
+          await run();
+          throw new Error("lost save response");
+        }
+        return result;
       }
       assert.equal(name, "review.sync-comments");
       const request = input as Parameters<typeof server.syncComments>[0];
@@ -157,8 +171,14 @@ async function sharedReview(t: TestContext) {
     assert.equal(api.readStatus(agentId), "ready");
     return {
       api,
+      writes,
       delayReads(until: Promise<void>) { hold = until; },
-      delayWrites(until: Promise<void>) { writing = until; },
+      loseResponseAfter(run: () => Promise<void>) { beforeFailure = run; },
+      delayWrites() {
+        let resume!: () => void;
+        writing = new Promise<void>(resolve => { resume = resolve; });
+        return resume;
+      },
       async close() { off(); await sync.dispose(); },
     };
   }
@@ -202,13 +222,140 @@ test("a delayed send receipt cannot replace an edit already saved by another dev
   }
 });
 
+test("clearing an up-to-date review does not upload the quoted passages again", async t => {
+  const { agentId, original, server, connect } = await sharedReview(t);
+  const comments = Array.from({ length: 244 }, (_, i) => ({
+    ...original, id: "large-" + i, paragraphText: "X".repeat(4096),
+  }));
+  await server.saveCommentDelta({ agentId, upserts: comments, deleted: [] });
+  const clearing = await connect();
+  try {
+    assert.equal(clearing.api.clearAgent(agentId, clearing.api.getCommentsForAgent(agentId)), true);
+    await clearing.api.persistAgentNow(agentId);
+    await flush();
+    assert.equal(clearing.writes.length, 1);
+    assert.ok(JSON.stringify(clearing.writes).length < 8192);
+    assert.deepEqual(await server.getAgentComments(agentId), []);
+    assert.equal(clearing.api.pendingCount(agentId), 0);
+  } finally { await clearing.close(); }
+});
+
+test("a delayed deletion cannot erase a newer edit saved on another device", async t => {
+  const { agentId, original, unchanged, server, connect } = await sharedReview(t);
+  const deleting = await connect(), editor = await connect();
+  const resume = deleting.delayWrites();
+  try {
+    deleting.api.removeComment(deleting.api.getCommentsForAgent(agentId)[0]);
+    const saving = deleting.api.persistAgentNow(agentId);
+    const edited = editor.api.updateComment(original, "keep the new feedback")!;
+    await editor.api.persistAgentNow(agentId);
+    resume();
+    await saving;
+    await flush();
+    const expected = [edited, unchanged];
+    assert.deepEqual(await server.loadComments({ agentId }), { comments: expected, deleted: [] });
+    for (const { api } of [deleting, editor]) {
+      assert.deepEqual(api.getCommentsForAgent(agentId), expected);
+      assert.equal(api.pendingCount(agentId), 2);
+      assert.equal(api.readStatus(agentId), "ready");
+    }
+    deleting.api.removeComment(deleting.api.getCommentsForAgent(agentId)[0]);
+    await deleting.api.persistAgentNow(agentId);
+    await flush();
+    assert.deepEqual(await server.loadComments({ agentId }), { comments: [unchanged], deleted: [edited.id] });
+  } finally {
+    resume();
+    await Promise.all([deleting.close(), editor.close()]);
+  }
+});
+
+test("losing the first save response cannot turn a queued delete into an unconditional delete", async t => {
+  const { agentId, server, connect } = await sharedReview(t);
+  const device = await connect(), other = await connect();
+  const { api } = device;
+  const local = api.addComment({ agentId, messageId: "m", paragraphText: "quote", paragraphIndex: 2, text: "first" });
+  const resume = device.delayWrites();
+  const log = t.mock.method(console, "error", () => {});
+  try {
+    device.loseResponseAfter(async () => {
+      await flush();
+      assert.equal(other.api.readStatus(agentId), "ready");
+      assert.ok(other.api.updateComment(local, "edited elsewhere"));
+      await other.api.persistAgentNow(agentId);
+    });
+    const first = api.persistAgentNow(agentId);
+    assert.equal(api.readStatus(agentId), "ready");
+    api.removeComment(local);
+    const deletion = api.persistAgentNow(agentId);
+    resume();
+    await assert.rejects(first, /lost save response/);
+    await deletion;
+    await flush();
+    assert.equal(log.mock.callCount(), 1);
+    const saved = await server.loadComments({ agentId });
+    assert.equal(saved.comments.find(c => c.id === local.id)?.text, "edited elsewhere");
+    assert.deepEqual(saved.deleted, []);
+    assert.deepEqual(api.getCommentsForAgent(agentId), saved.comments);
+  } finally {
+    resume();
+    await Promise.all([device.close(), other.close()]);
+  }
+});
+
+test("a delete still accepts the user's own edit if only its save response was lost", async t => {
+  const { agentId, original, unchanged, server, connect } = await sharedReview(t);
+  const device = await connect();
+  const { api } = device;
+  const edit = api.updateComment(original, "local revision")!;
+  const resume = device.delayWrites();
+  const log = t.mock.method(console, "error", () => {});
+  try {
+    device.loseResponseAfter(flush);
+    const write = api.persistAgentNow(agentId);
+    api.removeComment(edit);
+    const deletion = api.persistAgentNow(agentId);
+    resume();
+    await assert.rejects(write, /lost save response/);
+    await deletion;
+    await flush();
+    assert.equal(log.mock.callCount(), 1);
+    assert.deepEqual(await server.loadComments({ agentId }), { comments: [unchanged], deleted: [edit.id] });
+    assert.deepEqual(api.getCommentsForAgent(agentId), [unchanged]);
+  } finally {
+    resume();
+    await device.close();
+  }
+});
+
+test("a delayed clear only deletes the versions the user confirmed", async t => {
+  const { agentId, original, unchanged, server, connect } = await sharedReview(t);
+  const clearing = await connect(), sender = await connect();
+  const resume = clearing.delayWrites();
+  try {
+    assert.equal(clearing.api.clearAgent(agentId, clearing.api.getCommentsForAgent(agentId)), true);
+    const saving = clearing.api.persistAgentNow(agentId);
+    const sent = { ...original, status: "sent" as const, sentAtMs: Date.now() };
+    await server.saveCommentDelta({ agentId, upserts: [sent], deleted: [] });
+    resume();
+    await saving;
+    await flush();
+    assert.deepEqual(await server.loadComments({ agentId }), { comments: [sent], deleted: [unchanged.id] });
+    for (const { api } of [clearing, sender]) {
+      assert.deepEqual(api.getCommentsForAgent(agentId), [sent]);
+      assert.equal(api.pendingCount(agentId), 0);
+    }
+  } finally {
+    resume();
+    await Promise.all([clearing.close(), sender.close()]);
+  }
+});
+
 test("expiry updates live devices while a disconnected edit survives and starts a fresh period on resend", async t => {
   const { agentId, original, server, connect } = await sharedReview(t);
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-03-01") });
   const retention = 30 * 86_400_000;
   const sender = await connect(), editor = await connect();
-  let unblock!: () => void;
-  editor.delayWrites(new Promise<void>(resolve => { unblock = resolve; }));
+  const unblock = editor.delayWrites();
   try {
     assert.equal(await sender.api.sendReview(agentId, async () => {}), "sent");
     await flush();

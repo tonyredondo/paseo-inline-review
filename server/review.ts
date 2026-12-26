@@ -39,13 +39,13 @@ const expiryDirectory = path.join(path.dirname(dataPath), "expired");
 
 let cache: Store | null = null;
 let loadPromise: Promise<Store> | null = null;
-let writeChain: Promise<void> = Promise.resolve();
+let writeChain: Promise<unknown> = Promise.resolve();
 const syncEpoch = randomUUID();
 const agentRevisions = new Map<string, number>();
 const pendingCounts = new Map<string, number>();
 let nextExpiry = Infinity;
 let expiryTimer: ReturnType<typeof setTimeout> | undefined;
-let sweeping: Promise<void> | undefined;
+let sweeping: Promise<boolean> | undefined;
 let disposed = false;
 
 function validateComments(agentId: string, comments: unknown[]): ReviewComment[] {
@@ -221,19 +221,32 @@ async function prune(store: Store, now: number, changed: Set<string>) {
   return next;
 }
 
-type Mutation = { agentId: string; comments: ReviewComment[]; deleted: string[] };
+type Mutation = Omit<RpcInput<typeof saveCommentDeltaRpc>, "upserts"> & { comments: ReviewComment[] };
 
 async function merge(store: Store, input: Mutation, now: number) {
   const { agentId, comments, deleted } = input;
   const previous = store.agents[agentId] ?? [];
+  const merged = new Map(previous.map(comment => [comment.id, comment]));
+  // A lost save response leaves two possible versions on the daemon. Only
+  // accept an exact match, including the anchor and delivery status.
+  let matching: Set<string> | undefined;
+  if (input.deleteIfUnchanged) {
+    matching = new Set();
+    for (const expected of validateComments(agentId, input.deleteIfUnchanged)) {
+      const current = merged.get(expected.id);
+      if (current && compareReviewCommentVersions(current, expected) === 0) matching.add(expected.id);
+    }
+  }
   const tombstones = new Set(store.deleted[agentId]);
   let changed = false;
   for (const id of deleted) {
     if (tombstones.has(id)) continue;
+    // Check inside the serialized write, after any other device's saves.
+    // A changed comment returns on the client's next complete refresh.
+    if (matching && !matching.has(id)) continue;
     tombstones.add(id);
     changed = true;
   }
-  const merged = new Map(previous.map(comment => [comment.id, comment]));
   let expired: ReadonlyMap<string, number> | undefined;
   let next = Infinity;
   for (const comment of validateComments(agentId, comments)) {
@@ -265,6 +278,8 @@ async function merge(store: Store, input: Mutation, now: number) {
 // advance the visible revision until the replacement succeeds.
 async function commit(input?: Mutation) {
   const current = await load();
+  if (input?.deleteFrom && (input.deleteFrom.epoch !== syncEpoch ||
+      input.deleteFrom.revision !== agentRevision(input.agentId, current))) return false;
   const now = Date.now();
   const store: Store = {
     agents: copy(current.agents), deleted: copy(current.deleted), expired: copy(current.expired),
@@ -289,6 +304,7 @@ async function commit(input?: Mutation) {
     for (const agentId of changed) publishChange(agentId);
   }
   scheduleExpiry(deadline);
+  return true;
 }
 
 function enqueue(input?: Mutation) {
@@ -363,8 +379,8 @@ export async function saveComments(
 export async function saveCommentDelta(
   input: RpcInput<typeof saveCommentDeltaRpc>,
 ): Promise<{ ok: boolean }> {
-  await enqueue({ agentId: input.agentId, comments: input.upserts, deleted: input.deleted });
-  return { ok: true };
+  const { upserts, ...mutation } = input;
+  return { ok: await enqueue({ ...mutation, comments: upserts }) };
 }
 
 function agentRevision(agentId: string, store: Store): number {

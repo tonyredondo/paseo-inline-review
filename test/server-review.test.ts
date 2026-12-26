@@ -535,6 +535,31 @@ function feedback(id: string, agentId = "a") {
   });
 }
 
+test("stale clear snapshots reject the whole delta and retry only matching comments after a restart", async () => {
+  process.env.PASEO_HOME = tempRoot();
+  const first: typeof import("../server/review.ts") = await importServer("clear-first");
+  const agentId = "a";
+  const original = [feedback("one"), feedback("two")];
+  await first.saveComments({ agentId, comments: original });
+  const { epoch, buckets } = await first.syncComments({ agents: [{ agentId }] });
+  const revision = buckets[0].revision;
+  const server: typeof first = await importServer("clear-restarted");
+  const delta = { agentId, upserts: [feedback("three")], deleted: ["one", "two"] };
+  const fresh = await server.syncComments({ agents: [{ agentId }] });
+  assert.equal(fresh.buckets[0].revision, revision);
+  assert.deepEqual(await server.saveCommentDelta({ ...delta, deleteFrom: { epoch, revision } }), { ok: false });
+  assert.deepEqual(await server.loadComments({ agentId }), { comments: original, deleted: [] });
+
+  // Two devices can edit at the same revision and timestamp with different anchors.
+  const moved = { ...original[1], paragraphIndex: 1 };
+  await server.saveCommentDelta({ agentId, upserts: [moved], deleted: [] });
+  assert.deepEqual(await server.saveCommentDelta({ ...delta, deleteFrom: { epoch: fresh.epoch, revision } }), { ok: false });
+  assert.deepEqual(await server.loadComments({ agentId }), { comments: [original[0], moved], deleted: [] });
+  assert.deepEqual(await server.saveCommentDelta({ ...delta, deleteIfUnchanged: original }), { ok: true });
+  const persisted: typeof first = await importServer("clear-persisted");
+  assert.deepEqual(await persisted.loadComments({ agentId }), { comments: [moved, feedback("three")], deleted: ["one"] });
+});
+
 test("legacy sent comments get one full grace period, even across restarts", async t => {
   t.mock.timers.enable({ apis: ["Date"], now });
   const root = process.env.PASEO_HOME = tempRoot();

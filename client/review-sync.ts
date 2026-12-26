@@ -57,7 +57,17 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
     else pending.delete(agentId);
     return true;
   }
-  const delta = createCommentDeltaAdapter(input => client.rpc(saveCommentDeltaRpc, input));
+  const delta = createCommentDeltaAdapter(async input => {
+    // Keep the normal clear request proportional to the IDs, even with
+    // large quoted passages. Only a stale snapshot needs per-item checks.
+    const deleteFrom = input.deleteIfUnchanged && sync.snapshot(input.agentId);
+    if (deleteFrom) {
+      const { agentId, upserts, deleted } = input;
+      const result = await client.rpc(saveCommentDeltaRpc, { agentId, upserts, deleted, deleteFrom });
+      if (result.ok) return;
+    }
+    await client.rpc(saveCommentDeltaRpc, input);
+  });
   const unregisterPersist = registerPersist(delta.save);
   const sync = createCommentSyncController({
     needsCounts: () => failures > 0 && listeners.size > 0,

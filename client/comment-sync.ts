@@ -161,6 +161,10 @@ export function createCommentSyncController<Comment>({
       scheduleNext();
     },
     refresh,
+    snapshot(agentId: string) {
+      const revision = agents.get(agentId)?.revision;
+      return epoch !== undefined && revision !== undefined ? { epoch, revision } : undefined;
+    },
     get live() { return live; },
     invalidate(agentId: string): void {
       const state = agents.get(agentId);

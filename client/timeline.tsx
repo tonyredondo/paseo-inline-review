@@ -268,6 +268,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
   comments,
   editing,
   editorNode,
+  onBlocked,
   commentsStyle,
   onRemove,
   onSetEditing,
@@ -291,6 +292,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
   comments: ReviewComment[];
   editing: EditingTarget | null;
   editorNode: ReactNode;
+  onBlocked(): void;
   commentsStyle: object;
   onRemove(comment: ReviewComment): void;
   onSetEditing(next: EditorRequest): void;
@@ -427,6 +429,8 @@ const ReviewParagraph = memo(function ReviewParagraph({
       listItemExtras={listExtras}
       onTargetPress={openTargetEditor}
       targetExtras={targetExtras}
+      editingPath={activeTarget && activeTarget.kind !== "response" ? activeTarget.path : undefined}
+      onBlocked={onBlocked}
       annotatedTargets={[...resolvedTargets.map(entry => entry.target), ...(activeTarget ? [activeTarget] : [])]}
     />
   );
@@ -1089,17 +1093,29 @@ function ReviewAssistantMessage({
   const toast = useToast();
   const conflict = editing?.original ? editConflict(editing.original) : false;
   const unsaved = conflict || draft !== (editing?.original?.text ?? "");
+  const editorView = useRef<View | null>(null);
+  const revealEditor = useCallback(() => {
+    if (layout.platform !== "web" || !editorView.current) return;
+    const node = editorView.current as unknown as { scrollIntoView?(options: { block: string; behavior: string }): void };
+    node.scrollIntoView?.({ block: "center", behavior: "instant" });
+  }, [layout.platform]);
+  // The host's floating bottom controls can cover Save or Cancel after
+  // the reader navigates back to a heading. Reveal both without refocusing.
+  const onBlocked = useCallback(() => {
+    revealEditor();
+    toast.show(t("finishComment"));
+  }, [revealEditor, toast, t]);
   const lastTap = useRef<{ anchor: CommentAnchor; time: number; source: string } | null>(null);
   const openEditor = useCallback(({ draft, trigger, ...anchor }: EditorRequest) => {
     lastTap.current = null;
     if (unsaved) {
-      toast.show(t("finishComment"));
+      onBlocked();
       return;
     }
     editorSelection.current = undefined;
     setFocusEditor(true);
     setEditor({ anchor, atOpen: paragraphStream.current!.text, draft, trigger });
-  }, [unsaved, toast, t]);
+  }, [unsaved, onBlocked]);
   function closeEditor() {
     // Paragraph gestures have no button, and a moved or deleted card can unmount its own.
     if (layout.platform === "web") editor?.trigger?.current?.focus();
@@ -1108,10 +1124,9 @@ function ReviewAssistantMessage({
   // Reveal the mounted editor before the next paint. A delayed scroll can
   // move Save under a user's finger and steal focus from a different target.
   const editorRef = useCallback((view: View | null) => {
-    if (!view || layout.platform !== "web") return;
-    const node = view as unknown as { scrollIntoView?(options: { block: string; behavior: string }): void };
-    node.scrollIntoView?.({ block: "center", behavior: "instant" });
-  }, [layout.platform]);
+    editorView.current = view;
+    if (view && focusEditor) revealEditor();
+  }, [focusEditor, revealEditor]);
 
   const spacing = messageCardSpacing(layout);
   const styles = useMemo(
@@ -1268,7 +1283,7 @@ function ReviewAssistantMessage({
   // The inline editor renders either at chunk level (paragraph comments) or
   // inside the tapped list item (per-item comments).
   const editorNode = editor && editing ? (
-    <View ref={focusEditor ? editorRef : undefined} style={styles.editor}>
+    <View ref={editorRef} style={styles.editor}>
       {!resolved && <Text style={styles.cancelText} numberOfLines={3}>
         {t("sourceChanged")} · {shortenQuote(editing.codeAnchor?.lineText ?? editing.paragraphText)}
       </Text>}
@@ -1374,6 +1389,7 @@ function ReviewAssistantMessage({
           comments={byParagraph.get(index) ?? NO_COMMENTS}
           editing={resolved?.paragraphIndex === index ? resolved : null}
           editorNode={resolved?.paragraphIndex === index ? editorNode : null}
+          onBlocked={onBlocked}
           commentsStyle={styles.comments}
           onRemove={removeSourceComment}
           onSetEditing={openEditor}

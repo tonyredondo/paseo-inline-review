@@ -60,8 +60,8 @@ test("structured blocks preserve precise kind and streamed prefixes without matc
 });
 
 test("review quotes identify embedded images by position and label, and keep normal file locations", () => {
-  const quote = (url: string) => {
-    const target = imageReviewTarget({ type: "image", alt: "Chart", url }, [0], 1);
+  const quote = (url: string, alt = "Chart") => {
+    const target = imageReviewTarget({ type: "image", alt, url }, [0], 1);
     const comment = reviewCommentSchema.parse({
       agentId: "a", messageId: "m", paragraphIndex: 0, paragraphText: `![Chart](${url})`,
       id: "image", text: "Check the axis", target, createdAt: "2026-10-01", status: "pending",
@@ -70,6 +70,7 @@ test("review quotes identify embedded images by position and label, and keep nor
   };
   assert.equal(quote("data:image/png;base64,ABCD0123456789"), "Image 2 · Chart");
   assert.equal(quote("file:///demo/report.png"), "Image 2 · Chart: file:///demo/report.png");
+  assert.equal(quote("file:///demo/report.png", " Imagen "), "Image 2: file:///demo/report.png");
 });
 
 test("general response comments are first and round-trip with targeted and legacy comments", () => {

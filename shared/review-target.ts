@@ -36,11 +36,17 @@ export function imageReviewTarget(image: Extract<InlineToken, { type: "image" }>
   return { kind: "image", path, imageIndex, url: image.url, alt: image.alt };
 }
 
+/** Generic labels supplied by the agent add nothing to a filename or image number. */
+export function descriptiveImageAlt(value: string): string {
+  const alt = value.trim();
+  return /^(?:image|imagen)$/i.test(alt) ? "" : alt;
+}
+
 export function reviewTargetLabel(target: ReviewTarget): string {
   switch (target.kind) {
     case "response": return "Entire response";
     case "table-cell": return `${target.row === -1 ? "Table header" : `Table row ${target.row + 1}`} · ${target.header[target.column] || `Column ${target.column + 1}`}`;
-    case "image": return `Image ${target.imageIndex + 1}${target.alt && !/^image$/i.test(target.alt) ? ` · ${target.alt}` : ""}`;
+    case "image": return [`Image ${target.imageIndex + 1}`, descriptiveImageAlt(target.alt)].filter(Boolean).join(" · ");
     case "block": return ({ heading: "Heading", quote: "Quote", alert: "Callout", details: "Details", footnote: "Footnote" })[target.blockKind];
   }
 }

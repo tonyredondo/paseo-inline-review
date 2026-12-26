@@ -1,6 +1,6 @@
 import { appendReviewParagraph, isImageParagraph, locateReviewComment, type CommentAnchor } from "../shared/review.ts";
 import { createStableReferenceDefinitions } from "./markdown-stream.ts";
-import { reviewParagraphSource } from "../shared/markdown-parse.ts";
+import { createBlockScanner, reviewParagraphSource } from "../shared/markdown-parse.ts";
 
 /** Project an open editor onto the current answer without changing its original anchor. */
 export function locateDraft<T extends CommentAnchor>(
@@ -45,9 +45,7 @@ export function createStableParagraphs() {
   let committed: string[] = [];
   let grouped: string[] = [];
   let currentLines: string[] = [];
-  let inFence = false;
-  let fenceLength = 3;
-  let inDetails = false;
+  let scope = createBlockScanner();
   let lastResult: string[] = [];
   let hasUpdated = false;
   const diagnostics: StableParagraphDiagnostics = {
@@ -64,9 +62,7 @@ export function createStableParagraphs() {
     committed = [];
     grouped = [];
     currentLines = [];
-    inFence = false;
-    fenceLength = 3;
-    inDetails = false;
+    scope = createBlockScanner();
   }
 
   function classify(index: number, labels: Map<string, string>): void {
@@ -95,22 +91,8 @@ export function createStableParagraphs() {
   }
 
   function processCompleteLine(line: string): void {
-    const fence = /^\s*(`{3,})/.exec(line);
-    if (fence) {
-      if (!inFence) {
-        inFence = true;
-        fenceLength = fence[1].length;
-      } else if (fence[1].length >= fenceLength) {
-        inFence = false;
-      }
-      currentLines.push(line);
-      return;
-    }
-    if (!inFence) {
-      if (/^\s*<details\b/i.test(line)) inDetails = true;
-      else if (/^\s*<\/details>/i.test(line)) inDetails = false;
-    }
-    if (!inFence && !inDetails && line.trim().length === 0) {
+    scope.read(line);
+    if (!scope.inside && line.trim().length === 0) {
       commitCurrent();
       return;
     }

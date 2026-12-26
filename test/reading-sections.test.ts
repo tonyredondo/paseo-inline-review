@@ -55,6 +55,15 @@ test("a document title and introduction stay visible, subheadings stay inside th
   assert.deepEqual(plan("A\n===\nBody\n\nB\n===\nMore")?.sections.map(s => s.title), ["A", "B"]);
 });
 
+test("only headings outside disclosures and code examples become reading controls", () => {
+  const hidden = "<details>\n<summary>Outer</summary>\n<details>\nNested\n</details>\n\n## A\nInside\n\n## B\nInside\n</details>";
+  assert.equal(plan(hidden), null);
+  const intro = "<details><summary>Output</summary>Text</details>";
+  const sample = "~~~md\n## Example\nBody\n~~~";
+  assert.deepEqual(plan([intro, "## First", sample, "## Second", "Body"].join("\n\n"))?.sections.map(s => s.title),
+    ["First", "Second"]);
+});
+
 test("labels use the visible words, with only a short literal excerpt in the outline", () => {
   const text = "The original sentence. ".repeat(100);
   const outline = plan("## **First _with_ words**\n" + text + "\n## Notes\n~~Completed~~ Still working.");

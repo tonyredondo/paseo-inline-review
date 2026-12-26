@@ -43,10 +43,10 @@ function isBody(block: Block) {
 export function buildReadingPlan(
   paragraphs: readonly string[], refs: Map<string, string>, identity: string, source: string,
 ): ReadingPlan | null {
-  // Inspect the original indentation before paragraph trimming. Tilde
-  // fences and HTML code examples aren't recognized by our block parser.
+  // Inspect indentation before paragraph trimming. HTML code examples
+  // aren't recognized by our block parser.
   if (!/^(?: {0,3}#{1,6}\s|(?:=+|-+)[ \t]*$)/m.test(source) ||
-      /^(?:[ \t]*(?:~{3}|<(?:pre|code)\b)|(?: {4}|\t)[ \t]*#{1,6}\s)/im.test(source)) return null;
+      /^(?:[ \t]*<(?:pre|code)\b|(?: {4}|\t)[ \t]*#{1,6}\s)/im.test(source)) return null;
 
   const docs = paragraphs.map((text, i) => compileMarkdown(text, refs, `${identity}:${i}`));
   const headings = docs.flatMap(doc => doc.blocks.filter(b => b.kind === "heading"));

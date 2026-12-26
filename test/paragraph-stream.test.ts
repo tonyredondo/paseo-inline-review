@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { createStableParagraphs, locateDraft } from "../client/paragraph-stream.ts";
 import { createCodeLineAnchor, locateReviewComment, splitParagraphs } from "../shared/review.ts";
-import { extractRefDefs } from "../shared/markdown-parse.ts";
+import { extractRefDefs, parseBlocks } from "../shared/markdown-parse.ts";
 
 test("late photo definitions join a gallery without consuming unresolved or fenced captions", () => {
   const a = "![A [v1]]( /a.jpg 'Photo' )";
@@ -208,6 +208,58 @@ test("an unchanged snapshot reuses its paragraph array", () => {
   const first = paragraphs.update("one\n\ntwo");
   assert.equal(paragraphs.update("one\n\ntwo"), first);
 });
+
+test("adjacent disclosures keep each body intact through streaming, including quoted closing tags", () => {
+  const first = "<details><summary>One</summary>first</details>";
+  const second = "<details><summary>Two</summary>Use ``</details>`` here.\n\nLast paragraph.\n</details>";
+  const source = first + second + "\n\n## Next";
+  const stream = createStableParagraphs();
+  for (let i = 1; i <= source.length; i++) stream.update(source.slice(0, i));
+  assert.deepEqual(splitParagraphs(source), [first + second, "## Next"]);
+  assert.deepEqual(stream.update(source), [first + second, "## Next"]);
+  assert.deepEqual(parseBlocks(first + second), [
+    { kind: "details", summary: "One", lines: ["first"] },
+    { kind: "details", summary: "Two", lines: ["Use ``</details>`` here.", "", "Last paragraph."] },
+  ]);
+});
+
+test("a line starting with inline code never swallows the next section or its photo references", () => {
+  const snippet = "```use `small` here```";
+  const parts = [snippet, "## Next", "![Screen][shot]"];
+  const source = [...parts, "[shot]: /screen.png"].join("\n\n");
+  const stream = createStableParagraphs();
+  for (let i = 1; i <= source.length; i++) stream.update(source.slice(0, i));
+  assert.deepEqual(stream.update(source), parts);
+  assert.deepEqual(splitParagraphs(source), parts);
+  assert.deepEqual([...stream.refs], [["shot", "/screen.png"]]);
+  assert.deepEqual(parseBlocks(snippet), [{ kind: "p", lines: [snippet] }]);
+});
+
+test("blank lines split after the outer details close, including one-line disclosures", () => {
+  const outer = "<details>\n<summary>Report</summary>\n<details>\nNested\n</details>\n\nConclusion\n</details>";
+  const inline = "<details><summary>Tests</summary>OK</details>";
+  const parts = [outer, inline, "Next", "End"];
+  const source = parts.join("\n\n");
+  const stream = createStableParagraphs();
+  for (const line of source.split("\n")) stream.update(stream.text + line + "\n");
+  assert.deepEqual(stream.update(source + "\n"), parts);
+  assert.deepEqual(splitParagraphs(source), parts);
+});
+
+for (const fence of ["```", "~~~~"]) {
+  test(`only a matching standalone fence ends ${fence} code or enables image references`, () => {
+    const code = [fence + "sh", "", "[shot]: /wrong.png", "## Example", "~~~", "```js"].join("\n");
+    const sample = [fence + "md", code, fence + fence[0]].join("\n");
+    const source = [sample, "![Photo][shot]", "[shot2]: /ok.png"].join("\n\n");
+    const stream = createStableParagraphs();
+    for (let i = 1; i <= source.length; i++) stream.update(source.slice(0, i));
+    assert.deepEqual(parseBlocks(sample), [{ kind: "code", language: "md", text: code }]);
+    assert.deepEqual(stream.update(source), [sample, "![Photo][shot]"]);
+    assert.deepEqual(splitParagraphs(source), [sample, "![Photo][shot]"]);
+    assert.deepEqual([...stream.refs], [["shot2", "/ok.png"]]);
+    assert.deepEqual([...extractRefDefs(source)], [["shot2", "/ok.png"]]);
+  });
+}
 
 test("details retain nested Markdown and blank lines at every streaming boundary", () => {
   const details = "<details>\n<summary>Devices</summary>\n\n| Name | Price |\n| --- | --- |\n| Phone | 20 |\n\n```html\n</details>\n```\n\n![Diagram](/tmp/image.png)\n</details>";

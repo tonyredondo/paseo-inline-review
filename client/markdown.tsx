@@ -2,7 +2,7 @@ import { readableInk, withAlpha } from "./colors";
 import { useReviewTranslation } from "./translations";
 import { extractRefDefs, type Block, type InlineToken, type LocalFileResolver, type LocalFileTarget } from "../shared/markdown-parse";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Fragment, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { MarkdownSpan } from "./markdown-span";
 import {
@@ -17,6 +17,7 @@ import {
 } from "../shared/review";
 import { highlightCode, type CodeToken } from "../shared/syntax";
 import { FlatList, Icon } from "@getpaseo/plugin/client/ui";
+import { useDisclosureHeader } from "./web";
 import { useCopy } from "./use-copy";
 import { openExternalUrl } from "@getpaseo/plugin/client";
 import { compileMarkdown } from "./markdown-compile";
@@ -30,6 +31,8 @@ type MarkdownReviewProps = {
   onTargetPress?: (target: ReviewTarget, event?: unknown, explicit?: boolean) => void;
   targetExtras?: (path: number[]) => ReactNode;
   blockPath?: number[];
+  editingPath?: readonly number[];
+  onBlocked?(): void;
   annotatedTargets?: readonly ReviewTarget[];
 };
 
@@ -270,21 +273,35 @@ function DetailsView({
   reviewProps?: MarkdownReviewProps;
 }) {
   const t = useReviewTranslation();
-  const [open, setOpen] = useState(false);
+  const { blockPath, editingPath } = reviewProps ?? {};
+  // The summary's own editor sits outside the body. Only a descendant
+  // needs this disclosure open, including after a reading-mode change.
+  const editing = !!(blockPath && editingPath && editingPath.length > blockPath.length &&
+    blockPath.every((index, depth) => index === editingPath[depth]));
+  const [open, setOpen] = useState(editing);
+  const [focused, setFocused] = useState(false);
+  useLayoutEffect(() => { if (editing) setOpen(true); }, [editing]);
+  const { header, toggle } = useDisclosureHeader(open, setOpen);
   return (
     <View
       style={{
-        borderColor: theme.colors.border,
+        borderColor: focused ? theme.colors.accent : theme.colors.border,
         borderWidth: 1,
         borderRadius: 8,
         backgroundColor: theme.colors.surface2,
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center" }}><Pressable
+        ref={header}
         accessibilityRole="button"
+        aria-expanded={open}
         accessibilityLabel={t("toggleDetails", { label: block.summary || t("details") })}
-        onPress={() => setOpen((value) => !value)}
-        style={{ flex: 1, flexDirection: "row", alignItems: "center", paddingHorizontal: 10, paddingVertical: 8, gap: 6 }}
+        onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
+        onPress={() => {
+          if (editing) reviewProps?.onBlocked?.();
+          else toggle();
+        }}
+        style={{ flex: 1, flexDirection: "row", alignItems: "center", minHeight: 44, paddingHorizontal: 10, paddingVertical: 8, gap: 6 }}
       >
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{open ? "▼" : "▶"}</Text>
         <MarkdownSpan style={{ color: theme.colors.foreground, fontWeight: "700", flex: 1, fontSize: theme.fontSize?.content ?? (compact ? 13 : 14) }}>
@@ -968,6 +985,8 @@ export function MarkdownText({
   onTargetPress,
   targetExtras,
   blockPath = [],
+  editingPath,
+  onBlocked,
   annotatedTargets,
 }: {
   text: string;
@@ -1004,6 +1023,8 @@ export function MarkdownText({
   onTargetPress?: MarkdownReviewProps["onTargetPress"];
   targetExtras?: MarkdownReviewProps["targetExtras"];
   blockPath?: number[];
+  editingPath?: MarkdownReviewProps["editingPath"];
+  onBlocked?: MarkdownReviewProps["onBlocked"];
   annotatedTargets?: MarkdownReviewProps["annotatedTargets"];
 }) {
   const t = useReviewTranslation();
@@ -1047,14 +1068,14 @@ export function MarkdownText({
         if (section && blockTarget && onToggleSection) {
           return (
             <Fragment key={index}>
-              <ReadingHeading theme={theme} compact={compact} section={section} onToggle={onToggleSection}
+              <ReadingHeading theme={theme} compact={compact} section={section} onToggle={onToggleSection} onBlocked={onBlocked}
                 onComment={() => onTargetPress?.(blockTarget, undefined, true)} />
               {section.open && targetExtras?.(path)}
             </Fragment>
           );
         }
         const blockPress = blockTarget ? (event?: unknown) => onTargetPress?.(blockTarget, event) : undefined;
-        const nestedReview = { onTargetPress, targetExtras, annotatedTargets, blockPath: path };
+        const nestedReview = { onTargetPress, targetExtras, annotatedTargets, editingPath, onBlocked, blockPath: path };
         const markedCells = block.kind === "table" ? new Set((annotatedTargets ?? []).flatMap(target =>
           target.kind === "table-cell" && isReviewTargetAtPath(target, path) ? [`${target.row}:${target.column}`] : [],
         )) : null;

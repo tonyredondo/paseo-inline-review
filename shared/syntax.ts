@@ -116,7 +116,8 @@ const ALIASES: Record<string, string> = {
 
 export function normalizeLanguage(language: string): string {
   const key = language.trim().toLowerCase();
-  return ALIASES[key] ?? key;
+  const alias = ALIASES[key];
+  return typeof alias === "string" ? alias : key;
 }
 
 type Scanner = {
@@ -124,7 +125,6 @@ type Scanner = {
   lineComments: string[];
   blockComments: [string, string][];
   stringDelims: string[];
-  tripleStringDelims?: [string, string][];
   caseInsensitive: boolean;
   builtinSet: Set<string>;
   /** HTML mode: tag names, attributes and text need structural context. */
@@ -145,7 +145,7 @@ function words(packed: string): string[] {
 
 function profile(kind: Profile): Pick<
   ScannerTemplate,
-  "lineComments" | "blockComments" | "stringDelims" | "tripleStringDelims" | "caseInsensitive"
+  "lineComments" | "blockComments" | "stringDelims" | "caseInsensitive"
 > {
   switch (kind) {
     case C_TEMPLATE:
@@ -157,7 +157,7 @@ function profile(kind: Profile): Pick<
     case HASH_QUOTES:
       return { lineComments: ["#"], blockComments: [], stringDelims: ["\"", "'"], caseInsensitive: false };
     case PYTHON:
-      return { lineComments: ["#"], blockComments: [], stringDelims: ["\"", "'"], tripleStringDelims: [["\"\"\"", "\"\"\""], ["'''", "'''"]], caseInsensitive: false };
+      return { lineComments: ["#"], blockComments: [], stringDelims: ["\"\"\"", "'''", "\"", "'"], caseInsensitive: false };
     case POWERSHELL:
       return { lineComments: ["#"], blockComments: [["<#", "#>"]], stringDelims: ["\"", "'"], caseInsensitive: true };
     case JSON_PROFILE:
@@ -181,7 +181,7 @@ function scannerTemplate(language: string): ScannerTemplate | null {
   const cached = scannerTemplates.get(language);
   if (cached) return cached;
   const packed = PACKED_FAMILIES[language];
-  if (!packed) return null;
+  if (!Array.isArray(packed)) return null;
   const config = profile(packed[2]);
   const normalize = (word: string): string => config.caseInsensitive ? word.toLowerCase() : word;
   const template: ScannerTemplate = {
@@ -218,11 +218,12 @@ function isKeyword(scanner: Scanner, word: string): boolean {
   return scanner.keywordSet.has(probe);
 }
 
-/** Highlights code into per-line tokens. Pure and language-aware. */
+/** Empty rows have zero tokens so the renderer reserves a full line for them. */
 export function highlightCode(code: string, language: string): CodeToken[][] {
   const normalized = normalizeLanguage(language);
   if (normalized === "diff") {
     return code.split("\n").map((line) => {
+      if (!line) return [];
       if (line.startsWith("+")) return [{ type: "added" as const, text: line }];
       if (line.startsWith("-")) return [{ type: "removed" as const, text: line }];
       if (line.startsWith("@@") || line.startsWith("**")) return [{ type: "meta" as const, text: line }];
@@ -231,7 +232,7 @@ export function highlightCode(code: string, language: string): CodeToken[][] {
   }
   const template = scannerTemplate(normalized);
   if (!template) {
-    return code.split("\n").map((line) => [{ type: "plain" as const, text: line }]);
+    return code.split("\n").map(line => line ? [{ type: "plain" as const, text: line }] : []);
   }
   // Per-highlight structural state stays isolated; the expensive word sets
   // and delimiter profiles are immutable and shared by language.
@@ -254,6 +255,7 @@ export function highlightCode(code: string, language: string): CodeToken[][] {
         lines.push(current);
         current = [];
       }
+      if (!parts[part]) continue;
       const previous = current[current.length - 1];
       if (previous && previous.type === type) {
         previous.text += parts[part];
@@ -287,7 +289,7 @@ export function highlightCode(code: string, language: string): CodeToken[][] {
     const openDelim = scanner.stringDelims.find((candidate) => rest.startsWith(candidate));
     if (openDelim) {
       let j = i + openDelim.length;
-      while (j < code.length && code[j] !== openDelim) {
+      while (j < code.length && !code.startsWith(openDelim, j)) {
         if (code[j] === "\\") j += 2;
         else j += 1;
       }
@@ -295,14 +297,6 @@ export function highlightCode(code: string, language: string): CodeToken[][] {
       // JSON object keys read better in the type color than as plain strings.
       const isJsonKey = normalized === "json" && /^\s*:/.test(code.slice(i + consumed.length));
       push(isJsonKey ? "type" : "string", consumed);
-      i += consumed.length;
-      continue;
-    }
-    const tripleMatch = scanner.tripleStringDelims?.find((pair) => rest.startsWith(pair[0]));
-    if (tripleMatch) {
-      const end = code.indexOf(tripleMatch[1], i + tripleMatch[0].length);
-      const consumed = end === -1 ? rest : code.slice(i, end + tripleMatch[1].length);
-      push("string", consumed);
       i += consumed.length;
       continue;
     }

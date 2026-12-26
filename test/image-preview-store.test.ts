@@ -392,6 +392,42 @@ test("retry forces a new full payload even when a cached file version exists", a
   release(); store.dispose();
 });
 
+test("returning to a skipped compact thumbnail offers manual load instead of a permanent spinner", async () => {
+  const store = createImagePreviewStore({ mountDelayMs: 0, concurrency: 1 });
+  let finish!: (value: ReturnType<typeof ready>) => void;
+  const release = store.retain("busy", () => new Promise(resolve => { finish = resolve; }), () => {});
+  const load = async () => ready();
+  store.retain("photo", load, () => {})();
+  finish(ready());
+  await settle();
+  const states: string[] = [];
+  const leave = store.retain("photo", load, state => states.push(state.status), { autoLoad: false });
+  try {
+    assert.deepEqual(states, ["idle"]);
+    store.retry("photo");
+    await settle();
+    assert.deepEqual(states, ["idle", "loading", "ready"]);
+  } finally { leave(); release(); store.dispose(); }
+});
+
+test("a slow thumbnail does not pin every photo scrolled past while another row waits", async () => {
+  const store = createImagePreviewStore({ mountDelayMs: 0, concurrency: 1, maxEntries: 4 });
+  let finish!: (value: ReturnType<typeof ready>) => void;
+  const release = store.retain("busy", () => new Promise(resolve => { finish = resolve; }), () => {});
+  const calls: string[] = [];
+  const load = async ({ path }: { path: string }) => { calls.push(path); return ready(); };
+  const leave = store.retain("visible", load, () => {});
+  store.retain("visible", load, () => {})();
+  try {
+    for (let i = 0; i < 50; i++) store.retain(String(i), load, () => {})();
+    assert.equal(store.diagnostics().queued, 1);
+    assert.ok(store.diagnostics().entries <= 4);
+    finish(ready());
+    await settle();
+    assert.deepEqual(calls, ["visible"]);
+  } finally { leave(); release(); store.dispose(); }
+});
+
 test("fully abandoned queues release their entries after the last active RPC", async () => {
   const store = createFullImagePreviewStore({ concurrency: 1, maxEntries: 1 });
   let resolve!: (value: ReturnType<typeof ready>) => void;

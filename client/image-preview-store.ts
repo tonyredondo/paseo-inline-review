@@ -42,7 +42,6 @@ type Entry = {
   interests: number;
   loader: Loader;
   timer: ReturnType<typeof setTimeout> | null;
-  queued: boolean;
   running: boolean;
   force: boolean;
   touchedAt: number;
@@ -75,7 +74,7 @@ export function createImagePreviewStore({
   cancel?: (timer: ReturnType<typeof setTimeout>) => void;
 } = {}) {
   const entries = new Map<string, Entry>();
-  const queue: string[] = [];
+  const queue = new Set<string>();
   const scopes = new WeakMap<object, number>();
   let nextScope = 0;
   let active = 0;
@@ -109,7 +108,7 @@ export function createImagePreviewStore({
   function evict(): void {
     if (entries.size <= maxEntries && cachedBytes <= maxBytes) return;
     for (const [key, entry] of entries) {
-      if (entry.interests > 0 || entry.running || entry.queued) continue;
+      if (entry.interests > 0 || entry.running) continue;
       entries.delete(key);
       cachedBytes -= entryBytes(entry);
       if (entries.size <= maxEntries && cachedBytes <= maxBytes) break;
@@ -127,25 +126,24 @@ export function createImagePreviewStore({
 
   function enqueue(key: string, force = false): void {
     const entry = entries.get(key);
-    if (!entry || disposed || entry.running || entry.queued || entry.interests === 0) return;
+    if (!entry || disposed || entry.running || queue.has(key) || entry.interests === 0) return;
     if (!force && entry.ready && now() - entry.loadedAt < cacheTtlMs) {
       hits += 1;
       return;
     }
     misses += 1;
-    entry.queued = true;
+    queue.add(key);
     entry.force = force;
     if (!keepPreviousOnRefresh || !entry.ready) publish(entry, { status: "loading" });
-    queue.push(key);
     drain();
   }
 
   function drain(): void {
-    while (!disposed && active < concurrency && queue.length > 0) {
-      const key = queue.shift()!;
+    for (const key of queue) {
+      if (disposed || active >= concurrency) break;
+      queue.delete(key);
       const entry = entries.get(key);
       if (!entry) continue;
-      entry.queued = false;
       if (entry.interests === 0) continue;
       entry.running = true;
       active += 1;
@@ -160,6 +158,12 @@ export function createImagePreviewStore({
       void request
         .then((result) => {
           if (disposed) return;
+          // A remount can still join the active RPC. If nobody returned, don't
+          // evict images the user saw to cache an abandoned first load.
+          if (!entry.interests && !entry.ready) {
+            entries.delete(key);
+            return;
+          }
           if (result.ok && result.unchanged && entry.ready && result.fileVersion === entry.ready.fileVersion) {
             publish(entry, entry.ready);
             return;
@@ -189,8 +193,6 @@ export function createImagePreviewStore({
           drain();
         });
     }
-    // Draining can unpin abandoned queued entries after the last active reply.
-    evict();
   }
 
   function retain(
@@ -208,7 +210,7 @@ export function createImagePreviewStore({
       entry = {
         path, maxEdge, quality,
         state: { status: "idle" }, ready: null, listeners: new Set(), interests: 0, loader,
-        timer: null, queued: false, running: false, force: false, touchedAt: now(), loadedAt: 0,
+        timer: null, running: false, force: false, touchedAt: now(), loadedAt: 0,
       };
       entries.set(key, entry);
     } else {
@@ -246,6 +248,11 @@ export function createImagePreviewStore({
         cancel(current.timer);
         current.timer = null;
       }
+      // No request will report a result for a canceled queue entry. A compact
+      // remount needs the manual load action, not an orphaned loading state.
+      if (current.interests === 0 && queue.delete(key)) {
+        current.state = current.ready ?? { status: "idle" };
+      }
       evict();
     };
   }
@@ -260,7 +267,7 @@ export function createImagePreviewStore({
   function dispose(): void {
     if (disposed) return;
     disposed = true;
-    queue.length = 0;
+    queue.clear();
     for (const entry of entries.values()) {
       if (entry.timer) cancel(entry.timer);
       entry.timer = null;
@@ -279,7 +286,7 @@ export function createImagePreviewStore({
       maxBytes = limits.maxBytes;
       evict();
     },
-    diagnostics: () => ({ active, queued: queue.length, entries: entries.size, cachedBytes, hits, misses, maxActive, maxEntries, maxBytes }),
+    diagnostics: () => ({ active, queued: queue.size, entries: entries.size, cachedBytes, hits, misses, maxActive, maxEntries, maxBytes }),
   };
 }
 

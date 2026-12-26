@@ -1,5 +1,5 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type Ref } from "react";
 import { Dimensions, Platform, Pressable, Text, View, type LayoutChangeEvent } from "react-native";
 import type { CommentAnchor, ReviewComment } from "../shared/review";
@@ -196,16 +196,16 @@ function ReadingFooter({ theme, total, open, onRead }: {
   );
 }
 
-export function ReadingHeading({ theme, compact, section, onToggle, onComment }: Appearance & {
+export function ReadingHeading({ theme, compact, section, onToggle, onComment, onBlocked }: Appearance & {
   section: SectionHeader;
   onToggle(id: number): void;
   onComment(): void;
+  onBlocked?(): void;
 }) {
   const t = useReviewTranslation();
-  const toast = useToast();
   const { open, title, preview, pending, editing } = section;
   const { header, toggle } = useDisclosureHeader(open, () => {
-    if (editing) toast.show(t("finishComment"));
+    if (editing) onBlocked?.();
     else onToggle(section.id);
   });
   const [focused, setFocused] = useState(false);

@@ -325,6 +325,17 @@ test("highlightCode: keywords, strings, comments, numbers, functions", () => {
   assert.equal(joined, "function foo() { return 'a' }");
 });
 
+test("Python triple-quoted strings keep embedded quotes and blank lines inside the string", () => {
+  for (const quotes of ['"""', "'''"]) {
+    const code = [quotes + "Say " + quotes[0] + "return True" + quotes[0], "", "end" + quotes, "return True"];
+    const tokens = highlightCode(code.join("\n"), "py");
+    assert.deepEqual(tokens[0], [{ type: "string", text: code[0] }]);
+    assert.deepEqual(tokens[1], []);
+    assert.deepEqual(tokens[2], [{ type: "string", text: code[2] }]);
+    assert.equal(tokens[3][0].type, "keyword");
+  }
+});
+
 test("highlightCode: diff gets line colors", () => {
   const lines = highlightCode("+ added\n- removed\n@@ meta", "diff");
   assert.deepEqual(tokenTypesPerLine(lines, 0), ["added"]);
@@ -414,6 +425,27 @@ test("parseInline without refs leaves shortcut brackets as text", () => {
 test("<br> becomes a break token", () => {
   const tokens = parseInline("one <br> two");
   assert.deepEqual(inlineTypes(tokens), ["text", "break", "text"]);
+});
+
+test("tool and document shortcodes render a single emoji and unknown names stay literal", () => {
+  assert.deepEqual(parseInline(":wrench: :hammer: :memo: :book: :constructor:"), [
+    { type: "text", text: "🔧 🔨 📝 📖 :constructor:" },
+  ]);
+});
+
+test("unknown language names stay strings and do not build a language profile", () => {
+  for (const language of ["constructor", "__proto__"]) {
+    assert.equal(syntax.normalizeLanguage(language), language);
+    assert.deepEqual(syntax.highlightCode("let x", language), [[{ type: "plain", text: "let x" }]]);
+  }
+});
+
+test("backticks inside code spans keep punctuation and image examples literal", () => {
+  assert.deepEqual(parseInline("```example `![a](x)` here```"), [{ type: "code", text: "example `![a](x)` here" }]);
+  const table = first(parseBlocks("| Example | Text |\n| - | - |\n| ``x `|` y`` | OK |"));
+  assert.equal(table.kind, "table");
+  assert.deepEqual(table.rows[0][0].spans, [{ type: "code", text: "x `|` y" }]);
+  assert.equal(table.rows[0][1].text, "OK");
 });
 
 test("emoji shortcodes convert outside code spans", () => {
@@ -602,6 +634,23 @@ test("details parses summary and body", () => {
   assert.ok(det.kind === "details" && det.lines.join("\n").includes("Body paragraph."));
 });
 
+test("compact details keep their summary, body and the text on both sides", () => {
+  assert.deepEqual(parseBlocks("Before\n<details open><summary>Checks</summary>Passed</details>\nAfter"), [
+    { kind: "p", lines: ["Before"] },
+    { kind: "details", summary: "Checks", lines: ["Passed"] },
+    { kind: "p", lines: ["After"] },
+  ]);
+});
+
+test("a nested summary and literal details tags in a code sample stay inside their parent", () => {
+  const body = [
+    "<details>", "<summary>Inner</summary>", "Nested", "</details>",
+    "", "```html", "<summary>Example</summary>", "</details>", "```", "", "More",
+  ];
+  assert.deepEqual(parseBlocks(["<details>", "<summary>Outer</summary>", ...body, "</details>"].join("\n")),
+    [{ kind: "details", summary: "Outer", lines: body }]);
+});
+
 test("details body renders nested markdown blocks (code fence)", () => {
   const blocks = parseBlocks("<details>\n<summary>Code</summary>\n\n```go\nx := 1\n```\n\n</details>");
   assert.ok(blocks[0].kind === "details");
@@ -775,6 +824,20 @@ test("emails autolink as mailto", () => {
   assert.ok(link && link.type === "link" && link.url === "mailto:foo.bar@example.com");
 });
 
+test("long identifiers never turn into a partial email link alongside real addresses", () => {
+  const identifier = "a".repeat(8192);
+  const email = "a".repeat(60) + "+log@example.test";
+  const text = identifier + "@example.test and ";
+  assert.deepEqual(parseInline(text + email), [
+    { type: "text", text },
+    { type: "link", text: email, url: "mailto:" + email },
+  ]);
+  assert.deepEqual(parseInline("![Preview](data:image/png;base64," + identifier), [
+    { type: "text", text: "![Preview]" },
+    { type: "text", text: "(data:image/png;base64," + identifier },
+  ]);
+});
+
 test("emails inside code spans stay code", () => {
   const tokens = parseInline("config `user@example.com` stays");
   assert.ok(tokens.some((tk) => tk.type === "code" && tk.text === "user@example.com"));
@@ -830,6 +893,23 @@ test("bare urls keep balanced parens but drop unbalanced ones", () => {
   const unbalanced = parseInline("a (https://example.com/x) b");
   const link2 = unbalanced.find((tk) => tk.type === "link");
   assert.ok(link2 && link2.type === "link" && link2.url === "https://example.com/x");
+});
+
+test("bare links retain paired parentheses before a long punctuation suffix", () => {
+  const tail = ").".repeat(1024);
+  for (const prefix of ["https://", "www."]) {
+    const text = prefix + "example.test/guide_(mobile)";
+    assert.deepEqual(parseInline(text + tail), [
+      { type: "link", text, url: (prefix === "www." ? "https://" : "") + text },
+      { type: "text", text: tail },
+    ]);
+  }
+  const nested = "www.example.test/guide_(mobile_(1))";
+  assert.deepEqual(parseInline("(" + nested + "),next"), [
+    { type: "text", text: "(" },
+    { type: "link", text: nested, url: "https://" + nested },
+    { type: "text", text: "),next" },
+  ]);
 });
 
 test("angle-bracket destinations work", () => {

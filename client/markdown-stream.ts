@@ -1,37 +1,19 @@
 import { collectReference } from "../shared/markdown-parse.ts";
 
+// Published maps are snapshots. Mutable maps supplied by other callers
+// must still be inspected if the same instance is reused after an edit.
+const snapshots = new WeakSet<Map<string, string>>();
+
+export function isReferenceSnapshot(refs: Map<string, string>): boolean {
+  return snapshots.has(refs);
+}
+
 function sameDefinitions(left: Map<string, string>, right: Map<string, string>): boolean {
   if (left.size !== right.size) return false;
   for (const [label, target] of right) {
     if (left.get(label) !== target) return false;
   }
   return true;
-}
-
-const fencePattern = /^\s*(`{3,})/;
-
-type ReferenceScanState = {
-  inFence: boolean;
-  fenceLength: number;
-};
-
-function scanReferenceLine(
-  line: string,
-  state: ReferenceScanState,
-  references: Map<string, string>,
-): void {
-  const fence = fencePattern.exec(line);
-  if (fence) {
-    if (!state.inFence) {
-      state.inFence = true;
-      state.fenceLength = fence[1].length;
-    } else if (fence[1].length >= state.fenceLength) {
-      state.inFence = false;
-    }
-    return;
-  }
-  if (state.inFence) return;
-  collectReference(line, references);
 }
 
 /**
@@ -44,7 +26,7 @@ export function createStableReferenceDefinitions() {
   let previousText: string | null = null;
   let committedEnd = 0;
   let committed = new Map<string, string>();
-  let committedState: ReferenceScanState = { inFence: false, fenceLength: 3 };
+  let committedFence = "";
   let parses = 0;
   let publications = 0;
   let inspectedCharacters = 0;
@@ -56,7 +38,7 @@ export function createStableReferenceDefinitions() {
       if (newline < 0 || newline >= completeEnd) break;
       const line = text.slice(committedEnd, newline);
       inspectedCharacters += newline - committedEnd + 1;
-      scanReferenceLine(line, committedState, committed);
+      committedFence = collectReference(line, committed, committedFence);
       committedEnd = newline + 1;
     }
   }
@@ -66,7 +48,7 @@ export function createStableReferenceDefinitions() {
       fullScans += 1;
       committedEnd = 0;
       committed = new Map<string, string>();
-      committedState = { inFence: false, fenceLength: 3 };
+      committedFence = "";
     }
     const completeEnd = text.lastIndexOf("\n") + 1;
     scanCompleteLines(text, completeEnd);
@@ -75,7 +57,7 @@ export function createStableReferenceDefinitions() {
     if (committedEnd < text.length) {
       const trailing = text.slice(committedEnd);
       inspectedCharacters += trailing.length;
-      scanReferenceLine(trailing, { ...committedState }, next);
+      collectReference(trailing, next, committedFence);
     }
     previousText = text;
     return next;
@@ -87,6 +69,7 @@ export function createStableReferenceDefinitions() {
       const next = scan(text);
       if (current && sameDefinitions(current, next)) return current;
       current = next;
+      if (current.size) snapshots.add(current);
       publications += 1;
       return current;
     },

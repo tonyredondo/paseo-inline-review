@@ -289,6 +289,17 @@ test("gallery labels for generated image names follow the host language", () => 
   } finally { hooks.locale = "en"; }
 });
 
+test("a Spanish image placeholder uses the available filename and keeps descriptive labels", () => {
+  for (const locale of ["es", "en"]) {
+    hooks.locale = locale;
+    try {
+      const caption = render("![ Imagen ](/demo/Ajustes%20en%20móvil)");
+      assert.ok(caption.elements.some(el => el.props.accessibilityLabel === "Ajustes en móvil"));
+      assert.match(render("![Imagen de inicio](/demo/01.jpg)").text, /Imagen de inicio/);
+    } finally { hooks.locale = "en"; }
+  }
+});
+
 test("gallery captions decode fallback filenames once without touching paths or custom alt text", () => {
   for (const [url, label] of [
     ["file:///demo/Gu%C3%ADa%20(2).jpg", "Guía (2).jpg"],
@@ -1643,6 +1654,48 @@ test("bullet and numbered items in one paragraph have distinct anchors", () => {
     listItemExtras: (index: number) => { anchors.push(index); return null; },
   });
   assert.deepEqual(anchors, [0, 1, 2, 3]);
+});
+
+test("nested details retain the draft on remount and refuse to hide its editor", () => {
+  const text = "<details><summary>Outer</summary>\n> ## Heading\n</details>\n<details><summary>Other</summary>Body</details>";
+  let blocked = 0;
+  const props = { text, theme, compact: true, editingPath: [0, 0, 0], onBlocked: () => { blocked++; },
+    targetExtras: (path: number[]) => path.length === 3 ? "Draft editor" : null };
+  const result = render(text, props);
+  assert.match(result.text, /Draft editor/);
+  assert.doesNotMatch(result.text, /Body/);
+  const scope = new HookScope();
+  function outer(editingPath?: number[]) {
+    const tree = module.exports.MarkdownText({ ...props, editingPath });
+    const node = descendants(tree).find(el => (el.props.block as { summary?: string })?.summary === "Outer")!;
+    const rendered = scope.render(node.type as Component, node.props);
+    return descendants(rendered).find(el => el.props.accessibilityLabel === "Toggle Outer")!.props;
+  }
+  try {
+    const press = (path?: number[]) => (outer(path).onPress as () => void)();
+    press(props.editingPath);
+    assert.equal(outer(props.editingPath)["aria-expanded"], true);
+    assert.equal(blocked, 1);
+    assert.equal(outer()["aria-expanded"], true);
+    press([0]); // An editor on the summary itself is outside the disclosure.
+    assert.equal(outer([0])["aria-expanded"], false);
+    press();
+    assert.equal(outer()["aria-expanded"], true);
+  } finally { scope.dispose(); }
+});
+
+test("blank code lines occupy a selectable row before the next source line", () => {
+  for (const [language, code] of [["markdown", "first\n\nlast"], ["diff", "+added\n\nlast"], ["go", "/*\n\nlast */"]]) {
+    let selected = -1;
+    const result = render("~~~" + language + "\n" + code + "\n~~~", {
+      onCodeLinePress: (anchor: { lineIndex: number }) => { selected = anchor.lineIndex; },
+    });
+    const rows = result.elements.filter(el => el.type === "Pressable" && !el.props.accessibilityRole && el.props.onPress);
+    const blank = descendants(rows[1]).find(el => el.type === "Text");
+    assert.equal(blank?.props.children, " ", language);
+    (rows[2].props.onPress as () => void)();
+    assert.equal(selected, 2);
+  }
 });
 
 test("folded sections preserve heading, list, code and image targets in the same paragraph", () => {

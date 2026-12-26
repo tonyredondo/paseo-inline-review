@@ -43,17 +43,50 @@ export type Block =
   | { kind: "table"; header: TableCell[]; rows: TableCell[][] }
   | { kind: "hr" };
 
-const fencePattern = /^\s*(`{3,})/;
+// A backtick fence cannot have another backtick in its info string.
+const fencePattern = /^\s*(`{3,}(?=[^`]*$)|~{3,})/;
+// Share the same literal spans when scanning tags, columns and inline text.
+const codeSpan = /```(?:[^`]|`{1,2}(?!`))+```|``(?:[^`]|`(?!`))+``|`[^`]+`/.source;
+const detailsTags = new RegExp([codeSpan, /<details(?:\s[^>]*)?>|<\/details\s*>/.source].join("|"), "gi");
+const cellDelimiters = new RegExp([/\\./.source, codeSpan, /\|/.source].join("|"), "g");
 const indentedCodePattern = /^(?:    |\t)/;
 const headingPattern = /^(#{1,6})\s+(.*)$/;
 const bulletPattern = /^(\s*)[-*+]\s+(.*)$/;
 const orderedPattern = /^(\s*)(\d+)[.)]\s+(.*)$/;
 const quotePattern = /^(\s*)(>+)\s?(.*)$/;
 const hrPattern = /^\s*(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/;
-const detailsOpenPattern = /^\s*<details\b/i;
-const detailsClosePattern = /^\s*<\/details>/i;
-const summaryPattern = /^\s*<summary>(.*)<\/summary>\s*$/i;
+const detailsOpenPattern = /^\s*<details(?:\s[^>]*)?>/i;
 const footnoteDefPattern = /^\s*\[\^([^\]]+)\]:\s*(.*)$/;
+
+// A shorter run, the other marker, or a run followed by text is literal
+// code. Paragraphs, reference definitions and rendered blocks must agree.
+function nextFence(line: string, marker: string): string {
+  const match = fencePattern.exec(line);
+  if (!match) return marker;
+  if (!marker) return match[1];
+  return match[1].startsWith(marker) && !line.slice(match[0].length).trim() ? "" : marker;
+}
+
+/** Keep blank lines inside disclosures and code, including during streaming. */
+export function createBlockScanner() {
+  let fence = "";
+  let depth = 0;
+  return {
+    get inside() { return !!fence || depth > 0; },
+    read(line: string, stopAtClose = false) {
+      const previous = fence;
+      fence = nextFence(line, fence);
+      if (previous || fence || !line.includes("<") || (!depth && !detailsOpenPattern.test(line))) return;
+      for (const tag of line.matchAll(detailsTags)) {
+        if (tag[0][0] === "`") continue;
+        if (tag[0][1] !== "/") depth++;
+        // The block parser consumes one disclosure. Paragraph splitting
+        // also needs any following disclosure that starts on this line.
+        else if (depth && --depth === 0 && stopAtClose) return tag;
+      }
+    },
+  };
+}
 
 function cellText(value: string): string {
   return value.trim().replace(/\\\|/g, "|");
@@ -67,7 +100,7 @@ function splitTableRow(line: string): string[] | null {
   let start = 0;
   // Only actual delimiters set the column for a review. An unfinished
   // code span in a streaming row must not hide the rest of the columns.
-  for (const match of row.matchAll(/\\.|`[^`]+`|\|/g)) {
+  for (const match of row.matchAll(cellDelimiters)) {
     if (match[0] !== "|") continue;
     if (match.index > 0) cells.push(cellText(row.slice(start, match.index)));
     start = match.index + 1;
@@ -121,47 +154,42 @@ export function parseBlocks(text: string): Block[] {
       index += 1;
       continue;
     }
-    if (detailsOpenPattern.test(line)) {
-      // <details>/<summary> collapsible section. Body lines are kept for the
-      // renderer to parse as nested markdown.
-      index += 1;
-      const inner: string[] = [];
-      while (index < lines.length && !detailsClosePattern.test(lines[index])) {
-        inner.push(lines[index]);
-        index += 1;
-      }
-      if (index < lines.length) index += 1; // consume </details>
-      let summary = "";
+    const opening = detailsOpenPattern.exec(line);
+    if (opening) {
+      const scope = createBlockScanner();
       const body: string[] = [];
-      for (const innerLine of inner) {
-        const summaryMatch = summaryPattern.exec(innerLine);
-        if (summaryMatch) {
-          summary = summaryMatch[1];
-        } else if (!summary && /^\s*<summary>/i.test(innerLine)) {
-          // Summary split across lines: capture tag lines into the summary.
-          continue;
-        } else {
-          body.push(innerLine);
+      const start = index;
+      while (index < lines.length) {
+        const part = lines[index];
+        const close = scope.read(part, true);
+        const content = part.slice(index === start ? opening[0].length : 0, close?.index);
+        if (content.trim() || (index !== start && !close)) body.push(content);
+        index++;
+        if (close) {
+          const rest = part.slice(close.index + close[0].length).trimStart();
+          if (rest) lines[--index] = rest;
+          break;
         }
       }
-      blocks.push({ kind: "details", summary, lines: body });
+      // Only a leading summary belongs to this disclosure. Preserve nested
+      // summaries and literal HTML inside fenced examples for the next parse.
+      const inner = body.join("\n");
+      const label = /^\s*<summary(?:\s[^>]*)?>([\s\S]*?)<\/summary\s*>/i.exec(inner);
+      const rest = label ? inner.slice(label[0].length).replace(/^[ \t]*\n/, "") : "";
+      blocks.push({ kind: "details", summary: label?.[1].trim() ?? "", lines: label ? (rest ? rest.split("\n") : []) : body });
       continue;
     }
     const openFence = fencePattern.exec(line);
     if (openFence) {
-      // CommonMark: a fence is closed only by a backtick run at least as
-      // long as the opener — so ````markdown blocks can contain ``` code.
-      const fenceLength = openFence[1].length;
-      const closeFence = new RegExp("^\\s*`{" + fenceLength + ",}");
-      const language = /^\s*`{3,}\s*([\w#+.-]*)/.exec(line)?.[1] ?? null;
+      const language = /^\s*([\w#+.-]+)/.exec(line.slice(openFence[0].length))?.[1] ?? null;
       index += 1;
       const code: string[] = [];
-      while (index < lines.length && !closeFence.test(lines[index])) {
+      while (index < lines.length && nextFence(lines[index], openFence[1])) {
         code.push(lines[index]);
         index += 1;
       }
       index += 1; // consume the closing fence, or run past the end while streaming
-      blocks.push({ kind: "code", text: code.join("\n"), language: language && language.length > 0 ? language : null });
+      blocks.push({ kind: "code", text: code.join("\n"), language });
       continue;
     }
     const table = tableHeader(line, lines[index + 1]);
@@ -303,6 +331,7 @@ export function parseBlocks(text: string): Block[] {
       index < lines.length &&
       lines[index].trim().length > 0 &&
       !fencePattern.test(lines[index]) &&
+      !detailsOpenPattern.test(lines[index]) &&
       !headingPattern.test(lines[index]) &&
       !footnoteDefPattern.test(lines[index]) &&
       !refDefPattern.test(lines[index]) &&
@@ -362,12 +391,18 @@ export function compactQuotedImages(text: string): string {
 }
 
 const inlinePattern = new RegExp([
-  /\*\*(?:[^*]|\*(?!\*))+\*\*|__[^_]+__|~~[^~]+~~|`[^`]+`|\*[^*\n]+\*|_[^_\n]+_|<br\s*\/?>/.source,
+  codeSpan,
+  /\*\*(?:[^*]|\*(?!\*))+\*\*|__[^_]+__|~~[^~]+~~|\*[^*\n]+\*|_[^_\n]+_|<br\s*\/?>/.source,
   /\[!/.source + linkLabel + imageDestination + "?" + /\]/.source + imageDestination,
   /(!?)/.source + linkLabel + destination,
   "!" + linkLabel + "(?:" + reference + "|" + providerImagePath + ")?",
-  /\[[^\]]+\]\[[^\]]*\]|\[\^[^\]\s]+\]|\[[^\]]+\]|<https?:\/\/[^>\s]+>|https?:\/\/[^\s]+|www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:\/[^\s)]*)?|[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/.source,
+  /\[[^\]]+\]\[[^\]]*\]|\[\^[^\]\s]+\]|\[[^\]]+\]|<https?:\/\/[^>\s]+>|https?:\/\/[^\s]+/.source,
+  /www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:\/(?:[^\s()]|\((?:[^\s()]|\([^\s()]*\))*\))*)?/.source,
 ].join("|"), "g");
+// An unbounded local part retries every suffix of a log token or a partial
+// base64 image. Only scan for mail when needed, with the ASCII limit from RFC 5321.
+const inlineWithEmail = new RegExp(inlinePattern.source + "|" +
+  /([A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/.source, "g");
 
 /**
  * Consumes wrapped and indented continuation lines of a list item:
@@ -422,9 +457,12 @@ function consumeListContinuation(
 /** Reference link definition lines are removed from rendering and resolved. */
 const refDefPattern = /^\s{0,3}\[(?!\^)([^\]]+)\]:[ \t]*(?:<([^>\n]+)>(?=\s|$)|([^\s<]\S*))/;
 
-export function collectReference(line: string, refs: Map<string, string>): void {
+export function collectReference(line: string, refs: Map<string, string>, fence: string): string {
+  const next = nextFence(line, fence);
+  if (fence || next) return next;
   const match = refDefPattern.exec(line);
   if (match) refs.set(match[1].toLowerCase(), match[2] ?? match[3]);
+  return "";
 }
 
 /** A definition is invisible between photos. Preserve the exact source
@@ -438,23 +476,8 @@ export function reviewParagraphSource(source: string): string {
 
 export function extractRefDefs(text: string): Map<string, string> {
   const refs = new Map<string, string>();
-  const lines = text.split("\n");
-  let inFence = false;
-  let fenceLength = 3;
-  for (const line of lines) {
-    const fence = /^\s*(`{3,})/.exec(line);
-    if (fence) {
-      if (!inFence) {
-        inFence = true;
-        fenceLength = fence[1].length;
-      } else if (fence[1].length >= fenceLength) {
-        inFence = false;
-      }
-      continue;
-    }
-    if (inFence) continue;
-    collectReference(line, refs);
-  }
+  let fence = "";
+  for (const line of text.split("\n")) fence = collectReference(line, refs, fence);
   return refs;
 }
 
@@ -477,8 +500,8 @@ const emojiShortcodes: Record<string, string> = {
   tada: "\u{1F389}", rocket: "\u{1F680}", fire: "\u{1F525}", bug: "\u{1F41B}",
   warning: "\u26A0\uFE0F", white_check_mark: "\u2705", x: "\u274C", question: "\u2753",
   exclamation: "\u2757", heavy_check_mark: "\u2714\uFE0F", heart: "\u2764\uFE0F",
-  star: "\u2B50", wrench: "\u1F527", hammer: "\u1F528", memo: "\u1F4DD",
-  book: "\u1F4D6", bulb: "\u{1F4A1}", zap: "\u26A1", eyes: "\u{1F440}",
+  star: "\u2B50", wrench: "\u{1F527}", hammer: "\u{1F528}", memo: "\u{1F4DD}",
+  book: "\u{1F4D6}", bulb: "\u{1F4A1}", zap: "\u26A1", eyes: "\u{1F440}",
   "ok_hand": "\u{1F44C}", wave: "\u{1F44B}", clap: "\u{1F44F}", thinking: "\u{1F914}",
   "+1": "\u{1F44D}", "-1": "\u{1F44E}", smile: "\u{1F600}", laughing: "\u{1F606}",
   cry: "\u{1F62D}", praying: "\u{1F64F}", muscle: "\u{1F4AA}", mag: "\u{1F50D}",
@@ -490,7 +513,7 @@ function replaceShortcodes(value: string): string {
   if (!value.includes(":")) return value;
   return value.replace(/:([a-z0-9_+-]{1,30}):/gi, (match, name: string) => {
     const emoji = emojiShortcodes[name.toLowerCase()];
-    return emoji ?? match;
+    return typeof emoji === "string" ? emoji : match;
   });
 }
 
@@ -520,9 +543,11 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
   };
   const tokens: InlineToken[] = [];
   let lastIndex = 0;
-  for (const match of masked.matchAll(inlinePattern)) {
-    const [token, linkedAlt, thumbnail, thumbnailRef, target, targetRef, bang, label, url, imageAlt, imageRef, providerPath] = match;
+  for (const match of masked.matchAll(masked.includes("@") ? inlineWithEmail : inlinePattern)) {
+    const [token, linkedAlt, thumbnail, thumbnailRef, target, targetRef, bang, label, url, imageAlt, imageRef, providerPath, email] = match;
     const start = match.index ?? 0;
+    // Never link just the tail of an overlong identifier.
+    if (email && start > lastIndex && /[A-Za-z0-9._%+-]/.test(masked[start - 1])) continue;
     if (start > lastIndex) {
       tokens.push({ type: "text", text: masked.slice(lastIndex, start) });
     }
@@ -560,7 +585,8 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
     } else if (token.startsWith("~~") && token.endsWith("~~")) {
       tokens.push({ type: "strike", text: token.slice(2, -2), tokens: nested(token.slice(2, -2)) });
     } else if (token.startsWith("`") && token.endsWith("`")) {
-      tokens.push({ type: "code", text: token.slice(1, -1) });
+      const width = token.startsWith("```") ? 3 : token.startsWith("``") ? 2 : 1;
+      tokens.push({ type: "code", text: token.slice(width, -width) });
     } else if (token.startsWith("*") && token.endsWith("*")) {
       tokens.push({ type: "italic", text: token.slice(1, -1), tokens: nested(token.slice(1, -1)) });
     } else if (token.startsWith("_") && token.endsWith("_")) {
@@ -583,7 +609,7 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
       tokens.push(ref && resolved
         ? { type: "link", text: ref[1], url: resolved, tokens: nested(ref[1]) }
         : { type: "text", text: token });
-    } else if (/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/.test(token)) {
+    } else if (email) {
       tokens.push({ type: "link", text: token, url: `mailto:${token}` });
     } else {
       // Bare autolinks: strip trailing punctuation the sentence added
@@ -592,21 +618,19 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
       const prefix = token.startsWith("www.") ? "https://" : "";
       const full = prefix + token;
       let end = full.length;
-      while (end > 0) {
-        const last = full[end - 1];
-        if (". ,;:!?".includes(last)) {
-          end -= 1;
-          continue;
-        }
-        if (last === ")") {
-          const opens = (full.slice(0, end).match(/\(/g) ?? []).length;
-          const closes = (full.slice(0, end).match(/\)/g) ?? []).length;
-          if (closes > opens) {
-            end -= 1;
+      if (/[).,;:!?]$/.test(full)) {
+        let depth = 0;
+        for (let i = 0; i < full.length; i++) {
+          const char = full[i];
+          if (char === "(") depth++;
+          else if (char === ")") {
+            if (!depth) continue;
+            depth--;
+          } else if (".,;:!?".includes(char)) {
             continue;
           }
+          end = i + 1;
         }
-        break;
       }
       const url = full.slice(0, end);
       const display = url.slice(prefix.length);

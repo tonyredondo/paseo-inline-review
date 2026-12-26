@@ -1,4 +1,5 @@
 import type { ReviewTarget } from "../shared/review";
+import { descriptiveImageAlt } from "../shared/review-target";
 import { defineTranslations, useTranslation } from "@getpaseo/plugin/client";
 
 function defineMessages() {
@@ -338,7 +339,7 @@ export function targetLabel(target: ReviewTarget, t: ReturnType<typeof useReview
   switch (target.kind) {
     case "response": return t("entireResponse");
     case "block": return t(target.blockKind);
-    case "image": return [t("image", { index: imageOffset + target.imageIndex + 1 }), /^image$/i.test(target.alt) ? "" : target.alt].filter(Boolean).join(" · ");
+    case "image": return [t("image", { index: imageOffset + target.imageIndex + 1 }), descriptiveImageAlt(target.alt)].filter(Boolean).join(" · ");
     case "table-cell": {
       const row = target.row === -1 ? t("tableHeader") : t("tableRow", { row: target.row + 1 });
       return row + " · " + (target.header[target.column] || t("column", { column: target.column + 1 }));

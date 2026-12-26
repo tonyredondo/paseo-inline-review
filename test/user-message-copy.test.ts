@@ -699,6 +699,26 @@ test("a moved draft only reclaims the keyboard while the comment still has focus
   } finally { dispose(); }
 });
 
+test("a blocked action brings the draft and its buttons back into view without taking focus", () => {
+  const { start, input, paragraphs, dispose } = draftFixture(true);
+  const positions: string[] = [];
+  try {
+    start(0);
+    (input()!.onChangeText as (text: string) => void)("Still typing");
+    (input()!.onFocusChange as (focused: boolean) => void)(false);
+    const view = (paragraphs()[0].editorNode as Element).props;
+    (view.ref as ((el: unknown) => void) | undefined)?.({
+      scrollIntoView: ({ block }: { block: string }) => positions.push(block),
+      focus: () => assert.fail("leave focus on the disclosure"),
+    });
+    assert.deepEqual(positions, []);
+    start(1);
+    assert.deepEqual(positions, ["center"]);
+    assert.equal(input()!.autoFocus, false);
+    assert.equal(input()!.value, "Still typing");
+  } finally { dispose(); }
+});
+
 test("closing the inline response editor returns to its button only for that draft", () => {
   const { elements, start, input, dispose } = draftFixture();
   const scope = new HookScope();

@@ -21,7 +21,7 @@ test("delta persistence sends only changed records and new tombstones", async ()
   await adapter.save({ agentId: "a", comments: [comment("one"), comment("two", 2)] });
   assert.equal(calls.length, 1);
   await adapter.save({ agentId: "a", comments: [comment("two", 2)], deleted: ["one"] });
-  assert.deepEqual(calls[1], { agentId: "a", upserts: [], deleted: ["one"] });
+  assert.deepEqual(calls[1], { agentId: "a", upserts: [], deleted: ["one"], deleteIfUnchanged: [comment("one")] });
 });
 
 test("failed deltas remain unacknowledged and retry unchanged", async () => {
