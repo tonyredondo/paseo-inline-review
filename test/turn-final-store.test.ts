@@ -17,9 +17,12 @@ import {
   subscribeTurnFinalFragments,
   subscribeTurnIndex,
   subscribeTimelineGallery,
+  timelineCardKey,
+  turnCardActivity,
   turnFinalFragmentDiagnostics,
   turnFinalScopeKey,
   turnIndexDiagnostics,
+  turnIndexVersion,
   updateTurnAgentStatus,
 } from "../client/turn-final-store.ts";
 import { gallerySource, type GallerySource } from "../client/timeline-gallery.ts";
@@ -1598,6 +1601,121 @@ test("a live continuation received during bootstrap joins its fetched prefix", a
   assert.equal(getTurnFinalCardPosition(agentId, "bootstrap-fragment-response"), "single");
   assert.equal(getTurnFinalCardText(agentId, "bootstrap-fragment-response"), "Hello world");
   fragment.release();
+  release();
+});
+
+test("live spacing follows the last delta and updates when the next prompt arrives without a new final", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const scope = turnFinalScopeKey("host", "agent");
+  let emit!: (event: unknown) => void;
+  let reads = 0;
+  const release = retainTurnIndex(scope, {
+    subscribe(callback) { emit = callback; return () => {}; },
+    async refetch() { reads++; return { entries: [], agent: { status: "idle" }, hasOlder: false }; },
+  }, 0);
+  await advance(t, 0);
+  const edge = (time: number) => turnCardActivity(scope, timelineCardKey("reply", null, time)!);
+  const append = (seq: number, turnId: string, item: object) =>
+    emit({ seq, timestamp: new Date(seq).toISOString(), event: { type: "timeline", turnId, item } });
+  append(1, "one", { type: "assistant_message", text: "Hello" });
+  append(2, "one", { type: "assistant_message", text: " world" });
+  emit({ event: { type: "turn_completed" } });
+  assert.equal(edge(2), null);
+  const version = turnIndexVersion(scope);
+  const updates: unknown[] = [];
+  const unsubscribe = subscribeTurnIndex(scope, () => updates.push(edge(2)));
+  append(3, "two", { type: "tool_call", callId: "delivery", status: "completed", agentMessage: { event: "message" } });
+  await advance(t, 50);
+  assert.deepEqual(updates, ["below"]);
+  assert.equal(edge(1), null);
+  assert.equal(turnIndexVersion(scope), version);
+  assert.equal(reads, 1);
+  emit({ event: { type: "rewind" } });
+  assert.equal(edge(2), null);
+  unsubscribe();
+  release();
+});
+
+test("work folded behind progress notes keeps both gutters without crossing a missing row", async () => {
+  const prompt = { type: "user_message", messageId: "q" };
+  const progress = { type: "assistant_message", messageId: "update", text: "Checking" };
+  const thought = { type: "reasoning", text: "Working" };
+  const tool = { type: "tool_call", callId: "run", status: "completed" };
+  const reply = { type: "assistant_message", messageId: "a", text: "Done" };
+  for (const [scope, middle, expected] of [
+    ["thinking", [thought], ["below", "above"]],
+    ["progress", [progress, tool], ["below", "above"]],
+    ["both", [progress, thought, tool, thought], ["below", "above"]],
+    ["gap", [progress, null, tool], [null, "above"]],
+    ["notice", [progress, { type: "notification" }, tool], [null, "above"]],
+    ["no activity", [progress], [null, null]],
+  ] as const) {
+    const entries = [prompt, ...middle, reply].flatMap((item, index) =>
+      item ? [{ seqEnd: index + 1, turnId: "t", item }] : []);
+    const release = retainTurnIndex(scope, {
+      subscribe() { return () => {}; },
+      async refetch() { return { agent: { status: "idle" }, entries }; },
+    }, 0);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual([
+      turnCardActivity(scope, timelineCardKey("user", "q", 0)!),
+      turnCardActivity(scope, timelineCardKey("reply", "a", 0)!),
+    ], expected, scope);
+    assert.equal(turnCardActivity(scope, timelineCardKey("reply", "update", 0)!), null);
+    assert.equal(isTurnFinalText(scope, "Done"), true);
+    release();
+  }
+});
+
+test("reasoning deltas take one space in the live tail and never replace the final reply", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let emit!: (message: unknown) => void;
+  const scope = "thoughts";
+  const release = retainTurnIndex(scope, {
+    subscribe(callback) { emit = callback; return () => {}; },
+    async refetch() { return { entries: [], agent: { status: "running" }, hasOlder: false }; },
+  }, 0);
+  await advance(t, 0);
+  const append = (seq: number, item: object) => emit({ seq, event: { type: "timeline", turnId: "t", item } });
+  append(1, { type: "user_message", messageId: "q" });
+  for (let seq = 2; seq <= 250; seq++) append(seq, { type: "reasoning", text: "x" });
+  append(251, { type: "assistant_message", messageId: "a", text: "Done" });
+  append(252, { type: "reasoning", text: "y" });
+  emit({ event: { type: "turn_completed" } });
+  assert.equal(turnCardActivity(scope, timelineCardKey("user", "q", 0)!), "below");
+  assert.equal(turnCardActivity(scope, timelineCardKey("reply", "a", 0)!), "above");
+  assert.equal(isTurnFinalText(scope, "Done"), true);
+  assert.equal(turnIndexDiagnostics(scope).tailEntries, 4);
+  release();
+});
+
+test("streaming a reply with no ID does not notify spacing readers on every timestamp change", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const scope = turnFinalScopeKey("host", "stream");
+  let emit!: (event: unknown) => void;
+  const release = retainTurnIndex(scope, {
+    subscribe(callback) { emit = callback; return () => {}; },
+    async refetch() {
+      return { agent: { status: "running" }, entries: [
+        { item: { type: "user_message", messageId: "q" }, turnId: "a", seqEnd: 1 },
+        { item: { type: "tool_call", callId: "tool" }, turnId: "a", seqEnd: 2 },
+      ] };
+    },
+  }, 0);
+  await advance(t, 0);
+  assert.equal(turnCardActivity(scope, timelineCardKey("user", "q", 0)!), "below");
+  let notifications = 0;
+  const unsubscribe = subscribeTurnIndex(scope, () => notifications++);
+  for (let seq = 3; seq <= 10; seq++) {
+    emit({ seq, timestamp: new Date(seq).toISOString(),
+      event: { type: "timeline", turnId: "a", item: { type: "assistant_message", text: "x" } } });
+    t.mock.timers.tick(50);
+  }
+  assert.equal(notifications, 0);
+  emit({ event: { type: "turn_completed" } });
+  assert.equal(notifications, 1);
+  assert.equal(turnCardActivity(scope, timelineCardKey("reply", null, 10)!), "above");
+  unsubscribe();
   release();
 });
 

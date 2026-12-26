@@ -11,6 +11,7 @@ import {
 import { useAgent, usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { classifyLocalFileLink, compactQuotedImages, type LocalFileTarget } from "../shared/markdown-parse";
 import { CommentInput } from "./comment-input";
+import { useActivityMargins } from "./card-spacing";
 import { AgentMessageCard, agentMessageSchema } from "./agent-message";
 import { MessageDisclosure, timestampLabel, useMessageDisclosure } from "./message-disclosure";
 import { FileRequest } from "./panel";
@@ -699,10 +700,13 @@ function UserMessageCard({
   const { copied, copy } = useCopy(item.data.text);
   const { ink, muted, background } = useMemo(() => outgoingColors(theme.colors), [theme.colors]);
   const spacing = messageCardSpacing(layout);
+  const { marginTop, marginBottom } = useActivityMargins(
+    layout, scope, "user", messageId ?? clientMessageId ?? null, timestamp,
+  );
   const styles = useMemo(
     () => ({
       // Widen the available row, leaving the bubble free to fit a short prompt.
-      row: { marginHorizontal: spacing.margin },
+      row: { marginHorizontal: spacing.margin, marginTop, marginBottom },
       root: {
         alignSelf: "flex-end",
         maxWidth: "100%",
@@ -734,7 +738,7 @@ function UserMessageCard({
       } as const,
       copy: { minHeight: 32, minWidth: 18, alignItems: "center", justifyContent: "center" } as const,
     }),
-    [theme, ink, muted, background, layout.compact, hasText, spacing],
+    [theme, ink, muted, background, layout.compact, hasText, spacing, marginTop, marginBottom],
   );
   return (
     <View style={styles.row}>
@@ -758,7 +762,7 @@ function SentReviewCard(props: PluginTimelineItemProps<SentReviewData>) {
   const t = useReviewTranslation();
   const parsed = useMemo(() => parseReviewMessage(item.data.text), [item.data.text]);
   const [open, setOpen] = useState(false);
-  const row = useMessageDisclosure("review", props, open, setOpen);
+  const row = useMessageDisclosure("review", props, item.data.messageId, open, setOpen);
   const { ink, muted, background, border, quote } = row;
   const content = theme.fontSize?.content ?? 14;
   const quoteSize = Math.max(theme.fontSize?.sm ?? 12, content - 2);
@@ -1102,6 +1106,9 @@ function ReviewAssistantMessage({
   }, [focusEditor, revealEditor]);
 
   const spacing = messageCardSpacing(layout);
+  const { marginTop, marginBottom } = useActivityMargins(
+    layout, turnScopeId, "reply", data.messageId, finalCardPosition === "single" ? timestamp : null,
+  );
   const styles = useMemo(
     () => {
       const inFinalCard = finalCardPosition !== "none";
@@ -1132,7 +1139,8 @@ function ReviewAssistantMessage({
               marginHorizontal: spacing.margin,
               paddingHorizontal: spacing.padding,
               paddingTop: startsFinalCard ? (layout.compact ? 27 : 32) : 4,
-              marginTop: startsFinalCard ? 4 : 0,
+              marginTop: startsFinalCard ? marginTop : 0,
+              marginBottom,
               position: "relative" as const,
             }
           : {}),
@@ -1181,7 +1189,7 @@ function ReviewAssistantMessage({
         cancelText: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.content ?? 14 } as const,
       };
     },
-    [theme, layout.compact, finalCardPosition, spacing],
+    [theme, layout.compact, finalCardPosition, spacing, marginTop, marginBottom],
   );
 
   // All passages in this reply share one gesture. Two events can arrive
@@ -1518,7 +1526,7 @@ export function registerTimeline(
               type: "plugin",
               kind: "inline-review-sent",
               version: 1,
-              data: { messageId: item.messageId ?? null, text: item.text },
+              data: { messageId: item.messageId ?? item.clientMessageId ?? null, text: item.text },
             },
           ],
         };

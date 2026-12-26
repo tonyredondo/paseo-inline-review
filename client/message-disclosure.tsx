@@ -2,7 +2,9 @@ import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
+import { useActivityMargins } from "./card-spacing";
 import { messageColors, readableInk, withAlpha } from "./colors";
+import { turnFinalScopeKey } from "./turn-final-store";
 import { useReviewTranslation } from "./translations";
 import { messageCardSpacing, useDisclosureHeader } from "./web";
 
@@ -13,17 +15,21 @@ export function timestampLabel(timestamp: Date): string {
 // Callers own expansion so a change in sender lookup cannot close the message.
 export function useMessageDisclosure(
   kind: "peer" | "review",
-  { theme, layout, timestamp }: PluginTimelineItemProps,
+  { theme, layout, timestamp, host, agentId }: PluginTimelineItemProps,
+  id: string | null,
   open: boolean,
   setOpen: (open: boolean) => void,
 ) {
   const { header, toggle } = useDisclosureHeader(open, setOpen);
+  const margins = useActivityMargins(
+    layout, turnFinalScopeKey(host.id, agentId), kind === "peer" ? "peer" : "user", id, timestamp,
+  );
   const { surface0, foregroundMuted } = theme.colors;
   const palette = useMemo(() => {
     const colors = messageColors(kind, surface0);
     return { ...colors, muted: readableInk(foregroundMuted, colors.badge) };
   }, [kind, surface0, foregroundMuted]);
-  return { kind, theme, layout, timestamp, open, header, toggle, ...palette };
+  return { kind, theme, layout, timestamp, margins, open, header, toggle, ...palette };
 }
 
 export function MessageDisclosure({ row, title, children }: {
@@ -50,6 +56,7 @@ export function MessageDisclosure({ row, title, children }: {
   return (
     <View testID={review ? "inline-review-sent" : "inline-review-agent-message"} style={{
       alignSelf: "stretch", marginHorizontal: messageCardSpacing(layout).margin,
+      ...row.margins,
       minWidth: 0, borderRadius: 10, backgroundColor: background,
       borderWidth: 1, borderColor: focused ? ink : border,
     }}>

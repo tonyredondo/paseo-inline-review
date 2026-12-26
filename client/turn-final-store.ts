@@ -15,6 +15,8 @@ type TimelineItem = {
   text?: string;
   messageId?: string;
   clientMessageId?: string;
+  callId?: string;
+  agentMessage?: { event: string };
   images?: readonly { path: string; fileName: string }[];
   status?: string;
 };
@@ -61,8 +63,10 @@ const HISTORICAL_PAGE_ENTRIES = 200;
 const INCREMENTAL_PUBLISH_MS = 50;
 
 type Entry = {
-  kind: "user" | "assistant" | "tool" | "notice";
+  kind: "user" | "assistant" | "tool" | "notice" | "reasoning";
   user?: TimelineUser;
+  cardKey?: string;
+  work?: boolean;
   timestamp?: number;
   id: string | null;
   idSafe: boolean;
@@ -72,6 +76,62 @@ type Entry = {
   previousSeq: number | null;
   text: string | null;
 };
+
+type Activity = "above" | "below" | "both" | null;
+
+export type TimelineCard = "user" | "peer" | "reply";
+
+export function timelineCardKey(kind: TimelineCard, id: string | null | undefined, time: number) {
+  if (id) return kind + ":" + id;
+  return Number.isFinite(time) ? kind + "@" + time : undefined;
+}
+
+/** An incoming agent message is a prompt even though Paseo transports it as a tool call. */
+function cardActivity(entries: Entry[], selection: Entry[]) {
+  const result = new Map<string, Activity>();
+  const seen = new Set<string>();
+  const finals = new Set(selection);
+  function neighbor(index: number, step: 1 | -1) {
+    const row = entries[index], other = entries[index + step];
+    if (other && (step === 1 ? row.seq + 1 === other.seqStart : other.seq + 1 === row.seqStart)) return other;
+  }
+  // Paseo folds progress messages into the same row as the commands.
+  // Only cross them if we can confirm work inside this contiguous turn.
+  function bordersWork(index: number, step: 1 | -1) {
+    const turn = entries[index].turnId;
+    for (let i = index; ; i += step) {
+      const other = neighbor(i, step);
+      if (!other || other.turnId !== turn) return false;
+      if (other.work) return true;
+      if (other.kind !== "assistant" || finals.has(other)) return false;
+    }
+  }
+  for (let i = 0; i < entries.length; i++) {
+    const row = entries[i];
+    const key = row.cardKey;
+    if (!key) continue;
+    // Providers may reuse IDs or timestamps. Never move an ambiguous card.
+    if (seen.has(key)) {
+      result.delete(key);
+      continue;
+    }
+    seen.add(key);
+    // Streaming rows have no final frame. Indexing their changing timestamps
+    // would wake every card on each incremental timeline publication.
+    const answer = row.kind === "assistant";
+    if (!row.turnId || (answer && !finals.has(row))) continue;
+    const previous = neighbor(i, -1);
+    const next = neighbor(i, 1);
+    const above = answer
+      ? bordersWork(i, -1)
+      : previous?.turnId && previous.turnId !== row.turnId && finals.has(previous);
+    const below = answer
+      ? next?.cardKey && next.kind !== "assistant" && next.turnId && next.turnId !== row.turnId
+      : bordersWork(i, 1);
+    if (above || below) result.set(key, above && below ? "both" : above ? "above" : "below");
+  }
+  return result;
+}
 
 function sameSet(current: Set<string>, next: Set<string>): boolean {
   if (current.size !== next.size) return false;
@@ -167,6 +227,7 @@ async function refetchWithTimeout(
 
 interface AgentTurnIndex {
   readonly version: number;
+  activity(key: string): Activity;
   readonly galleries: ReturnType<typeof createTimelineGalleries>;
   start(): void;
   pause(): void;
@@ -184,6 +245,7 @@ interface AgentTurnIndex {
 }
 
 function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTurnIndex {
+  let activity: Map<string, Activity> | undefined;
   let finalTexts = new Set<string>();
   let finalTextById = new Map<string, string>();
   let finalTextByReusedId = new Map<string, Map<string, string>>();
@@ -245,13 +307,23 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     live = false,
   ): Entry | null {
     const { type } = item;
+    // Keep only the position of Paseo's thinking row, never its content.
+    if (type === "reasoning") return {
+      kind: "reasoning", work: true, turnId: turnId ?? null, seqStart: seq, seq, previousSeq: null,
+      id: null, idSafe: false, text: null,
+    };
     const notice = type === "notification" || type === "plugin";
     if (!notice && type !== "assistant_message" && type !== "user_message" && type !== "tool_call") return null;
     if (!live && type === "assistant_message" && item.text?.trim() === "") return null;
     const id = item.messageId ?? null;
     const time = timestamp ? Date.parse(timestamp) : NaN;
+    const delivery = type === "tool_call" && item.agentMessage?.event === "message" && item.status === "completed";
     return {
       kind: notice ? "notice" : type === "assistant_message" ? "assistant" : type === "user_message" ? "user" : "tool",
+      cardKey: type === "assistant_message" ? timelineCardKey("reply", id, time)
+        : type === "user_message" ? timelineCardKey("user", id ?? item.clientMessageId, time)
+        : delivery ? timelineCardKey("peer", item.callId, time) : undefined,
+      work: type === "tool_call" && !item.agentMessage,
       id,
       idSafe: true,
       turnId: turnId ?? null,
@@ -270,10 +342,13 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
 
   // Match Paseo's timeline projection. Each new sequence contributes a delta,
   // even when it happens to be identical to all the preceding text.
-  function mergeAssistantEntries(
+  function mergeDeltas(
     previous: Entry | null | undefined,
     next: Entry | null | undefined,
   ): Entry | null {
+    if (previous?.kind === "reasoning" && next?.kind === "reasoning" && previous.turnId === next.turnId) {
+      return { ...next, seqStart: previous.seqStart };
+    }
     if (
       previous?.kind !== "assistant" || next?.kind !== "assistant" ||
       previous.turnId !== next.turnId || (next.id !== null && previous.id !== next.id)
@@ -281,6 +356,8 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     return {
       ...next,
       id: previous.id,
+      // The display keeps the message ID but takes the latest chunk's time.
+      cardKey: previous.id ? previous.cardKey : next.cardKey,
       // A raw provider ID may also identify another rendered sibling.
       idSafe: false,
       seqStart: previous.seqStart,
@@ -293,11 +370,11 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       tailEntries.delete(seq);
       return;
     }
-    if (entry.kind === "assistant") {
+    if (entry.kind === "assistant" || entry.kind === "reasoning") {
       let prior = entry.seqStart - 1;
       // Only a named message can resume across plugin or notification rows.
       while (entry.id !== null && tailEntries.get(prior)?.kind === "notice") prior--;
-      const merged = mergeAssistantEntries(tailEntries.get(prior), entry);
+      const merged = mergeDeltas(tailEntries.get(prior), entry);
       if (merged) {
         tailEntries.delete(prior);
         entry = merged;
@@ -331,7 +408,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       lastToolSeq: number;
     }>();
     for (const entry of entries) {
-      if (!entry.turnId || entry.kind === "notice") continue;
+      if (!entry.turnId || entry.kind === "notice" || entry.kind === "reasoning") continue;
       const turn = turns.get(entry.turnId) ?? {
         firstSeq: entry.seq,
         lastAssistant: null,
@@ -369,7 +446,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
         anonymousToolSeq = Number.NEGATIVE_INFINITY;
         continue;
       }
-      if (entry.turnId || entry.kind === "notice") continue;
+      if (entry.turnId || entry.kind === "notice" || entry.kind === "reasoning") continue;
       if (entry.kind === "assistant") {
         anonymousAssistant = entry;
       } else {
@@ -458,18 +535,23 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       }
     }
     galleries.publish(messages, nextTextById);
+    // A new prompt can follow an already final answer. Wake spacing readers
+    // without invalidating the fragment cache or reading plan for every reply.
+    const nextActivity = activity && cardActivity(deduped, selection);
+    const activityChanged = activity && nextActivity && !sameMap(activity, nextActivity);
     const changed = !(
       sameSet(finalTexts, nextTexts) &&
       sameMap(finalTextById, nextTextById) &&
       sameMap(finalTextByReusedId, nextTextByReusedId, sameMap) &&
       sameMap(finalTextByCanonicalText, nextTextByCanonicalText)
     );
-    if (!changed) return;
+    if (!changed && !activityChanged) return;
+    activity = nextActivity;
     finalTexts = nextTexts;
     finalTextById = nextTextById;
     finalTextByReusedId = nextTextByReusedId;
     finalTextByCanonicalText = nextTextByCanonicalText;
-    version += 1;
+    if (changed) version += 1;
     for (const listener of listeners) listener();
   }
 
@@ -755,7 +837,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       if (!Number.isFinite(oldest)) break;
       // Preserve the prefix of a long stream when the raw replay buffer
       // fills up. Later snapshots can still absorb individual recent deltas.
-      const merged = mergeAssistantEntries(liveEntries.get(oldest), liveEntries.get(oldest + 1));
+      const merged = mergeDeltas(liveEntries.get(oldest), liveEntries.get(oldest + 1));
       if (merged) liveEntries.set(oldest + 1, merged);
       liveEntries.delete(oldest);
     }
@@ -951,6 +1033,13 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
 
   return {
     galleries,
+    activity(key) {
+      if (!activity) {
+        const entries = allEntries();
+        activity = cardActivity(entries, selectFinalEntries(entries, effectiveAgentStatus()));
+      }
+      return activity.get(key) ?? null;
+    },
     get version(): number {
       return version;
     },
@@ -1476,6 +1565,10 @@ export function subscribeTurnIndex(agentId: string, cb: () => void): () => void 
 
 export function turnIndexVersion(agentId: string): number {
   return stores.get(agentId)?.index.version ?? 0;
+}
+
+export function turnCardActivity(scope: string, key: string) {
+  return stores.get(scope)?.index.activity(key) ?? null;
 }
 
 export function turnIndexDiagnostics(agentId: string): { tailEntries: number; liveEntries: number } {

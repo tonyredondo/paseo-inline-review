@@ -444,6 +444,120 @@ function draftFixture(compact = false) {
   };
 }
 
+const work = { type: "tool_call", callId: "shell", status: "completed" };
+const peer = { ...work, callId: "delivery", agentMessage: { event: "message" } };
+const prompt = { type: "user_message", messageId: "m", text: "Check" };
+const answer = { type: "assistant_message", messageId: "reply", text: "First\n\nSecond" };
+const first = { ...answer, messageId: "previous", text: "Ready" };
+
+function activityTimeline(items: readonly (typeof peer | typeof prompt | typeof work | { type: string })[], scope = "4:hostagent") {
+  const entries = items.map((item, index) => ({
+    item, turnId: index === 0 ? "a" : index === 4 ? "c" : "b", seqEnd: index + 1,
+  }));
+  return module.exports.retainTurnIndex(scope, {
+    subscribe: () => () => {}, refetch: async () => ({ agent: { status: "idle" }, entries }),
+  });
+}
+
+test("touch cards reclaim only the space around turn actions and work, including on resize", async () => {
+  for (const sender of [{ id: "agent-2", title: "Test" }, "review", undefined] as const) {
+    const trigger = typeof sender === "object" ? peer : prompt;
+    const release = activityTimeline([first, trigger, work, answer, prompt === trigger ? peer : prompt]);
+    const incoming = new Fixture("Check", true, sender);
+    const reply = draftFixture(true);
+    try {
+      reply.elements(); // mount the source fragment before the timeline arrives
+      await incoming.settle();
+      for (const [platform, touch, compact, expected] of [
+        ["ios", 0, true, [46, 44]], ["android", 0, false, [61, 56]],
+        ["web", 5, true, [46, 44]], ["web", 5, false, [61, 56]],
+        ["web", 0, true, [76, 68]], ["web", 0, false, [76, 68]],
+      ] as const) {
+        device.maxTouchPoints = touch;
+        incoming.props.layout = { platform, compact };
+        incoming.render();
+        Object.assign(reply.layout, { platform, compact });
+        const triggerStyle = (incoming.tree as Element).props.style as Record<string, number>;
+        const answerStyle = reply.elements().find(node => "hoverKey" in node.props)!.props.style as Record<string, number>;
+        // Host footer = 20 inset + 24 controls + 32 clearance. Work = 16 + 32 + 16.
+        assert.deepEqual([
+          76 + (answerStyle.marginBottom ?? 0) + (triggerStyle.marginTop ?? 0),
+          64 + (triggerStyle.marginBottom ?? 0) + answerStyle.marginTop,
+        ], expected, platform);
+        assert.ok(20 + (answerStyle.marginBottom ?? 0) >= 6);
+        assert.ok(32 + (triggerStyle.marginTop ?? 0) >= 12);
+        assert.ok(16 + (triggerStyle.marginBottom ?? 0) >= 6);
+        assert.ok(16 + answerStyle.marginTop >= 6);
+        if (sender) assert.equal((incoming.button().props.style as (state: object) => { minHeight: number })({}).minHeight, 46);
+      }
+    } finally { delete device.maxTouchPoints; release(); incoming.dispose(); reply.dispose(); }
+  }
+});
+
+test("a review acknowledged only by its client ID uses the same spacing as a delivered review", async () => {
+  const item = { type: "user_message", clientMessageId: "pending", text: 'Review:\n\n[1] On: "First"\nComment: "Check"' };
+  let projected: unknown;
+  module.exports.registerTimeline({
+    addTimelineRenderer() {},
+    addTimelineTransformer({ id, transform }: { id: string; transform(input: unknown): { items: unknown[] } }) {
+      if (id === "inline-review-sent") projected = transform({ item }).items[0];
+    },
+  }, Symbol(), []);
+  const release = activityTimeline([first, item, work, answer]);
+  const review = new Fixture(item.text, true, "review");
+  try {
+    review.props.item = projected;
+    review.props.layout = { platform: "ios", compact: true };
+    await review.settle();
+    const style = (review.tree as Element).props.style as Record<string, number>;
+    assert.deepEqual([style.marginTop, style.marginBottom], [-17, -10]);
+  } finally { release(); review.dispose(); }
+});
+
+test("replies without an ID use a unique timeline timestamp, never a match on text alone", async () => {
+  for (const duplicate of [false, true]) {
+    const item = { type: "assistant_message", text: answer.text };
+    const entries = [
+      { item, turnId: "a", timestamp: new Date(0).toISOString(), seqStart: 1, seqEnd: 2 },
+      { item: peer, turnId: "b", seqEnd: 3 },
+      { item, turnId: "b", timestamp: new Date(duplicate ? 0 : 1).toISOString(), seqEnd: 4 },
+    ];
+    const release = module.exports.retainTurnIndex("4:hostagent", {
+      subscribe: () => () => {}, refetch: async () => ({ agent: { status: "idle" }, entries }),
+    });
+    const reply = draftFixture(true);
+    try {
+      Object.assign(reply.data, { messageId: null });
+      device.maxTouchPoints = 5;
+      const style = () => reply.elements().find(node => "hoverKey" in node.props)!.props.style as Record<string, number>;
+      style();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(style().marginBottom, duplicate ? 0 : -13);
+    } finally { delete device.maxTouchPoints; release(); reply.dispose(); }
+  }
+});
+
+test("adjacent disclosures, unknown neighbors and other hosts keep the original gaps", async () => {
+  for (const [scope, items] of [
+    ["4:hostagent", [prompt, peer, { ...peer, callId: "second" }]],
+    ["4:hostagent", [first, { type: "notice" }, peer, { type: "notice" }, work]],
+    ["4:hostagent", [first, peer, work, peer]],
+    ["5:otheragent", [first, peer, work]],
+  ] as const) {
+    const release = activityTimeline(items, scope);
+    const incoming = new Fixture("Check", true, { id: "agent-2", title: "Test" });
+    try {
+      await incoming.settle();
+      for (const open of [false, true]) {
+        if (open) { incoming.press(); incoming.render(); }
+        const style = (incoming.tree as Element).props.style as Record<string, number>;
+        assert.equal(style.marginTop ?? 0, 0);
+        assert.equal(style.marginBottom ?? 0, 0);
+      }
+    } finally { release(); incoming.dispose(); }
+  }
+});
+
 test("only final replies expand into the touch gutter, including after a resize", async () => {
   const release = module.exports.retainTurnIndex("4:hostagent", {
     subscribe: () => () => {},

@@ -81,6 +81,23 @@ test("touch prompts expand within the host row while the copy control keeps its 
   } finally { releaseUserCardStyles(owner, host); }
 });
 
+test("only touch prompts adjacent to activity adjust their vertical margins", () => {
+  const document = fakeDocument();
+  const host = { document };
+  const owner = retainUserCardStyles("You", host);
+  try {
+    const css = document.head.children[0].textContent;
+    const touch = css.indexOf("@media (any-pointer: coarse)");
+    assert.ok(touch > 0 && css.indexOf('[data-testid="turn-footer"]') > touch);
+    assert.ok(css.indexOf('[data-testid="turn-summary"]') > touch);
+    assert.ok(css.indexOf('[data-testid="tool-call-badge"]') > touch);
+    assert.match(css, /:has\(> \[data-testid="turn-footer"\]\) \+ [^{]*user-message"[^{}]*\{\s*margin-top:/);
+    assert.match(css, /:has\(\+ [^{]*turn-summary"[^{]*user-message"[^{}]*\{\s*margin-bottom:/);
+    // The existing 44px copy button reaches 8px past the bubble.
+    assert.match(css, /width < 600px[\s\S]*--inline-review-before-work: -6px/);
+  } finally { releaseUserCardStyles(owner, host); }
+});
+
 test("user cards do not depend on timeline ownership or widening", () => {
   const document = fakeDocument();
   const host = { document };

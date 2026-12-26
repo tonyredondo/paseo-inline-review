@@ -54,7 +54,7 @@ function NamedMessage(props: RowProps & { source: string | AgentRef; from?: stri
 function Message(props: RowProps & { name: string; from?: string }) {
   const { name, from, open, setOpen, item, theme, layout } = props;
   const t = useReviewTranslation();
-  const row = useMessageDisclosure("peer", props, open, setOpen);
+  const row = useMessageDisclosure("peer", props, item.data.callId, open, setOpen);
   const { header, ink, muted } = row;
   const { copied, copy } = useCopy(item.data.text);
   const { colors, fontSize } = theme;

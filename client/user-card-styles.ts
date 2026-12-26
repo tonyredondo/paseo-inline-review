@@ -60,7 +60,9 @@ function stylesheet(colors: UserCardStyleColors): string {
   const accent = color(colors.accent, "light-dark(#1c64b8, #78b6ff)");
   const side = `color-mix(in srgb, ${accent} 35%, transparent)`;
   const small = typeof colors.small === "number" ? colors.small : 12;
-  const card = `[data-testid="agent-chat-scroll"] [data-testid="user-message"]:not(${HOST_SENDER})`;
+  const chat = '[data-testid="agent-chat-scroll"]';
+  const prompt = `[data-testid="user-message"]:not(${HOST_SENDER})`;
+  const card = `${chat} ${prompt}`;
   const images = '[data-inline-review-user-images="1"]';
   const gallery = '[data-inline-review-gallery="1"]';
   const plain = `${card}:not(:has(${images}))`;
@@ -214,15 +216,28 @@ ${card}:focus-within [data-testid="user-message-trailing-row"] {
   ${card} {
     --inline-review-margin: -8px;
     --inline-review-padding: 12px !important;
+    --inline-review-after-turn: -9px;
+    --inline-review-before-work: -5px;
     align-self: flex-end !important;
     margin-inline: var(--inline-review-margin) !important;
     max-width: calc(100% - 2 * var(--inline-review-margin)) !important;
+  }
+  /* Web prompts keep Paseo's attachment row and controls. Match only
+     immediately adjacent activity, leaving consecutive bubbles alone. */
+  ${chat} :has(> [data-testid="turn-footer"]) + * > * > ${prompt} {
+    margin-top: var(--inline-review-after-turn) !important;
+  }
+  ${chat} :has(+ * > * > :is([data-testid="turn-summary"], [data-testid="tool-call-badge"])) > * > ${prompt} {
+    margin-bottom: var(--inline-review-before-work) !important;
   }
 }
 @media (any-pointer: coarse) and (width < 600px) {
   ${card} {
     --inline-review-margin: -4px;
     --inline-review-padding: 8px !important;
+    --inline-review-after-turn: -17px;
+    /* Leave 10px for the 8px of the copy target below the bubble. */
+    --inline-review-before-work: -6px;
   }
   ${card} ${images} {
     gap: 6px !important;
