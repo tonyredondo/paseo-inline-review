@@ -43,7 +43,7 @@ export function createStableReferenceDefinitions() {
     }
   }
 
-  function scan(text: string): Map<string, string> {
+  function scan(text: string, streaming: boolean): Map<string, string> {
     if (previousText === null || !text.startsWith(previousText)) {
       fullScans += 1;
       committedEnd = 0;
@@ -54,7 +54,9 @@ export function createStableReferenceDefinitions() {
     scanCompleteLines(text, completeEnd);
 
     const next = new Map(committed);
-    if (committedEnd < text.length) {
+    // A reference can supply a file to a previously rendered image. Never
+    // publish each prefix as a distinct filename while its line is arriving.
+    if (!streaming && committedEnd < text.length) {
       const trailing = text.slice(committedEnd);
       inspectedCharacters += trailing.length;
       collectReference(trailing, next, committedFence);
@@ -64,9 +66,9 @@ export function createStableReferenceDefinitions() {
   }
 
   return {
-    update(text: string): Map<string, string> {
+    update(text: string, streaming = false): Map<string, string> {
       parses += 1;
-      const next = scan(text);
+      const next = scan(text, streaming);
       if (current && sameDefinitions(current, next)) return current;
       current = next;
       if (current.size) snapshots.add(current);

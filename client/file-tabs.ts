@@ -55,10 +55,13 @@ export function openFileTab(
   // Only Paseo's file panel can materialize a device-local document URL on iOS.
   // A line selection asks the host for source, which a PDF doesn't have.
   const pdf = !target.image && /\.pdf$/i.test(path) && /^(?:\/|[A-Za-z]:[\\/])/.test(path);
+  // Only the plugin preview can confirm links outside the HTML document.
+  // An explicit line location still requests the native source viewer.
+  const htmlPreview = !lineStart && /\.html?$/i.test(path);
   // A second pane beside the chat can leave only 220px for a whole page or a video.
   const focused = touchTablet && (fromExplorer || pdf || isMediaPath(path));
   const options = { placement: { type: focused ? "focused" : "beside" } } as const;
-  if (pdf || (nativeFiles && !target.image && !needsFilePreview(path) && isWorkspaceFile(path, workspaceRoot))) {
+  if (pdf || (nativeFiles && !target.image && !htmlPreview && !needsFilePreview(path) && isWorkspaceFile(path, workspaceRoot))) {
     try {
       layout.open({ panelId: "paseo/file", params: pdf ? { path } : params }, options);
       return true;

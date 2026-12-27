@@ -47,7 +47,7 @@ export function createStableParagraphs() {
   let currentLines: string[] = [];
   let scope = createBlockScanner();
   let lastResult: string[] = [];
-  let hasUpdated = false;
+  let wasStreaming: boolean | undefined;
   const diagnostics: StableParagraphDiagnostics = {
     updates: 0,
     fullRebuilds: 0,
@@ -99,11 +99,11 @@ export function createStableParagraphs() {
     currentLines.push(line);
   }
 
-  function update(text: string): string[] {
+  function update(text: string, streaming = false): string[] {
     diagnostics.updates += 1;
-    if (hasUpdated && text === previousText) return lastResult;
-    const next = definitions.update(text);
-    if (!hasUpdated || !text.startsWith(previousText)) {
+    if (wasStreaming === streaming && text === previousText) return lastResult;
+    const next = definitions.update(text, streaming);
+    if (wasStreaming === undefined || !text.startsWith(previousText)) {
       reset();
       diagnostics.fullRebuilds += 1;
     } else if (next !== refs) {
@@ -125,7 +125,7 @@ export function createStableParagraphs() {
       }
     }
     refs = next;
-    hasUpdated = true;
+    wasStreaming = streaming;
 
     let cursor = processedOffset;
     for (let newline = text.indexOf("\n", cursor); newline !== -1; newline = text.indexOf("\n", cursor)) {

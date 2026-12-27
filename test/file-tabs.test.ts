@@ -67,6 +67,22 @@ test("workspace tabs pass line ranges directly to Paseo and discard reversed end
   assert.equal(layout.calls[2].params?.lineEnd, undefined);
 });
 
+test("workspace HTML uses the plugin for links and Paseo for explicit source locations", () => {
+  const layout = fixture();
+  for (const path of ["/project/guide.html", "/project/Index.HTM"]) {
+    openFileTab(layout, "origin", { path }, "/project", true);
+    assert.equal(layout.calls.at(-1)?.panelId, "file-preview");
+    assert.equal(layout.calls.at(-1)?.params?.agentId, "origin");
+    const source = { path, lineStart: 7, lineEnd: 15 };
+    openFileTab(layout, "origin", source, "/project", true);
+    assert.deepEqual(layout.calls.at(-1), { panelId: "paseo/file", params: source });
+    openFileTab(layout, "origin", source, "/project", false);
+    assert.equal(layout.calls.at(-1)?.panelId, "file-preview");
+  }
+  openFileTab(layout, "origin", { path: "/project/guide.md" }, "/project", true);
+  assert.equal(layout.calls.at(-1)?.panelId, "paseo/file");
+});
+
 test("relative links to archives, binary files and images reach the specialized viewer", () => {
   const layout = fixture();
   for (const name of ["example.bin", "data.tar.gz", "export.zip", "docs/a.7z", "photo.tiff", "a.heic"]) {

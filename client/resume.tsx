@@ -171,7 +171,8 @@ function Message({ row, panel, root, open }: {
     </View>
     {row.images?.length ? <UserImageAttachments images={row.images} compact={layout.compact} theme={theme} /> : null}
     {row.kind === "reply" || user ? <>
-      {isHtmlDocument(text) && <HtmlPreviewButton html={text} theme={theme} compact={layout.compact} />}
+      {isHtmlDocument(text) && <HtmlPreviewButton html={text} theme={theme} compact={layout.compact}
+        localFileResolver={href => classifyLocalFileLink(href, { workspaceRoot: root })} onLocalFilePress={open} />}
       <MarkdownText text={text || (row.images?.length ? "" : t("attachmentOnly"))} theme={theme} compact={layout.compact} selectable={layout.platform === "android" || undefined}
         localFileResolver={(href, options) => classifyLocalFileLink(href, { workspaceRoot: root, ...options })}
         onLocalFilePress={open} />

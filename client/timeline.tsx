@@ -1025,8 +1025,8 @@ function ReviewAssistantMessage({
     });
   }, [data.messageId, data.phase, revealed, timestampValue]);
   const paragraphs = useMemo(
-    () => paragraphStream.current!.update(revealed),
-    [revealed],
+    () => paragraphStream.current!.update(revealed, data.phase !== "complete"),
+    [revealed, data.phase],
   );
   const refs = paragraphStream.current.refs;
   // Live fragments can share a timestamp. Preserve their per-mount identity
@@ -1393,7 +1393,8 @@ function ReviewAssistantMessage({
         ))}
       </View> : null}
       {data.phase === "complete" && isHtmlDocument(data.text) && (
-        <HtmlPreviewButton html={data.text} theme={theme} compact={layout.compact} />
+        <HtmlPreviewButton html={data.text} theme={theme} compact={layout.compact}
+          localFileResolver={href => classifyLocalFileLink(href, { workspaceRoot })} onLocalFilePress={setFilePreview} />
       )}
       {paragraphs.map((paragraph, index) => (
         <ReviewParagraph

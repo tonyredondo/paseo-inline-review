@@ -231,12 +231,14 @@ export function listItemText(spans: readonly InlineToken[]): string {
   return spans.map(token => "text" in token ? token.text : "").join("");
 }
 
-export function locateListItem(paragraph: string, preferred: number, text: string): number {
-  const items = parseBlocks(paragraph).flatMap(block =>
+export function locateListItem(paragraph: string, preferred: number, text: string, refs?: Map<string, string>): number {
+  const items = parseBlocks(paragraph, refs).flatMap(block =>
     block.kind === "bullet" || block.kind === "ordered" ? block.items.map(item => listItemText(item.spans)) : [],
   );
   if (items[preferred] === text) return preferred;
   const found = items.indexOf(text);
+  // Older comments quoted the literal [label][ref] before lists resolved links.
+  if (found < 0 && refs?.size && text.includes("[")) return locateListItem(paragraph, preferred, text);
   return found >= 0 && items.lastIndexOf(text) === found ? found : -1;
 }
 
@@ -261,7 +263,7 @@ export function locateReviewComment<T extends CommentAnchor>(
       return codeAnchor ? { ...comment, paragraphIndex, codeAnchor } : null;
     }
     if (comment.itemIndex != null) {
-      const itemIndex = locateListItem(paragraph, comment.itemIndex, comment.paragraphText);
+      const itemIndex = locateListItem(paragraph, comment.itemIndex, comment.paragraphText, refs);
       return itemIndex === -1 ? null : { ...comment, paragraphIndex, itemIndex };
     }
     // A snapshot taken during streaming may be a prefix of the final paragraph.

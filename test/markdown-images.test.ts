@@ -43,7 +43,7 @@ const hostModules: Record<string, string> = {
 
 const bundle = await build({
   stdin: {
-    contents: 'export { FileCodeBlock, MarkdownText } from "./client/markdown"; export { ImageGallery } from "./client/image-gallery"; export { PanelFilePreview, OpenFile } from "./client/panel"; export { PdfPanel } from "./client/pdf-panel"; export { ZoomableImage } from "./client/image-zoom"; export { disposeImagePreviews } from "./client/image-preview-store";',
+    contents: 'export { FileCodeBlock, MarkdownText, InlineReport } from "./client/markdown"; export { ImageGallery } from "./client/image-gallery"; export { PanelFilePreview, OpenFile } from "./client/panel"; export { PdfPanel } from "./client/pdf-panel"; export { ZoomableImage } from "./client/image-zoom"; export { disposeImagePreviews } from "./client/image-preview-store";',
     resolveDir: process.cwd(),
     loader: "tsx",
   },
@@ -70,7 +70,7 @@ const bundle = await build({
   }],
 });
 type Component = (props: Record<string, unknown>) => unknown;
-const module = { exports: {} as { MarkdownText: Component; FileCodeBlock: Component; ImageGallery: Component; PanelFilePreview: Component; OpenFile: Component; PdfPanel: Component; ZoomableImage: Component; disposeImagePreviews(): void } };
+const module = { exports: {} as { MarkdownText: Component; InlineReport: Component; FileCodeBlock: Component; ImageGallery: Component; PanelFilePreview: Component; OpenFile: Component; PdfPanel: Component; ZoomableImage: Component; disposeImagePreviews(): void } };
 const openedUrls: string[] = [];
 const keys = new Set<(event: Record<string, unknown>) => void>();
 const hooks = {
@@ -104,7 +104,7 @@ const theme = { colors: new Proxy({}, { get: () => "#aaaaaa" }) };
 
 type Element = { type: string | Component; props: Record<string, unknown>; key?: string };
 
-function render(text: string, props: Record<string, unknown> = {}) {
+function render(text: string, props: Record<string, unknown> = {}, component = module.exports.MarkdownText) {
   const images: string[] = [];
   const elements: Element[] = [];
   const parts: string[] = [];
@@ -125,20 +125,21 @@ function render(text: string, props: Record<string, unknown> = {}) {
     }
     visit(element.props.children, insideText || element.type === "Text");
   }
-  visit(module.exports.MarkdownText({ text, theme, compact: false, ...props }));
+  visit(component({ text, theme, compact: false, ...props }));
   return { images, elements, text: parts.join("") };
 }
 
 const urls = ["one", "two", "three"].map((name) => `https://example.com/${name}.png`);
 const markdown = urls.map((url) => `![Image](${url})`);
 
-function followLinks(source: string, root: string | null = "/work") {
+function followLinks(source: string, root: string | null = "/work", peer = false) {
   const files: LocalFileTarget[] = [];
   const start = openedUrls.length;
   const output = render(source, {
-    localFileResolver: (href: string) => classifyLocalFileLink(href, { workspaceRoot: root }),
-    onLocalFilePress: (target: LocalFileTarget) => files.push({ ...target }),
-  });
+    children: source,
+    localFileResolver: peer && !root ? undefined : (href: string) => classifyLocalFileLink(href, { workspaceRoot: root }),
+    onLocalFilePress: peer && !root ? undefined : (target: LocalFileTarget) => files.push({ ...target }),
+  }, peer ? module.exports.InlineReport : module.exports.MarkdownText);
   const actions = output.elements.filter(el => (el.type === "Text" || el.type === "Pressable") && el.props.accessibilityRole === "link");
   assert.equal(openedUrls.length, start, "rendering never opens links");
   assert.equal(files.length, 0);
@@ -184,6 +185,121 @@ test("standalone filenames in code, compiler locations and paths with spaces kee
   ]);
 });
 
+test("an unfinished Markdown destination cannot turn its host or its last filename into a separate action", () => {
+  for (const partial of ["[guide]: <notes/Report 1.md", "[guide]: <https://example.org/read"]) {
+    assert.equal(followLinks(partial).n, 0, partial);
+  }
+  for (const link of [
+    "[Report](https://example.org/docs?v=1)", "[Report](~/Library/Application Support/)",
+    "[Notes](docs/Daily (AM) report.md#L4)", "![One](img/Chart 1.png?raw=true)",
+  ]) {
+    for (let i = link.indexOf("(") + 1; i < link.length; i++) {
+      const source = "[Valid](guide.md) " + link.slice(0, i);
+      const result = followLinks(source);
+      assert.deepEqual(result.files.map(file => file.path), ["/work/guide.md"], source);
+      assert.deepEqual(result.urls, [], source);
+    }
+  }
+  assert.deepEqual(followLinks("[Report](https://example.org/docs?v=1)").urls, ["https://example.org/docs?v=1"]);
+  assert.deepEqual(followLinks("[Report](~/Library/Application Support/)").files.map(file => file.path),
+    ["~/Library/Application Support/"]);
+});
+
+test("a broken destination keeps the following link usable on the same line", () => {
+  for (const prefix of ["[Draft](docs/Report 1.md", "[Draft](https://example.org/broken", "![Draft](img/Chart 1.png"]) {
+    const result = followLinks(prefix + " [Manual](docs/Guide (2).html) and [Web](https://example.org/read)");
+    assert.equal(result.text, prefix + " Manual and Web");
+    assert.deepEqual(result.files.map(file => file.path), ["/work/docs/Guide (2).html"]);
+    assert.deepEqual(result.urls, ["https://example.org/read"]);
+  }
+});
+
+test("literal spaces in Markdown file links never send taps to a partial path or the title", () => {
+  const result = followLinks('[Guide](docs/mi guía (2).html "Summary") and [Folder](~/Library/Application Support/) ' +
+    "[Link](Report 2.pdf 'Title') [Script](./My Files/main.ts#L11C3-L19C4) [End](docs/final.md (more))");
+  assert.equal(result.text, "Guide and Folder Link Script End");
+  assert.deepEqual(result.files.map(file => file.path), [
+    "/work/docs/mi guía (2).html", "~/Library/Application Support/", "/work/Report 2.pdf",
+    "/work/My Files/main.ts", "/work/docs/final.md",
+  ]);
+  assert.equal(result.files[3].lineStart, 11);
+  assert.equal(result.files[3].lineEnd, 19);
+});
+
+test("paths in prose and code retain route parameters, filename punctuation and line suffixes", () => {
+  const result = followLinks("src/pages/[id]/index.tsx and `src/pages/[id]/index.tsx`, `docs/Plan (v2)/informe (2).html`, " +
+    "`assets/C++/README.md`, `./notas#1.md`, .env.example, `/tmp`, src/a.ts,src/b.ts and `src/a,b.ts`.");
+  assert.deepEqual(result.files.map(file => file.path), [
+    "/work/src/pages/[id]/index.tsx", "/work/src/pages/[id]/index.tsx", "/work/docs/Plan (v2)/informe (2).html",
+    "/work/assets/C++/README.md", "/work/notas#1.md", "/work/.env.example", "/tmp",
+    "/work/src/a.ts", "/work/src/b.ts", "/work/src/a,b.ts",
+  ]);
+  assert.equal(followLinks("`fn(src/file.ts)` `cat src/[id]/a.ts` `cd docs/my folder/` `a+b.ts` `/help`").n, 0);
+});
+
+test("development filenames stay on the agent even with a .dev suffix or a line number", () => {
+  const result = followLinks("`Dockerfile.dev:18`, [Build](Dockerfile.dev) and docker/Dockerfile.prod " +
+    "use `.env.local`, .env.production.local, .npmrc and .nvmrc. Visit https://dockerfile.dev/ or docs.dev.");
+  assert.deepEqual(result.files.map(file => file.path), [
+    "/work/Dockerfile.dev", "/work/Dockerfile.dev", "/work/docker/Dockerfile.prod",
+    "/work/.env.local", "/work/.env.production.local", "/work/.npmrc", "/work/.nvmrc",
+  ]);
+  assert.equal(result.files[0].lineStart, 18);
+  assert.deepEqual(result.urls, ["https://dockerfile.dev/", "https://docs.dev"]);
+  assert.equal(followLinks("`Dockerfile.dev`", null).n, 0);
+});
+
+test("quoted file paths have one action and keep their quotation marks outside the link", () => {
+  const source = 'Open "~/Library/Application Support/test.pdf", «docs/Daily report.md», ' +
+    "‘docs/Final (1).html’ or <./Reports/My report.md>. See “read src/other.ts for details”.";
+  const result = followLinks(source);
+  assert.equal(result.text, source);
+  assert.deepEqual(result.files.map(file => file.path), [
+    "~/Library/Application Support/test.pdf", "/work/docs/Daily report.md", "/work/docs/Final (1).html",
+    "/work/Reports/My report.md", "/work/src/other.ts",
+  ]);
+  assert.deepEqual(followLinks('Compare "docs/one.md and docs/two.md".').files.map(file => file.path),
+    ["/work/docs/one.md", "/work/docs/two.md"]);
+});
+
+test("file addresses keep local punctuation without turning commands and expressions into files", () => {
+  const result = followLinks("src/doc.md?plain=1#L8, file:///C:/Users/Me/My%20Report.pdf#page=1, " +
+    "`data/Guía de l'équipe.pdf`, `~/Pictures/Research & Development/file.mp4`, `~/Library/Application\\ Support/app/`.");
+  assert.deepEqual(result.files.map(file => file.path), [
+    "/work/src/doc.md", "C:/Users/Me/My Report.pdf", "/work/data/Guía de l'équipe.pdf",
+    "~/Pictures/Research & Development/file.mp4", "~/Library/Application Support/app/",
+  ]);
+  assert.equal(result.files[0].lineStart, 8);
+  for (const code of ["/bin/cat /tmp/foo.txt", "./tools/run.sh scripts/check.sh", "src/a.ts+src/b.ts",
+    "./tool --flag ./file.ts", "src/foo.ts && cat bar.txt", "a/b.ts || c/d.ts"]) {
+    assert.equal(followLinks("`" + code + "`").n, 0, code);
+  }
+});
+
+test("Markdown URL destinations decode escaped ampersands and angle-delimited spaces once", () => {
+  const result = followLinks('[Search](<https://example.org/a b?x=1&amp;y=2> "Find") ' +
+    "[Two](https://example.org/?x=1&amp;amp;y=2) [Docs][REF   name]\n\n[ref name]: <https://example.org/one two>");
+  assert.deepEqual(result.urls, [
+    "https://example.org/a%20b?x=1&y=2", "https://example.org/?x=1&amp;y=2", "https://example.org/one%20two",
+  ]);
+  assert.equal(followLinks("[x](<https://bad host/a>) [x](<java script:alert(1)>)").n, 0);
+});
+
+test("bare links keep balanced URL punctuation and omit trailing sentence delimiters", () => {
+  const source = "Read https://example.org/a_(b)… and 'https://example.org/next', then https://example.org/?q[]=yes].";
+  const result = followLinks(source);
+  assert.equal(result.text, source);
+  assert.deepEqual(result.urls, ["https://example.org/a_(b)", "https://example.org/next", "https://example.org/?q[]=yes"]);
+});
+
+test("loopback addresses with explicit ports go to Paseo, never to the workspace", () => {
+  const result = followLinks("localhost:3000/api?v=1, [Demo](localhost:4173) 127.0.0.1:8000 `[::1]:8080/index.html` [::1]:4000.");
+  assert.deepEqual(result.urls, ["http://localhost:3000/api?v=1", "http://localhost:4173", "http://127.0.0.1:8000", "http://[::1]:8080/index.html", "http://[::1]:4000"]);
+  assert.deepEqual(result.files, []);
+  assert.equal(followLinks("localhost:0 localhost:65536 [x](localhost:10@host) `localhost` 127.0.0.1:").n, 0);
+  assert.deepEqual(followLinks("[::1]:5173/test").urls, ["http://[::1]:5173/test"]);
+});
+
 test("web, mail and Paseo links go through the client, never the file viewer", () => {
   const result = followLinks("HTTPS://example.org/a?x=3, example.org/docs [web](//example.org/file.html) " +
     "`https://example.org/a_(1)` [web](example.org) www.example.org/foo, user@example.org " +
@@ -195,6 +311,16 @@ test("web, mail and Paseo links go through the client, never the file viewer", (
   ]);
   assert.deepEqual(result.files, []);
   assert.equal(result.n, result.urls.length);
+});
+
+test("a comma between two bare web addresses separates them, while queries and explicit links keep commas", () => {
+  const source = "https://one.example.org/doc,https://two.example.org and https://example.org/?urls=a,https://b.org";
+  const result = followLinks(source + " [one](https://one.example.org/doc,https://two.example.org)");
+  assert.equal(result.text, source + " one");
+  assert.deepEqual(result.urls, [
+    "https://one.example.org/doc", "https://two.example.org", "https://example.org/?urls=a,https://b.org",
+    "https://one.example.org/doc,https://two.example.org",
+  ]);
 });
 
 test("bare www links keep ports, searches and anchors, while quoted prose keeps its punctuation", () => {
@@ -315,6 +441,42 @@ test("standalone Markdown previews resolve image and link references from the fi
   const output = render("![One][photo]\n\nRead [guide].\n\n[photo]: </demo/One photo.jpg>\n[guide]: /demo/guide.md");
   assert.deepEqual(output.images, ["/demo/One photo.jpg"]);
   assert.match(output.text, /Read guide/);
+});
+
+test("lists and tables resolve the same document links as paragraphs, including inside quotes", () => {
+  const result = followLinks([
+    "See [Guide][doc].", "- [First][doc]\n- [x] [web][]", "1. [Two][doc]",
+    "| [Heading][web] | Notes |\n| --- | --- |\n| [Manual][doc] | [web] |",
+    "> - [Quoted][doc]", "[doc]: <docs/My file.pdf>\n[web]: https://example.org",
+  ].join("\n\n"));
+  assert.deepEqual(result.files.map(file => file.path), Array(5).fill("/work/docs/My file.pdf"));
+  assert.deepEqual(result.urls, Array(3).fill("https://example.org"));
+  assert.doesNotMatch(result.text, /\[doc\]|\[web\]/);
+  assert.equal(followLinks("- [Missing][doc]\n\n[doc]: javascript:alert(1)").n, 0);
+});
+
+test("peer reports keep link references on the sender and leave fenced examples alone", () => {
+  const source = ["See [Details][guide] and [web].", "~~~md", "[guide]: /ignored.md", "~~~",
+    "[guide]: <docs/My file.pdf>", "[web]: https://example.org/demo"].join("\n");
+  const local = followLinks(source, "/sender", true);
+  assert.deepEqual(local.files.map(file => file.path), ["/sender/docs/My file.pdf"]);
+  assert.deepEqual(local.urls, ["https://example.org/demo"]);
+  assert.match(local.text, /See Details and web\./);
+  assert.match(local.text, /\[guide\]: \/ignored\.md/);
+  const remote = followLinks(source, null, true);
+  assert.deepEqual(remote.files, []);
+  assert.deepEqual(remote.urls, ["https://example.org/demo"]);
+  assert.match(remote.text, /docs\/My file\.pdf/);
+});
+
+test("read-only Markdown tables never disable their nested links", () => {
+  const table = "| [Guide](https://example.org) |\n| --- |\n| [Report](./result.pdf) |";
+  const output = render(table, {
+    localFileResolver: (href: string) => classifyLocalFileLink(href, { workspaceRoot: "/demo" }),
+    onLocalFilePress: () => assert.fail("rendering should not open a file"),
+  });
+  assert.equal(output.elements.filter(node => node.type === "Text" && node.props.accessibilityRole === "link").length, 2);
+  assert.equal(output.elements.some(node => node.type === "Pressable" && node.props.disabled), false);
 });
 
 test("table cells and structured text expose precise comment targets on native and web", () => {
@@ -630,6 +792,24 @@ test("only explicit image sources opt in to extensionless workspace paths", () =
   for (const el of links.elements.filter(el => el.props.accessibilityRole === "link" && el.props.onPress)) {
     (el.props.onPress as () => void)();
   }
+});
+
+test("local Markdown image queries never become part of a preview or download filename", () => {
+  const localFileResolver = (href: string, options?: { image: true }) =>
+    classifyLocalFileLink(href, { workspaceRoot: "/project", ...options });
+  for (const [url, expected] of [
+    ["assets/blue.png?raw=1", "/project/assets/blue.png"],
+    ["./graph%202.png?raw=true#plot", "/project/graph 2.png"],
+    ["icon@2x.png?v=2", "/project/icon@2x.png"],
+    ["~/Images/what%3F%23.png?v=123", "~/Images/what?#.png"],
+    ["file:///tmp/one%23two.jpeg?v=1", "/tmp/one#two.jpeg"],
+  ]) {
+    const row = render("![Chart](" + url + ")", { localFileResolver });
+    const preview = row.elements.find(el => typeof el.type === "function" && el.type.name === "ImagePreview");
+    assert.equal((preview?.props.target as LocalFileTarget | null)?.path, expected, url);
+  }
+  assert.equal(localFileResolver("avatar?size=2", { image: true }), null);
+  assert.equal(localFileResolver("https://example.org/photo.jpg?foo=2", { image: true }), null);
 });
 
 test("provider image paths retain filename characters that also occur in links", () => {
@@ -1421,6 +1601,20 @@ test("only complete HTML offers a preview and the isolated frame lives only whil
   }
 });
 
+test("untagged complete HTML accepts surrounding comments, but never prose, examples or partial documents", () => {
+  const page = '<html lang="es"><body>Done</body></html>';
+  const full = "\ufeff<!-- Export -->\n<!DOCTYPE html>\n<!-- v2 -->\n" + page + "\n<!-- end -->\n<!-- eof -->";
+  const preview = (source: string, streaming = false) => render("~~~\n" + source + "\n~~~", { streaming })
+    .elements.find(node => typeof node.type === "function" && node.type.name === "HtmlPreviewButton");
+  assert.equal(preview(full)?.props.html, full);
+  assert.equal(preview("<!-- header -->" + page)?.props.html, "<!-- header -->" + page);
+  assert.equal(preview(full, true), undefined);
+  for (const text of [
+    "Example\n" + full, full + " extra", "<!-- " + page + " -->", page + "\n<!-- unfinished",
+    "<html>missing close<!-- </html> -->", "<!-- A --> example <!-- B -->" + page, "<html><body>Unfinished",
+  ]) assert.equal(preview(text), undefined, text);
+});
+
 test("HTML files switch between preview and original source on demand, never executing a truncated read", async () => {
   for (const compact of [true, false]) for (const truncated of [true, false]) {
     const fixture = new FilePreviewFixture(compact, "/project/Report.HTM");
@@ -1443,6 +1637,120 @@ test("HTML files switch between preview and original source on demand, never exe
       assert.equal(fixture.requests[0].input.mode, "read");
     } finally { fixture.dispose(); }
   }
+});
+
+test("HTML link proposals wait for a separate, single host action tied to the displayed destination", async () => {
+  const file = new FilePreviewFixture(true, "/project/docs/report.html");
+  const scope = new HookScope();
+  const start = openedUrls.length;
+  try {
+    file.requests[0].resolve({ ok: true, content: '<a href="notes.md">Read</a>', truncated: false });
+    await file.settle();
+    const show = descendants(file.tree).find(node => node.props.accessibilityLabel === "Preview HTML")!;
+    (show.props.onPress as () => void)();
+    file.render();
+    const preview = descendants(file.tree).find(node => typeof node.type === "function" && node.type.name === "HtmlPreview")!;
+    const read = () => descendants(scope.render(preview.type as Component, preview.props));
+    const button = (label: string) => read().find(node => node.type === "Pressable" && node.props.accessibilityLabel === label);
+    const frame = read().find(node => node.type === "HtmlFrame")!;
+    assert.equal(frame.props.csp, undefined);
+    assert.match(String(frame.props.html), /isTrusted/);
+    const send = frame.props.onMessage as (data: unknown) => void;
+    const propose = (href: string) => send({ type: "inline-review-link", href });
+    for (const data of [null, 1, {}, { href: "/file" }, { type: "inline-review-link", href: ["/file"] }]) send(data);
+    for (const href of ["#part", "", "a".repeat(8193)]) propose(href);
+    assert.equal(button("Open link"), undefined);
+    assert.equal(button("Cancel"), undefined);
+    for (const href of ["data:text/html,Hello", "javascript:alert(1)", "paseo://settings", "file://elsewhere/file",
+      "https://name:pass@example.org", "https://a.org/\u202Eexample", "./report%00.md", "./doc%E2%80%AE.md"]) {
+      propose(href);
+      assert.equal(button("Open link"), undefined, href);
+      (button("Cancel")?.props.onPress as (() => void) | undefined)?.();
+    }
+    propose("https://example.org/read more?x=1&y=two");
+    propose("https://elsewhere.org");
+    assert.ok(read().some(node => node.props.children === "https://example.org/read%20more?x=1&y=two"));
+    // A tablet with the sidebar and two panes can leave just 160px for the prompt.
+    const actions = read().find(node => node.type === "View" && Array.isArray(node.props.children)
+      && node.props.children.every(child => child?.type === "Pressable"));
+    assert.equal((actions?.props.style as { flexWrap?: string })?.flexWrap, "wrap");
+    for (const label of ["Cancel", "Open link"]) {
+      assert.ok((button(label)?.props.style as { minHeight: number }).minHeight >= 44);
+    }
+    assert.equal(openedUrls.length, start);
+    const stale = button("Open link")!.props.onPress as () => void;
+    (button("Cancel")!.props.onPress as () => void)();
+    assert.equal(button("Open link"), undefined);
+    propose("https://example.org/actual");
+    stale();
+    assert.equal(openedUrls.length, start);
+    const open = button("Open link")!.props.onPress as () => void;
+    open();
+    open();
+    assert.deepEqual(openedUrls.slice(start), ["https://example.org/actual"]);
+    assert.equal(button("Open link"), undefined);
+    propose("notes%202.md#L4-L8");
+    const request = () => {
+      file.render();
+      return descendants(file.tree).find(node => typeof node.type === "function" && node.type.name === "FileRequest");
+    };
+    assert.equal(request(), undefined);
+    assert.equal(file.requests.length, 1);
+    assert.ok(read().some(node => String(node.props.children).includes("/project/docs/notes 2.md")));
+    (button("Open link")!.props.onPress as () => void)();
+    assert.deepEqual({ ...request()!.props.target as LocalFileTarget },
+      { path: "/project/docs/notes 2.md", lineStart: 4, lineEnd: 8 });
+    assert.equal(request()!.props.agentId, file.props.agentId);
+  } finally { scope.dispose(); file.dispose(); }
+});
+
+test("HTML from a fenced reply uses its own file resolver and closes only after confirmation", () => {
+  const files: string[] = [];
+  const output = render('~~~html\n<a href="docs/guide.md">Guide</a>\n~~~', {
+    localFileResolver: (href: string) => classifyLocalFileLink(href, { workspaceRoot: "/agent" }),
+    onLocalFilePress: (file: LocalFileTarget) => files.push(file.path),
+  });
+  const action = output.elements.find(node => typeof node.type === "function" && node.type.name === "HtmlPreviewButton")!;
+  const scope = new HookScope(), body = new HookScope();
+  try {
+    const read = () => descendants(scope.render(action.type as Component, action.props));
+    (read().find(node => node.type === "Pressable")!.props.onPress as () => void)();
+    const content = read().find(node => typeof node.type === "function" && node.type.name === "HtmlPreview")!;
+    const ui = () => descendants(body.render(content.type as Component, content.props));
+    const frame = ui().find(node => node.type === "HtmlFrame")!;
+    // The host has already cancelled navigation in its capture listener.
+    // Run only the plugin's static click handler with a synthetic anchor.
+    let click!: (event: unknown) => void;
+    const posted: unknown[] = [];
+    const scrolls: number[][] = [];
+    runInNewContext(/<script>([\s\S]*?)<\/script>/.exec(String(frame.props.html))![1], {
+      document: {
+        addEventListener: (type: string, handler: typeof click) => { if (type === "click") click = handler; },
+        getElementById: (id: string) => id === "TOP" ? {} : null, getElementsByName: () => [],
+      },
+      window: { parent: { postMessage: (data: unknown) => posted.push(data) }, scrollTo: (...xy: number[]) => scrolls.push(xy) },
+    });
+    const tap = (href: string, isTrusted = true) => click({
+      button: 0, isTrusted, defaultPrevented: true, preventDefault() {},
+      target: { closest: () => ({ getAttribute: () => href }) },
+    });
+    tap("#section");
+    tap("#TOP");
+    assert.deepEqual(scrolls, []);
+    tap("#");
+    tap("#top");
+    assert.deepEqual(scrolls, [[0, 0], [0, 0]]);
+    tap("synthetic.md", false);
+    assert.equal(posted.length, 0);
+    tap("docs/guide.md");
+    assert.equal(posted.length, 1);
+    (frame.props.onMessage as (value: unknown) => void)(posted[0]);
+    assert.deepEqual(files, []);
+    assert.ok(read().some(node => node.type === "Modal"));
+    (ui().find(node => node.props.accessibilityLabel === "Open link")!.props.onPress as () => void)();
+    assert.deepEqual(files, ["/agent/docs/guide.md"]);
+    assert.ok(!read().some(node => node.type === "Modal"));
+  } finally { scope.dispose(); body.dispose(); }
 });
 
 test("the viewer offers the inline player and keeps Download reachable on a phone", async () => {

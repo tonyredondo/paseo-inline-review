@@ -110,6 +110,35 @@ test("a draft stays with its list item or line when Markdown shifts underneath i
   assert.equal(locateDraft(line, fenced, "Plain.", ["Plain."]), null);
 });
 
+test("streamed definitions do not publish partial filenames, even on a final update with identical text", () => {
+  const stream = createStableParagraphs();
+  const before = "![One][a]\n\n![Two][b]\n\n[a]: img/first.png\n";
+  stream.update(before, true);
+  const first = stream.refs;
+  assert.deepEqual([...first], [["a", "img/first.png"]]);
+  const tail = "[b]: img/Blue chart.png?raw=1";
+  for (let i = 1; i <= tail.length; i++) {
+    stream.update(before + tail.slice(0, i), true);
+    assert.equal(stream.refs, first);
+  }
+  const text = before + tail;
+  assert.deepEqual(stream.update(text, false), splitParagraphs(text));
+  assert.deepEqual(stream.refs, extractRefDefs(text));
+  assert.equal(stream.refs.get("b"), "img/Blue chart.png?raw=1");
+  stream.update(text + "\nMore", true);
+  assert.equal(stream.refs.get("b"), "img/Blue chart.png?raw=1");
+});
+
+test("list comments follow resolved labels and legacy reference markup when an item moves", () => {
+  const refs = extractRefDefs("[doc]: ./guide.md");
+  const paragraphs = ["Intro", "- More\n- See [the guide][doc]"];
+  for (const paragraphText of ["See the guide", "See [the guide][doc]"]) {
+    const comment = { paragraphIndex: 0, paragraphText, itemIndex: 0 };
+    assert.deepEqual(locateReviewComment(comment, paragraphs, refs), { ...comment, paragraphIndex: 1, itemIndex: 1 });
+    assert.equal(locateReviewComment(comment, ["- More\n- See [the guide][doc]\n- See [the guide][doc]"], refs), null);
+  }
+});
+
 test("an image with an escaped name stays in the gallery and keeps its comment target", () => {
   const first = '![A](</My photos/Blue (1).png> "After")';
   const second = "[![B](/Blue\\(2\\).jpg)](</Full size/Blue.jpg>)";

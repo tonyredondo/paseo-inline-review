@@ -450,7 +450,7 @@ test("streaming assistant text preserves completed paragraph renderers", () => {
   const timelineSource = String(readFileSync(path.resolve("client/timeline.tsx")));
   assert.match(timelineSource, /createStableParagraphs/);
   assert.match(timelineSource, /const ReviewParagraph = memo\(/);
-  assert.match(timelineSource, /paragraphStream\.current!\.update\(revealed\)/);
+  assert.match(timelineSource, /paragraphStream\.current!\.update\(revealed, data\.phase !== "complete"\)/);
   assert.match(timelineSource, /paragraphs\.map\(\(paragraph, index\) => \(\s*<ReviewParagraph/);
   assert.match(timelineSource, /selectable=\{platform === "web" \? undefined : platform !== "ios"\}/);
 });

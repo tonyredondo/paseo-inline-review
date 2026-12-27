@@ -6,37 +6,52 @@ const domain = /^(?:[a-z0-9][a-z0-9-]{0,62}\.)+(?:com|org|net|dev|io|app|ai|co|e
 const mail = /^[\w.%+-]{1,64}@[\w-]+(?:\.[\w-]+)+$/;
 const internal = /^paseo:\/\/(?:h\/[^/?#]+\/(?:workspace|agent)\/[^/?#]+|settings(?:\/(?:general|hosts|appearance|sidebar|chat|shortcuts|notifications|about))?|sessions|schedules|open-project|new)\/?$/;
 const pathStart = /^(?:[a-z]:[\\/]|~[\\/]|\.\.?[\\/]|\/|file:\/\/|sandbox:\/)/i;
+const loopback = /^(?:localhost|127\.0\.0\.1|\[::1\]):[1-9]\d{0,4}(?=[/?#]|$)/i;
+
+function bareDomain(value: string) {
+  // Dockerfile.dev:18 is a source location. Explicit URLs still take priority.
+  return domain.test(value) && !/^Dockerfile\.dev(?:[#:?]|$)/.test(value);
+}
 
 /** URL actions always go through Paseo. Files stay on the originating daemon. */
 export function linkTarget(href: string, resolveFile?: LocalFileResolver): string | LocalFileTarget | null {
-  const value = href.trim().replace(/^`([^`]+)`$/, "$1");
+  const trimmed = href.trim();
+  const value = trimmed.startsWith("`") ? trimmed.replace(/^`([^`]+)`$/, "$1") : trimmed;
   if (!value || /[\u0000-\u001f\u007f]/.test(value)) return null;
   if (internal.test(value) && !/\s|%(?![\da-f]{2})/i.test(value)) return value;
   if (/^mailto:[^\s?]+@[^\s?]+(?:\?\S*)?$/i.test(value) || /^tel:\+?[\d(). -]+$/i.test(value)) return value;
   if (mail.test(value)) return "mailto:" + value;
-  const url = value.startsWith("//") ? "https:" + value
-    : domain.test(value) || /^(?:www\.[^/\s]+\.\w+|paseo\.sh(?:[/?#]|$))/i.test(value) ? "https://" + value : value;
+  const url = loopback.test(value) ? "http://" + value : value.startsWith("//") ? "https:" + value
+    : bareDomain(value) || /^(?:www\.[^/\s]+\.\w+|paseo\.sh(?:[/?#]|$))/i.test(value) ? "https://" + value : value;
   if (/^https?:\/\//i.test(url)) {
-    return !/[\s\\]/.test(url) && !/^https?:\/\/\//i.test(url) && isValidHttpUrl(url) ? url : null;
+    const encoded = url.includes(" ") ? url.replace(/ /g, "%20") : url;
+    return !/[\s\\]/.test(encoded) && !/^https?:\/\/\//i.test(encoded) && isValidHttpUrl(encoded) ? encoded : null;
   }
   // A Markdown query string is not part of the filename. A literal '?' is %3F.
-  return resolveFile?.(value.replace(/\?[^#]*/, "")) ?? null;
+  const file = value.includes("?") ? value.replace(/\?[^#]*/, "") : value;
+  return resolveFile?.(file.includes("\\ ") && file.includes("/") ? file.replace(/\\ /g, " ") : file) ?? null;
 }
 
-function automatic(text: string, resolveFile?: LocalFileResolver) {
-  if (text.length > 8192 || !/[./\\@]/.test(text) && !/^(?:Makefile|Dockerfile|README|LICENSE)$/.test(text)) return null;
+function automatic(text: string, resolveFile?: LocalFileResolver, code = false) {
+  if (text.length > 8192 || !/[./\\@:]/.test(text) && !/^(?:Makefile|Dockerfile|README|LICENSE)$/.test(text)) return null;
   // Only an explicit Markdown link can opt into a protocol-relative URL.
   if (/^[\\/]{2}/.test(text)) return null;
-  if (/^(?:https?:\/\/|paseo:\/\/|mailto:|www\.)/i.test(text) || domain.test(text) || mail.test(text)) {
-    return linkTarget(text);
+  if (/^(?:https?:\/\/|paseo:\/\/|mailto:|www\.)/i.test(text) || loopback.test(text) || bareDomain(text) || mail.test(text)) {
+    return /\s/.test(text) ? null : linkTarget(text);
   }
   // Do not turn commands, expressions, slash commands or arbitrary code into paths.
-  if (!resolveFile || /[=+*|<>`"'{};&$]/.test(text) || /^\/[^/.]*$/.test(text)) return null;
-  if (!pathStart.test(text)) {
+  if (!resolveFile) return null;
+  const end = text.search(/[?#]/);
+  const path = end < 0 ? text : text.slice(0, end);
+  if (/[=*|<>`"{};$]|&&/.test(path) || !code && /[&']/.test(path)) return null;
+  if (path.includes("+") && path.replace(/\bC\+\+(?=[./\\])/gi, "").includes("+")) return null;
+  if (code && /\s(?:-[-\w]|\.{0,2}\/|~\/)|\.[a-z]{1,8}\s+[^/\\]*[\\/]/i.test(path)) return null;
+  if (/^\/[^/.]*$/.test(path) && !(code && /^\/(?:tmp|var|etc|usr|opt|home|Users|Volumes)$/.test(path))) return null;
+  if (!pathStart.test(path)) {
     // Keep compiler locations and spaces in a path segment but reject command
     // prefixes such as `cat docs/foo.md` and expressions such as `call(f.ts)`.
-    const path = text.replace(/\(\d+(?:,\d+)?(?:-\d+(?:,\d+)?)?\)$/, "");
-    if (/^[^/\\]*\s|[()[\]]/.test(path) || /^[^/\\]+\.env$/i.test(path)) return null;
+    const name = path.endsWith(")") ? path.replace(/\(\d+(?:,\d+)?(?:-\d+(?:,\d+)?)?\)$/, "") : path;
+    if (/^[^/\\]*[\s()[\]]/.test(name) || /^[^/\\]+\.env$/i.test(name)) return null;
   }
   return linkTarget(text, resolveFile);
 }
@@ -46,7 +61,7 @@ type Run = Exclude<InlineToken, { type: "link" }> | Link;
 
 // Trim only sentence delimiters. Keep the matching parens in a URL or line suffix.
 function candidate(word: string) {
-  const start = word.match(/^[([{<"'«“‘]*/)?.[0].length ?? 0;
+  const start = word.startsWith("[::1]:") ? 0 : word.match(/^[([{<"'«“‘]+/)?.[0].length ?? 0;
   let end = word.length;
   let balance = 0;
   if (word.includes(")")) {
@@ -64,30 +79,83 @@ function candidate(word: string) {
   return { start, text: word.slice(start, end) };
 }
 
+// Only split a comma-separated list when each part is itself a file.
+// Compiler locations, URLs and filenames in code keep their commas.
+function fileList(text: string, resolveFile?: LocalFileResolver): Run[] | null {
+  const runs: Run[] = [];
+  for (const part of text.split(",")) {
+    const destination = automatic(part, resolveFile);
+    if (!destination || typeof destination === "string") return null;
+    if (runs.length) runs.push({ type: "text", text: "," });
+    runs.push({ type: "link", text: part, destination });
+  }
+  return runs;
+}
+
+const quoted = /"[^"\n]+"|'[^'\n]+'|«[^«»\n]+»|“[^“”\n]+”|‘[^‘’\n]+’|<[^<>\n]+>/g;
+
+function appendProse(runs: Run[], source: string, resolveFile?: LocalFileResolver) {
+  let offset = 0;
+  function append(until: number) {
+    if (until > offset) runs.push({ type: "text", text: source.slice(offset, until) });
+  }
+  function words(until: number) {
+    const from = offset;
+    for (const match of source.slice(from, until).matchAll(/\S+/g)) {
+      const { start, text } = candidate(match[0]);
+      const destination = automatic(text, resolveFile);
+      if (!destination) continue;
+      const at = from + match.index + start;
+      append(at);
+      const list = typeof destination !== "string" && text.includes(",") && !text.includes("(")
+        ? fileList(text, resolveFile) : null;
+      if (list) runs.push(...list);
+      else runs.push({ type: "link", text, destination });
+      offset = at + text.length;
+    }
+  }
+  // Give an explicitly delimited path precedence over its individual words.
+  if (resolveFile && /[\\/]/.test(source) && /["'«“‘<]/.test(source)) {
+    for (const match of source.matchAll(quoted)) {
+      if (match.index && !/[\s([{]/.test(source[match.index - 1])) continue;
+      const text = match[0].slice(1, -1);
+      if (!/[\\/]/.test(text)) continue;
+      const destination = automatic(text, resolveFile, true);
+      if (!destination || typeof destination === "string") continue;
+      words(match.index);
+      append(match.index + 1);
+      runs.push({ type: "link", text, destination });
+      offset = match.index + 1 + text.length;
+    }
+  }
+  words(source.length);
+  append(source.length);
+}
+
 /** Rendering only. Keep the cached Markdown, review anchors and clipboard source intact. */
 export function linkRuns(tokens: InlineToken[], resolveFile?: LocalFileResolver): Run[] {
   const runs: Run[] = [];
-  for (const token of tokens) {
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
     if (token.type === "link") {
       const destination = linkTarget(token.url, resolveFile);
       if (destination) runs.push({ ...token, destination });
       else runs.push({ type: "text", text: token.text });
     } else if (token.type === "code") {
-      const destination = token.text === "~" ? resolveFile?.("~") : automatic(token.text, resolveFile);
+      const destination = token.text === "~" ? resolveFile?.("~") : automatic(token.text, resolveFile, true);
       runs.push(destination ? { type: "link", text: token.text, tokens: [token], destination } : token);
-    } else if (token.type === "text" && /[./\\@]|Makefile|Dockerfile|README|LICENSE/.test(token.text)) {
-      let offset = 0;
-      for (const match of token.text.matchAll(/\S+/g)) {
-        const { start, text } = candidate(match[0]);
-        const destination = automatic(text, resolveFile);
-        if (!destination) continue;
-        const at = match.index + start;
-        if (at > offset) runs.push({ type: "text", text: token.text.slice(offset, at) });
-        runs.push({ type: "link", text, destination });
-        offset = at + text.length;
+    } else if (token.type === "text" && !token.literal) {
+      // Reference-like route segments such as [id] split an otherwise
+      // continuous path. Inspect the entire word, never its individual halves.
+      let text = token.text;
+      let next = tokens[i + 1];
+      while (next?.type === "text" && !next.literal) {
+        text += next.text;
+        i++;
+        next = tokens[i + 1];
       }
-      if (!offset) runs.push(token);
-      else if (offset < token.text.length) runs.push({ type: "text", text: token.text.slice(offset) });
+      if (/[./\\@]|localhost:|\[::1\]:|Makefile|Dockerfile|README|LICENSE/i.test(text)) appendProse(runs, text, resolveFile);
+      else runs.push(text === token.text ? token : { type: "text", text });
     } else runs.push(token);
   }
   return runs;

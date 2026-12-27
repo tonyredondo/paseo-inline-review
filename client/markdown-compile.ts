@@ -42,7 +42,7 @@ function referenceTable(refs: Map<string, string>) {
 function createDocument(text: string, refs?: Map<string, string>): CompiledMarkdown {
   const inline = new Map<string, InlineToken[]>();
   return {
-    blocks: parseBlocks(text),
+    blocks: parseBlocks(text, refs),
     inline(value: string): InlineToken[] {
       const cached = inline.get(value);
       if (cached) return cached;

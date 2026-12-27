@@ -833,8 +833,7 @@ test("long identifiers never turn into a partial email link alongside real addre
     { type: "link", text: email, url: "mailto:" + email },
   ]);
   assert.deepEqual(parseInline("![Preview](data:image/png;base64," + identifier), [
-    { type: "text", text: "![Preview]" },
-    { type: "text", text: "(data:image/png;base64," + identifier },
+    { type: "text", text: "![Preview](data:image/png;base64," + identifier, literal: true },
   ]);
 });
 
@@ -934,6 +933,20 @@ test("images and links preserve whole destinations, optional titles and escaped 
   const [link] = parseInline("[code](src/module(1)/main.ts#L11)");
   assert.ok(link.type === "link" && link.url === "src/module(1)/main.ts#L11");
   assert.ok(!parseInline("![A](file:///Blue(1)").some(token => token.type === "image"));
+});
+
+test("local filenames with spaces survive combined thumbnail links, image queries and Markdown titles", () => {
+  const image = (url: string) => ({ type: "image", alt: "Chart", url });
+  assert.deepEqual(parseInline('[![Chart](img/my chart.png "Before")](docs/Report (QA).html "Open")'),
+    [{ ...image("img/my chart.png"), linkUrl: "docs/Report (QA).html" }]);
+  assert.deepEqual(parseInline('![Chart](img/blue (1).png "Wide chart")![Chart](img/Graph 2.png?raw=1#plot)'),
+    [image("img/blue (1).png"), image("img/Graph 2.png?raw=1#plot")]);
+  const refs = extractRefDefs("[chart]: img/Report 1.png?raw=true\n[doc]: docs/Guía de uso.md 'Title'");
+  assert.deepEqual(parseInline("[![Chart][chart]][doc]", refs),
+    [{ ...image("img/Report 1.png?raw=true"), linkUrl: "docs/Guía de uso.md" }]);
+  const [link] = parseInline("[Doc](docs/Today's report.md)");
+  assert.ok(link.type === "link" && link.url === "docs/Today's report.md");
+  assert.ok(!parseInline('![Chart](img/draft (1).png "not finished').some(token => token.type === "image"));
 });
 
 test("Paseo assistant image outputs keep escaped closing parentheses and literal filename spaces", () => {

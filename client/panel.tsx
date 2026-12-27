@@ -262,7 +262,7 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
           <Text style={{ ...styles.muted, textAlign: "center" }}>{t("binary")}</Text>
         </View>
       ) : textView === "preview" && canPreviewHtml ? (
-        <HtmlPreview html={state.content} theme={theme} />
+        <HtmlPreview html={state.content} theme={theme} localFileResolver={resolveMarkdownLink} onLocalFilePress={setLinked} />
       ) : textView === "preview" && canPreviewMarkdown ? (
         <ScrollView
           key={target.requestId}

@@ -108,8 +108,9 @@ stay in the editor while you wait.
 
 - Tap a web address, a Markdown link or a file path in a reply. Examples
   include `src/main.ts:7`, `docs/report.md#L4-L8`, `~/report.html` and
-  `file:///work/project/main.swift`. Use a Markdown link or wrap a path
-  with spaces in backticks. Commands and fenced examples stay plain.
+  `file:///work/project/main.swift`. For paths with spaces, use a Markdown
+  link, quotes or backticks. Reference links also work in lists and tables.
+  Commands and fenced examples stay plain.
 - Relative paths use the agent’s working directory. For a message from
   another agent on the same host, the sender’s directory is used and the
   file opens in your current workspace. Files from a different host stay
@@ -127,8 +128,14 @@ stay in the editor while you wait.
 - **View HTML** opens a complete HTML document or an `html` code block
   in an isolated frame. Open only content you trust. Inline scripts can
   run in the frame. The plugin grants no external network origins.
-  The plugin file viewer also offers **Preview HTML** for complete
-  `.html` and `.htm` files. **Show HTML source** returns to the code.
+  Links to `.html` and `.htm` files open in the plugin viewer, including
+  files in the workspace. A link to a specific line still uses the configured
+  source viewer. Choose **Preview HTML** to render a complete file and
+  **Show HTML source** to return to the code.
+- In an HTML preview, tap a section link to jump within the page. For
+  another file or a web page, check the destination below the preview
+  and tap **Open link** or **Cancel**. Relative paths start in the HTML
+  file’s directory or, for a reply, the agent’s working directory.
 - Follow a workspace link to open the file at the referenced lines. Opening
   another line in the same file reuses its tab. The plugin viewer handles
   images, media, downloads and paths outside the workspace. It also supports

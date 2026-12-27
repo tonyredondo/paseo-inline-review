@@ -11,7 +11,7 @@
  */
 
 export type InlineToken =
-  | { type: "text"; text: string }
+  | { type: "text"; text: string; literal?: true }
   | { type: "break" }
   | { type: "bold"; text: string; tokens: InlineToken[] }
   | { type: "italic"; text: string; tokens: InlineToken[] }
@@ -129,10 +129,11 @@ function parseAlignment(separatorCell: string): "left" | "center" | "right" {
 function makeCells(
   texts: string[],
   alignments: ("left" | "center" | "right")[],
+  refs?: Map<string, string>,
 ): TableCell[] {
   return texts.map((text, index) => ({
     text,
-    spans: parseInline(text),
+    spans: parseInline(text, refs),
     align: alignments[index] ?? "left",
   }));
 }
@@ -143,7 +144,7 @@ function isTaskItem(text: string): { task: boolean; checked: boolean; rest: stri
   return { task: false, checked: false, rest: text };
 }
 
-export function parseBlocks(text: string): Block[] {
+export function parseBlocks(text: string, refs?: Map<string, string>): Block[] {
   const blocks: Block[] = [];
   const lines = text.split(/\r?\n/);
   let index = 0;
@@ -195,7 +196,7 @@ export function parseBlocks(text: string): Block[] {
     const table = tableHeader(line, lines[index + 1]);
     if (table) {
       const alignments = table.columns.map(parseAlignment);
-      const header = makeCells(table.names, alignments);
+      const header = makeCells(table.names, alignments, refs);
       index += 2;
       const rows: TableCell[][] = [];
       while (index < lines.length) {
@@ -203,7 +204,7 @@ export function parseBlocks(text: string): Block[] {
         if (!cells) break;
         // GFM pads short rows with empty cells.
         while (cells.length < header.length) cells.push("");
-        rows.push(makeCells(cells, alignments));
+        rows.push(makeCells(cells, alignments, refs));
         index += 1;
       }
       blocks.push({ kind: "table", header, rows });
@@ -277,7 +278,7 @@ export function parseBlocks(text: string): Block[] {
           level,
           task: task.task,
           checked: task.checked,
-          spans: parseInline(content.join("\n")),
+          spans: parseInline(content.join("\n"), refs),
         });
       }
       blocks.push({ kind: "bullet", items });
@@ -295,8 +296,7 @@ export function parseBlocks(text: string): Block[] {
           index = nextIndex;
           content.push(...extraLines);
         });
-        items.push({ marker: match[2], level: Math.min(4, Math.floor(indent / 2)), spans: parseInline(content.join("\n")) });
-        index = index;
+        items.push({ marker: match[2], level: Math.min(4, Math.floor(indent / 2)), spans: parseInline(content.join("\n"), refs) });
       }
       blocks.push({ kind: "ordered", items });
       continue;
@@ -367,14 +367,22 @@ export function parseBlocks(text: string): Block[] {
 // Links, images and linked thumbnails use the same destination grammar.
 // Angle brackets allow spaces. The bare form also accepts balanced filename
 // suffixes such as "(1)" and "(copy(2))" without consuming the next image.
-const destination = /\([ \t]*(<[^>\n]*>|(?:[^\s()<>]|\((?:[^\s()<>]|\([^\s()<>]*\))*\))+)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\)/.source;
+const standardPath = /<[^>\n]*>|(?:[^\s()<>]|\((?:[^\n()<>]|\([^\n()<>]*\))*\))+/.source;
+const optionalTitle = /(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*/.source;
+// Agents sometimes omit the angle brackets around local filenames. Keep
+// image-provider recovery separate and stop before a title or a second link.
+const fileWord = /(?!')(?:[^\s()<>"\[\]]|\([^()\n]*\)|\[[^\[\]\n]*\](?!\())+/.source;
+const spacedPath = /(?:(?=file:\/\/|sandbox:\/|[a-z]:[\\/])|(?![a-z][a-z0-9+.-]*:|\/\/))/.source +
+  fileWord + "(?:[ \\t]+" + fileWord + ")+?";
+const pathAndTitle = "(" + standardPath + "|" + spacedPath + ")" + optionalTitle;
+const destination = "\\([ \\t]*" + pathAndTitle + "\\)";
 const linkLabel = /\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]/.source;
 const reference = /\[([^\]\n]*)\]/.source;
 const imageDestination = "(?:" + destination + "|" + reference + ")";
 // Paseo escapes closing parentheses on provider paths but leaves opening
 // parentheses and relative filename spaces literal. Only try this after a
 // normal destination fails. Never span a closing delimiter or the next image.
-const providerImagePath = /\(((?:[^)\n<>"\[\]]|\[[^\[\]()\n]*\])+)\)/.source;
+const providerImagePath = /\(((?:[^)\n<>"\[\]]|\[[^\[\]()\n]*\](?!\())+)\)/.source;
 const imageFileSuffix = /\.(?:avif|bmp|gif|heic|jpe?g|png|tiff?|webp|bin)$/i;
 const partialImage = /\([ \t]*<?data:image\/[^\s)<>]*$/.source;
 const quotedImage = new RegExp("!" + linkLabel + "(?:" + destination + "|" + partialImage + ")", "gi");
@@ -396,7 +404,9 @@ const inlinePattern = new RegExp([
   /\[!/.source + linkLabel + imageDestination + "?" + /\]/.source + imageDestination,
   /(!?)/.source + linkLabel + destination,
   "!" + linkLabel + "(?:" + reference + "|" + providerImagePath + ")?",
-  /\[[^\]]+\]\[[^\]]*\]|\[\^[^\]\s]+\]|\[[^\]]+\]|<(?:https?:\/\/|mailto:|paseo:\/\/)[^>\s]+>|(?:https?:\/\/|mailto:|paseo:\/\/)[^\s<>"“”«»‘’]+/.source,
+  /\[[^\]]+\]\[[^\]]*\]|\[\^[^\]\s]+\]|\[[^\]]+\]|<(?:https?:\/\/|mailto:|paseo:\/\/)[^>\s]+>/.source,
+  // A comma can separate bare URLs, but a query or fragment can itself contain URLs.
+  /(?:https?:\/\/|mailto:|paseo:\/\/)(?:[^\s<>"“”«»‘’,?#]|,(?!https?:\/\/))+(?:[?#][^\s<>"“”«»‘’]*)?/.source,
   /www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d+)?(?:[/?#](?:[^\s()<>"“”«»‘’]|\((?:[^\s()]|\([^\s()]*\))*\))*)?/.source,
 ].join("|"), "gi");
 // An unbounded local part retries every suffix of a log token or a partial
@@ -455,13 +465,27 @@ function consumeListContinuation(
 }
 
 /** Reference link definition lines are removed from rendering and resolved. */
-const refDefPattern = /^\s{0,3}\[(?!\^)([^\]]+)\]:[ \t]*(?:<([^>\n]+)>(?=\s|$)|([^\s<]\S*))/;
+const refDefPattern = /^\s{0,3}\[(?!\^|::1\]:\d)([^\]]+)\]:[ \t]*(?:<([^>\n]+)>(?=\s|$)|([^\s<]\S*))/;
+const spacedDefinition = new RegExp("^" + pathAndTitle + "$", "i");
+
+function referenceKey(label: string): string {
+  return label.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function markdownDestination(value: string): string {
+  if (!value.includes("&") || !/^(?:https?:)?\/\//i.test(value)) return value;
+  return value.replace(/&amp;/gi, "&");
+}
 
 export function collectReference(line: string, refs: Map<string, string>, fence: string): string {
   const next = nextFence(line, fence);
   if (fence || next) return next;
   const match = refDefPattern.exec(line);
-  if (match) refs.set(match[1].toLowerCase(), match[2] ?? match[3]);
+  if (match) {
+    const spaced = !match[2] && match[0].length < line.length
+      ? spacedDefinition.exec(line.slice(line.indexOf("]:") + 2).trim()) : null;
+    refs.set(referenceKey(match[1]), markdownDestination(match[2] ?? spaced?.[1] ?? match[3]));
+  }
   return "";
 }
 
@@ -481,8 +505,11 @@ export function extractRefDefs(text: string): Map<string, string> {
   return refs;
 }
 
+const unchanged = (text: string) => text;
+
 /** Replaces backslash escapes with sentinels so they never match a pattern. */
 function maskEscapes(text: string): { masked: string; restore: (value: string) => string } {
+  if (!text.includes("\\") && !text.includes("\0")) return { masked: text, restore: unchanged };
   const escaped: string[] = [];
   const masked = text.replace(/\\([\\`*_{}\[\]()#+\-.!>~])/g, (_match, character: string) => {
     escaped.push(character);
@@ -529,15 +556,35 @@ function isIntrawordUnderscore(text: string, start: number, length: number): boo
 }
 
 export function parseInline(raw: string, refs?: Map<string, string>, imageRefs?: Set<string>): InlineToken[] {
+  // Inline-only reports preserve the definition line for copying. Never
+  // activate it a second time, or activate part of an unfinished <path>.
+  if (raw.includes("]:") && (refs?.size && refDefPattern.test(raw) || /^\s{0,3}\[(?!\^)[^\]\n]+\]:[ \t]*<[^>\n]*$/.test(raw))) {
+    return [{ type: "text", text: raw, literal: true }];
+  }
   const { masked, restore } = maskEscapes(raw);
   return parseMasked(masked, restore, refs, imageRefs);
 }
 
+// Unquoted provider filenames may contain spaces, literal hashes and an
+// escaped closing parenthesis. Require a complete local image in that form.
+function providerImageUrl(path: string): string | undefined {
+  if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(path) && !/^(?:file:\/\/|sandbox:\/|[a-z]:[\\/])/i.test(path)) return;
+  if (path.lastIndexOf("(") > path.lastIndexOf(")")) return;
+  if (imageFileSuffix.test(path.split(/[?#]/, 1)[0])) return path;
+  if (imageFileSuffix.test(path) || workspaceImagePath(path)) return path.replace(/#/g, "%23");
+}
+
 function parseMasked(masked: string, restore: (value: string) => string, refs?: Map<string, string>, imageRefs?: Set<string>): InlineToken[] {
+  // Most link labels and many paragraphs are plain. They can still be paths
+  // at render time, without running the Markdown grammar a second time.
+  if (!masked) return [];
+  if (!/[`*~_<\[@:]|www\./i.test(masked)) return [{ type: "text", text: restore(masked) }];
   const nested = (text: string) => parseMasked(text, restore, refs);
-  const href = (value: string) => restore(value.startsWith("<") ? value.slice(1, -1) : value);
+  const href = (value: string) => markdownDestination(restore(value.startsWith("<") ? value.slice(1, -1) : value));
+  const imageHref = (value: string) => value.startsWith("<") || !/[ \t]/.test(value)
+    ? href(value) : providerImageUrl(restore(value));
   const imageReference = (value: string) => {
-    const key = restore(value).toLowerCase();
+    const key = referenceKey(restore(value));
     imageRefs?.add(key);
     return refs?.get(key);
   };
@@ -546,6 +593,7 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
   for (const match of masked.matchAll(masked.includes("@") ? inlineWithEmail : inlinePattern)) {
     const [token, linkedAlt, thumbnail, thumbnailRef, target, targetRef, bang, label, url, imageAlt, imageRef, providerPath, email] = match;
     const start = match.index ?? 0;
+    if (start < lastIndex) continue;
     // Never link just the tail of an overlong identifier.
     if (email && start > lastIndex && /[A-Za-z0-9._%+-]/.test(masked[start - 1])) continue;
     // Keep an identifier (including a file path) in a single text run.
@@ -553,21 +601,34 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
     if (start > lastIndex) {
       tokens.push({ type: "text", text: masked.slice(lastIndex, start) });
     }
+    if (url === undefined && linkedAlt === undefined && token.endsWith("]") && masked[start + token.length] === "(") {
+      // Valid links already matched the full destination. Don't autolink
+      // its partial URL or the last word of a filename while streaming.
+      // Skip long partial data URLs in one scan. A new link or image on
+      // the same line starts its own destination even if this one never closes.
+      const boundary = /[()\n]|!?\[(?=[^\[\]\n]*\]\()/g;
+      boundary.lastIndex = start + token.length + 1;
+      let end = masked.length;
+      let depth = 1;
+      for (let mark; (mark = boundary.exec(masked));) {
+        if (mark[0] === "(") depth++;
+        else if (mark[0] !== ")") { end = mark.index; break; }
+        else if (--depth === 0) { end = boundary.lastIndex; break; }
+      }
+      tokens.push({ type: "text", text: masked.slice(start, end), literal: true });
+      lastIndex = end;
+      if (end === masked.length) break;
+      continue;
+    }
     if (linkedAlt !== undefined) {
-      const source = thumbnail === undefined ? imageReference(thumbnailRef || linkedAlt) : href(thumbnail);
+      const source = thumbnail === undefined ? imageReference(thumbnailRef || linkedAlt) : imageHref(thumbnail);
       const linkUrl = target === undefined ? imageReference(targetRef) : href(target);
       tokens.push(source && linkUrl ? { type: "image", alt: linkedAlt, url: source, linkUrl } : { type: "text", text: token });
+    } else if (bang || providerPath !== undefined) {
+      const source = bang ? imageHref(url) : providerImageUrl(restore(providerPath).trim());
+      tokens.push(source ? { type: "image", alt: label ?? imageAlt, url: source } : { type: "text", text: token });
     } else if (url !== undefined) {
-      tokens.push(bang
-        ? { type: "image", alt: label, url: href(url) }
-        : { type: "link", text: label, url: href(url), tokens: nested(label) });
-    } else if (providerPath !== undefined) {
-      const path = restore(providerPath).trim();
-      const local = /^file:\/\//i.test(path) || !/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(path);
-      const complete = path.lastIndexOf("(") <= path.lastIndexOf(")");
-      tokens.push(local && complete && (imageFileSuffix.test(path) || workspaceImagePath(path))
-        ? { type: "image", alt: imageAlt, url: path.replace(/#/g, "%23") }
-        : { type: "text", text: token });
+      tokens.push({ type: "link", text: label, url: href(url), tokens: nested(label) });
     } else if (imageAlt !== undefined) {
       // Keep the leading bang with its label while the destination is
       // incomplete, so an unrelated shortcut link cannot take it over.
@@ -598,7 +659,7 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
     } else if (token.startsWith("[")) {
       // [text][label] and [label] resolve only when the reference exists.
       const ref = /^\[([^\]]+)\](?:\[([^\]]*)\])?$/.exec(token);
-      const resolved = ref && refs?.get((ref[2] || ref[1]).toLowerCase());
+      const resolved = ref && refs?.get(referenceKey(restore(ref[2] || ref[1])));
       tokens.push(ref && resolved
         ? { type: "link", text: ref[1], url: resolved, tokens: nested(ref[1]) }
         : { type: "text", text: token });
@@ -611,15 +672,19 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
       const prefix = /^www\./i.test(token) ? "https://" : "";
       const full = prefix + token;
       let end = full.length;
-      if (/[).,;:!?]$/.test(full)) {
-        let depth = 0;
+      if (/[)\].,;:!?'…]$/.test(full)) {
+        let depth = 0, brackets = 0;
         for (let i = 0; i < full.length; i++) {
           const char = full[i];
           if (char === "(") depth++;
           else if (char === ")") {
             if (!depth) continue;
             depth--;
-          } else if (".,;:!?".includes(char)) {
+          } else if (char === "[") brackets++;
+          else if (char === "]") {
+            if (!brackets) continue;
+            brackets--;
+          } else if (".,;:!?'…".includes(char)) {
             continue;
           }
           end = i + 1;
@@ -705,9 +770,9 @@ function parseInlineLineSuffix(value: string): { path: string; lineStart?: numbe
     const basePath = (match[1] ?? "").trim().replace(/^['"`]|['"`]$/g, "").replace(/\\/g, "/");
     if (!basePath || basePath.includes("://")) continue;
     const lineStart = parseInt(match[2], 10);
-    if (!Number.isFinite(lineStart) || lineStart <= 0) continue;
+    if (!Number.isSafeInteger(lineStart) || lineStart <= 0) continue;
     const lineEnd = match[3] ? parseInt(match[3], 10) : undefined;
-    if (lineEnd !== undefined && (lineEnd <= 0 || lineEnd < lineStart)) continue;
+    if (lineEnd !== undefined && (!Number.isSafeInteger(lineEnd) || lineEnd < lineStart)) continue;
     return { path: basePath, lineStart, lineEnd };
   }
   return null;
@@ -728,12 +793,12 @@ export function decodeMarkdownPath(value: string): string {
 function parseFragmentLines(fragment: string): { lineStart?: number; lineEnd?: number } | null {
   const raw = fragment.replace(/^L/i, "");
   if (!raw) return null;
-  const range = /^([0-9]+)(?:-[Ll]?([0-9]+))?$/.exec(raw);
+  const range = /^(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i.exec(raw);
   if (!range) return null;
   const lineStart = parseInt(range[1], 10);
-  if (!Number.isFinite(lineStart) || lineStart <= 0) return null;
+  if (!Number.isSafeInteger(lineStart) || lineStart <= 0) return null;
   const lineEnd = range[2] ? parseInt(range[2], 10) : undefined;
-  if (lineEnd !== undefined && (lineEnd <= 0 || lineEnd < lineStart)) return null;
+  if (lineEnd !== undefined && (!Number.isSafeInteger(lineEnd) || lineEnd < lineStart)) return null;
   return { lineStart, lineEnd };
 }
 
@@ -742,9 +807,9 @@ function isHomeRelative(value: string): boolean {
 }
 
 function hasKnownFileExtension(path: string): boolean {
-  const base = path.replace(/\\/g, "/").split("/").pop() ?? "";
+  const base = path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
   const lower = base.toLowerCase();
-  if (/^(?:dockerfile|makefile|readme|license|\.gitignore|\.editorconfig|\.env)$/.test(lower)) return true;
+  if (/^(?:dockerfile(?:\.[\w-]+)?|makefile|readme|license|\.gitignore|\.editorconfig|\.npmrc|\.nvmrc|\.env(?:\.[\w-]+)*)$/.test(lower)) return true;
   const dot = base.lastIndexOf(".");
   if (dot <= 0) return false;
   return LOCAL_FILE_EXTENSIONS.has(lower.slice(dot + 1)) || needsFilePreview(base);
@@ -770,9 +835,13 @@ export function classifyLocalFileLink(
 ): LocalFileTarget | null {
   // Provider sandbox links refer to the agent filesystem. Never turn a
   // network authority into a path on whatever host happens to be active.
-  const raw = (href ?? "").trim().replace(/^sandbox:(?=\/[^/])/i, "");
+  let raw = (href ?? "").trim().replace(/^sandbox:(?=\/[^/])/i, "");
   if (!raw || /^(?:\\|\/[\\/])/.test(raw)) return null;
   if (/^https?:\/\//i.test(raw) || raw.startsWith("#")) return null;
+  // Query parameters on Markdown images describe the resource. Do not
+  // reinterpret ambiguous provider names or strip an encoded question mark.
+  const query = raw.indexOf("?");
+  if (options.image && query > 0 && hasKnownFileExtension(raw.slice(0, query))) raw = raw.slice(0, query);
   if (/^[A-Za-z0-9._%+-]+@/.test(raw) && !(options.image && /@\d+x\./i.test(raw) && imageFileSuffix.test(raw))) return null;
 
   let path = "";
@@ -817,8 +886,9 @@ export function classifyLocalFileLink(
       // The provider emits relative filenames verbatim. Never silently
       // select "Imagen" for "Imagen#1". Keep ordinary URL fragments on
       // names such as "photo.png#overview" and line links unchanged.
-      if (options.image && raw.includes("#") && !/[\\/]/.test(fragment) &&
-        (!hasKnownFileExtension(hashless) || imageFileSuffix.test(fragment))) {
+      if (raw.includes("#") && !/[\\/]/.test(fragment) &&
+        (options.image ? !hasKnownFileExtension(hashless) || imageFileSuffix.test(fragment)
+          : !hasKnownFileExtension(hashless) && hasKnownFileExtension(raw))) {
         path = raw;
       } else {
         path = hashless;

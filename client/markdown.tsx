@@ -107,12 +107,13 @@ export function InlineReport({ children, theme, compact, localFileResolver, onLo
   onLocalFilePress?: (file: LocalFileTarget) => void;
 }) {
   const styles = useStyles(theme, compact);
+  const refs = useMemo(() => children.includes("]:") ? extractRefDefs(children) : undefined, [children]);
   const scanner = createBlockScanner();
   return <>{children.split("\n").map((line, index) => {
     const literal = scanner.inside;
     scanner.read(line);
     return <Fragment key={index}>{index > 0 && "\n"}{literal || scanner.inside ? line :
-      <InlineRun tokens={parseInline(line)} theme={theme} styles={styles}
+      <InlineRun tokens={parseInline(line, refs)} theme={theme} styles={styles}
         localFileResolver={localFileResolver} onLocalFilePress={onLocalFilePress} />}</Fragment>;
   })}</>;
 }
@@ -897,20 +898,27 @@ function Cell({
   label?: string;
   marked?: boolean;
 }) {
+  const style = { flex, padding: styles.cell.padding, minHeight: onPress ? styles.tableTouchHeight : undefined,
+    justifyContent: "center" as const, backgroundColor: marked ? withAlpha(theme.colors.accent, 0.18) : undefined };
+  const content = (
+    <Text style={{ color: theme.colors.foreground, fontSize: styles.tableFontSize, textAlign: cell.align as "left" | "center" | "right" }}>
+      <InlineRun tokens={cell.spans} theme={theme} styles={styles} localFileResolver={localFileResolver} onLocalFilePress={onLocalFilePress} />
+    </Text>
+  );
+  // A disabled Pressable also marks its links disabled in read-only viewers.
+  if (!onPress) return <View style={style}>{content}</View>;
   return (
-    <Pressable disabled={!onPress} onPress={event => {
+    <Pressable onPress={event => {
       const native = event?.nativeEvent as unknown as { key?: string; detail?: number } | undefined;
       const key = (event as unknown as { key?: string })?.key ?? native?.key;
       // Native browser buttons dispatch a zero-detail click for keyboard activation.
       if (key === "Enter" || key === " " || Platform.OS === "web" && native?.detail === 0) onComment?.();
-      else onPress?.(event);
+      else onPress(event);
     }} onLongPress={Platform.OS === "web" ? undefined : onComment}
-      accessibilityRole={onPress ? "button" : undefined} accessibilityLabel={label}
+      accessibilityRole="button" accessibilityLabel={label}
       accessibilityActions={onComment ? [{ name: "activate", label }] : undefined} onAccessibilityAction={onComment}
-      style={{ flex, padding: styles.cell.padding, minHeight: onPress ? styles.tableTouchHeight : undefined, justifyContent: "center", backgroundColor: marked ? withAlpha(theme.colors.accent, 0.18) : undefined }}>
-      <Text style={{ color: theme.colors.foreground, fontSize: styles.tableFontSize, textAlign: cell.align as "left" | "center" | "right" }}>
-        <InlineRun tokens={cell.spans} theme={theme} styles={styles} localFileResolver={localFileResolver} onLocalFilePress={onLocalFilePress} />
-      </Text>
+      style={style}>
+      {content}
     </Pressable>
   );
 }
@@ -1131,7 +1139,8 @@ export function MarkdownText({
                   language={block.language ?? ""}
                   preview={!streaming && !block.unclosed && block.text.trim() &&
                     (/^html?$/i.test(block.language ?? "") || (!block.language && isHtmlDocument(block.text)))
-                    ? <HtmlPreviewButton html={block.text} theme={theme} compact={compact} code /> : null}
+                    ? <HtmlPreviewButton html={block.text} theme={theme} compact={compact} code
+                        localFileResolver={localFileResolver} onLocalFilePress={onLocalFilePress} /> : null}
                   theme={theme}
                   styles={styles}
                   onComment={onCommentRequest}
