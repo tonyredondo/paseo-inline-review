@@ -24,6 +24,7 @@ import {
 } from "../shared/review.ts";
 import { imageMimeType, imagePreviewService, readFileHeader, versionOf as fileVersion } from "./image-preview.ts";
 import { mediaType } from "./media-type.ts";
+import { expandHome, inspectPath } from "./folders.ts";
 import { appendExpired, clearExpiredCache, readExpired } from "./expired-comments.ts";
 
 type StoredAgents = Record<string, ReviewComment[]>;
@@ -439,7 +440,13 @@ export async function openLocalFile(
   if (!absolutePath) {
     return { ok: false, error: "path could not be resolved to an absolute location" };
   }
+  if (input.mode === "inspect") return inspectPath(absolutePath, input.workspaceRoot);
   if (input.mode === "read") {
+    // A restored preview or a sheet without a workspace can bypass the tab router.
+    if (input.previewMetadata) {
+      const info = await inspectPath(absolutePath);
+      if (!info.ok || info.directory) return info;
+    }
     const result = await readLocalFile(absolutePath, input.imageMetadataOnly, input.previewMetadata);
     return result.ok && input.previewMetadata && input.path !== absolutePath
       ? { ...result, resolvedPath: absolutePath } : result;
@@ -460,22 +467,6 @@ export async function openLocalFile(
       resolve({ ok: true });
     });
   });
-}
-
-function expandHome(filePath: string): string | null {
-  // Markdown whitespace is removed before decoding. A decoded trailing
-  // space is part of the filename, including when downloading the original.
-  if (filePath.startsWith("~/") || filePath === "~") {
-    return path.join(os.homedir(), filePath.slice(1));
-  }
-  if (process.platform === "win32" && filePath.startsWith("~\\")) {
-    return path.join(os.homedir(), filePath.slice(2));
-  }
-  // A drive path is relative on POSIX. A single leading slash on Windows
-  // would silently select the daemon process's current drive.
-  if (!path.isAbsolute(filePath)) return null;
-  if (process.platform === "win32" && !/^(?:[A-Za-z]:|[\\/]{2})/.test(filePath)) return null;
-  return filePath;
 }
 
 async function viewerPreview(path: string, maxBytes: number, stats: Stats) {

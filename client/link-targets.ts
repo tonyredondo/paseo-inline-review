@@ -31,7 +31,7 @@ function automatic(text: string, resolveFile?: LocalFileResolver) {
     return linkTarget(text);
   }
   // Do not turn commands, expressions, slash commands or arbitrary code into paths.
-  if (!resolveFile || /[=+*|<>`"'{};&$]/.test(text) || text.endsWith("/") || /^\/[^/.]+$/.test(text)) return null;
+  if (!resolveFile || /[=+*|<>`"'{};&$]/.test(text) || /^\/[^/.]*$/.test(text)) return null;
   if (!pathStart.test(text)) {
     // Keep compiler locations and spaces in a path segment but reject command
     // prefixes such as `cat docs/foo.md` and expressions such as `call(f.ts)`.
@@ -73,7 +73,7 @@ export function linkRuns(tokens: InlineToken[], resolveFile?: LocalFileResolver)
       if (destination) runs.push({ ...token, destination });
       else runs.push({ type: "text", text: token.text });
     } else if (token.type === "code") {
-      const destination = automatic(token.text, resolveFile);
+      const destination = token.text === "~" ? resolveFile?.("~") : automatic(token.text, resolveFile);
       runs.push(destination ? { type: "link", text: token.text, tokens: [token], destination } : token);
     } else if (token.type === "text" && /[./\\@]|Makefile|Dockerfile|README|LICENSE/.test(token.text)) {
       let offset = 0;

@@ -8,6 +8,29 @@ export const fileParams = z.object({
   lineEnd: z.number().int().positive().optional(),
 });
 
+export const folderParams = z.object({ path: z.string().min(1), home: z.string().min(1).optional() });
+
+/** Reuse Files when the daemon can name an item relative to this workspace. */
+export function openFolderTab(
+  layout: Pick<PluginWorkspaceLayout, "open">, agentId: string, path: string, reveal?: string, home?: string,
+): boolean {
+  const options = { placement: { type: "explorer" } } as const;
+  if (reveal !== undefined) {
+    try {
+      layout.open({ panelId: "paseo/files", params: reveal ? { reveal } : {} }, options);
+      return true;
+    } catch {
+      // Some hosts reject the requested reveal. Keep the same Explorer placement.
+    }
+  }
+  try {
+    layout.open({ panelId: "folder", params: { agentId, path, ...(home && { home }) } }, options);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function fileIdentity({ agentId, path }: { agentId: string; path: string }) {
   return JSON.stringify([agentId, path]);
 }
@@ -25,7 +48,7 @@ export function openFileTab(
   target: LocalFileTarget,
   workspaceRoot: string | null,
   nativeFiles: boolean,
-  touchTablet = false,
+  { touchTablet, fromExplorer }: { touchTablet?: boolean; fromExplorer?: boolean } = {},
 ): boolean {
   const { path, lineStart, lineEnd } = target;
   const params = { path, lineStart, lineEnd: lineStart && lineEnd && lineEnd >= lineStart ? lineEnd : undefined };
@@ -33,7 +56,7 @@ export function openFileTab(
   // A line selection asks the host for source, which a PDF doesn't have.
   const pdf = !target.image && /\.pdf$/i.test(path) && /^(?:\/|[A-Za-z]:[\\/])/.test(path);
   // A second pane beside the chat can leave only 220px for a whole page or a video.
-  const focused = touchTablet && (pdf || isMediaPath(path));
+  const focused = touchTablet && (fromExplorer || pdf || isMediaPath(path));
   const options = { placement: { type: focused ? "focused" : "beside" } } as const;
   if (pdf || (nativeFiles && !target.image && !needsFilePreview(path) && isWorkspaceFile(path, workspaceRoot))) {
     try {

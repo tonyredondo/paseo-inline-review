@@ -30,7 +30,8 @@ import {
 } from "./review-store";
 import { z } from "zod";
 import { CommentInput } from "./comment-input";
-import { openFileTab } from "./file-tabs";
+import { openFileTab, openFolderTab } from "./file-tabs";
+import { FolderBrowser } from "./folder-browser";
 import { preferences } from "./preferences";
 import { useReviewComments, useReviewSender } from "./use-review";
 import { readStatus, retryRead } from "./review-sync";
@@ -94,23 +95,32 @@ function OpenFile({ target, workspaceId, agentId, touchTablet, onResult }: {
   const directory = useWorkspace(workspaceId, workspace => workspace.directory);
   const settings = useSettings(preferences);
   const readFile = useRpc(openLocalFileRpc);
+  const ready = settings.status !== "loading";
+  const nativeFiles = settings.status === "ready" && settings.values.nativeFiles;
+  const result = useRef(onResult);
   const handled = useRef<LocalFileTarget | null>(null);
+  result.current = onResult;
   useEffect(() => {
-    if (handled.current === target || settings.status === "loading") return;
+    if (!ready || handled.current === target) return;
     let active = true;
     function open(path?: string) {
       if (!active) return;
       handled.current = target;
-      onResult(openFileTab(layout, agentId, path ? { ...target, path } : target, directory,
-        settings.status === "ready" && settings.values.nativeFiles, touchTablet));
+      result.current(openFileTab(layout, agentId, path ? { ...target, path } : target, directory, nativeFiles, { touchTablet }));
     }
-    // A native file tab can't expand ~. Only the originating daemon knows this home.
-    if (!target.image && /^~[\\/].*\.pdf$/i.test(target.path)) {
-      void readFile({ path: target.path, mode: "read", imageMetadataOnly: true, previewMetadata: true })
-        .then(result => open(result.resolvedPath), () => open());
-    } else open();
+    // Stat only on a click. Extensions are unreliable for both files and folders.
+    if (target.image) open();
+    else void readFile({ path: target.path, mode: "inspect", workspaceRoot: directory ?? undefined })
+      .then(info => {
+        if (!active) return;
+        if (!info.ok) result.current(false);
+        else if (info.directory && info.resolvedPath) {
+          handled.current = target;
+          result.current(openFolderTab(layout, agentId, info.resolvedPath, info.reveal, info.home));
+        } else open(info.resolvedPath);
+      }, () => open());
     return () => { active = false; };
-  }, [agentId, directory, layout, target, settings, onResult, readFile, touchTablet]);
+  }, [agentId, directory, layout, target, ready, nativeFiles, readFile, touchTablet]);
   return null;
 }
 
@@ -125,6 +135,7 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
   const [textView, setTextView] = useState<"source" | "preview">("source");
   const [state, setState] = useState<
     | { kind: "loading" }
+    | { kind: "folder"; path: string; home?: string }
     | { kind: "error"; message?: string }
     | { kind: "binary"; size?: number; type?: string }
     | { kind: "pdf"; path: string; size: number; fileVersion: string }
@@ -158,7 +169,9 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
       .then((result) => {
         if (cancelled) return;
         setResolvedPath(result.resolvedPath);
-        if (result.ok && result.mimeType) {
+        if (result.ok && result.directory && result.resolvedPath) {
+          setState({ kind: "folder", path: result.resolvedPath, home: result.home });
+        } else if (result.ok && result.mimeType) {
           setState({ kind: "image", type: result.mimeType, size: result.size });
         } else if (result.ok && result.previewType === "application/pdf" && result.fileVersion && result.size !== undefined) {
           setState({ kind: "pdf", path: result.resolvedPath ?? target.path, size: result.size, fileVersion: result.fileVersion });
@@ -196,6 +209,12 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
     [theme, layout.compact],
   );
 
+  if (state.kind === "folder") {
+    return <>
+      <FolderBrowser initialPath={state.path} home={state.home} {...{ layout, theme }} onFile={path => setLinked({ path })} />
+      {linked && <FileRequest target={linked} {...{ workspaceId, agentId, theme, layout }} close={() => setLinked(null)} />}
+    </>;
+  }
   if (state.kind === "pdf") {
     return <PdfPanel file={state} {...{ theme, layout, workspaceId }} retry={() => setAttempt(n => n + 1)} />;
   }

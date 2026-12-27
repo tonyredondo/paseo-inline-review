@@ -27,6 +27,8 @@ import { imagePreviewService } from "./server/image-preview";
 import { mediaInfoRpc, mediaSegmentRpc } from "./shared/media";
 import { clearMediaIndices, mediaInfo, mediaSegment } from "./server/media";
 import { userImages, userImageService } from "./server/user-images";
+import { listFolderRpc } from "./shared/folders";
+import { listFolder } from "./server/folders";
 
 export default function contribute(server: PluginServerContext) {
   server.handle(loadCommentsRpc, loadComments);
@@ -35,6 +37,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(commentChanges, subscribeComments);
   server.handle(syncCommentsRpc, syncComments);
   server.handle(userImagesRpc, userImages);
+  server.handle(listFolderRpc, listFolder);
   server.handle(downloadInfoRpc, async input => {
     await userImageService.preparePath(input.path);
     return downloadInfo(input);

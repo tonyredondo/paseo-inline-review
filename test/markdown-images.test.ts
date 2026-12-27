@@ -167,6 +167,13 @@ test("explicit paths and well-known extensionless files resolve without an exten
   assert.equal(followLinks("src/main.ts [file](README.md) `docs/a.md`", null).n, 0);
 });
 
+test("folder links in responses keep the daemon home, including a standalone tilde in code", () => {
+  const result = followLinks("See `~`, `~/Library/Application Support`, `./My App.app` and [output](out/).");
+  assert.deepEqual(result.files.map(file => file.path),
+    ["~", "~/Library/Application Support", "/work/My App.app", "/work/out/"]);
+  assert.equal(followLinks("~ 12 /help `cd ~/Library/` `ls ./docs/`").n, 0);
+});
+
 test("standalone filenames in code, compiler locations and paths with spaces keep their exact targets", () => {
   const result = followLinks("See `docs/mi informe.html`, main.ts:7, (main.ts(10,4)), " +
     "`src/Foo.swift(5,2-8,3)` and [here](example.cs:11:2). Open `src/plan de acción.md#L2-L5`.");
@@ -1581,7 +1588,7 @@ test("home PDFs resolve on the active host and late replies cannot reopen the pr
   const results: boolean[] = [];
   const props = { agentId: "a", workspaceId: "b", onResult: (opened: boolean) => results.push(opened) };
   const load = (params: Record<string, unknown>) => {
-    assert.equal(params.mode, "read");
+    assert.equal(params.mode, "inspect");
     return new Promise(resolve => requests.push(resolve));
   };
   try {
@@ -1596,6 +1603,58 @@ test("home PDFs resolve on the active host and late replies cannot reopen the pr
     assert.deepEqual(results, [true]);
     assert.deepEqual(Array.from(hooks.tabs.pop()!), ["b", "paseo/file", "/b/two.PDF"]);
   } finally { scope.dispose(); hooks.rpc = rpc; }
+});
+
+test("clicking a directory uses only metadata and ignores stale folder results", async () => {
+  const scope = new HookScope();
+  const pending: ((result: unknown) => void)[] = [];
+  const rpc = hooks.rpc;
+  const count = hooks.tabs.length;
+  const props = { agentId: "agent", workspaceId: "here", onResult: (opened: boolean) => assert.ok(opened) };
+  const load = (input: Record<string, unknown>) => {
+    assert.equal(input.mode, "inspect");
+    return new Promise(resolve => pending.push(resolve));
+  };
+  try {
+    hooks.rpc = () => load;
+    for (const path of ["/project/docs", "~/other"]) {
+      scope.render(module.exports.OpenFile, { ...props, target: { path } });
+    }
+    assert.equal(hooks.tabs.length, count);
+    pending[1]({ ok: true, directory: true, resolvedPath: "/home/other" });
+    pending[0]({ ok: true, directory: true, resolvedPath: "/project/docs", reveal: "docs/a.txt" });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(hooks.tabs.length, count + 1);
+    assert.deepEqual(Array.from(hooks.tabs.pop()!), ["here", "folder", "/home/other"]);
+  } finally { scope.dispose(); hooks.rpc = rpc; hooks.tabs.length = count; }
+});
+
+test("a restored directory preview without an Explorer offers a browser, never a file download", async () => {
+  const previous = hooks.rpc;
+  const fixture = new FilePreviewFixture(true, "~/Library/Application Support");
+  const browser = new HookScope();
+  const listing = new HookScope();
+  try {
+    fixture.requests[0].resolve({ ok: true, directory: true, resolvedPath: "/host/Library/Application Support", home: "/host" });
+    await fixture.settle();
+    const nodes = descendants(fixture.tree);
+    const view = nodes.find(node => typeof node.type === "function" && node.type.name === "FolderBrowser")!;
+    assert.ok(view);
+    assert.ok(!nodes.some(node => node.props.accessibilityLabel === "Download the file"));
+    const panel = () => descendants(browser.render(view.type as Component, view.props));
+    const root = panel();
+    assert.equal(visibleText(root).includes("~/Library"), true);
+    const items = root.find(node => typeof node.type === "function" && node.type.name === "Listing")!;
+    const list = () => listing.render(items.type as Component, items.props);
+    assert.match(visibleText(descendants(list())[0].props.ListFooterComponent), /Loading/);
+    assert.equal(fixture.requests[1].input.path, view.props.initialPath);
+    fixture.requests[1].resolve({ ok: true, entries: [], more: false, hiddenMatches: true });
+    await new Promise(resolve => setImmediate(resolve));
+    const footer = descendants(list())[0].props.ListFooterComponent;
+    assert.match(visibleText(footer), /Show hidden items/);
+    (panel().find(node => node.props.accessibilityLabel === "Go up one folder")!.props.onPress as () => void)();
+    assert.equal(panel().find(node => node.type === items.type)?.props.path, "/host/Library");
+  } finally { browser.dispose(); listing.dispose(); fixture.dispose(); hooks.rpc = previous; }
 });
 
 test("only current, bounded device copies reach the PDF frame, even when a file changes during loading", async () => {

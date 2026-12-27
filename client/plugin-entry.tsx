@@ -3,7 +3,8 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { FilePreviewPanel, ReviewPanel } from "./panel";
 import { PdfPanel } from "./pdf-panel";
 import { openReader, ResumePanel } from "./resume";
-import { fileIdentity, fileParams } from "./file-tabs";
+import { fileIdentity, fileParams, folderParams } from "./file-tabs";
+import { FolderPanel } from "./folder-browser";
 import { Preferences } from "./preferences";
 import { registerPills } from "./pills";
 import { registerTimeline } from "./timeline";
@@ -46,6 +47,10 @@ export default function contribute(client: PluginClientContext) {
     cleanups.push(client.addAgentPanel({
       id: "file-preview", title: catalog.message("preview"), icon: "FileText",
       params: fileParams, identity: fileIdentity, Component: FilePreviewPanel,
+    }));
+    cleanups.push(client.addAgentPanel({
+      id: "folder", title: catalog.message("folder"), icon: "Folder", locations: ["explorer"],
+      params: folderParams, Component: FolderPanel,
     }));
     cleanups.push(client.addFilePanel({
       id: "pdf", title: catalog.message("pdf"), icon: "FileText",

@@ -8,13 +8,17 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { COMPACT_IMAGE_VIEWER_MAX_BYTES, FILE_TRANSFER_CHUNK_BYTES, reviewCommentSchema } from "../shared/review.ts";
+import { FOLDER_PAGE_SIZE, listFolderRpc } from "../shared/folders.ts";
+import { listFolder } from "../server/folders.ts";
 
 const tempRoots: string[] = [];
 const importServer = (tag: string) => import(`../server/review.ts?${tag}`);
@@ -26,6 +30,97 @@ function tempRoot(): string {
 
 after(() => {
   for (const root of tempRoots) rmSync(root, { recursive: true, force: true });
+});
+
+test("inspect expands the daemon home and only reveals real workspace descendants in Files", async () => {
+  const home = tempRoot();
+  const workspaceRoot = join(home, "work");
+  const external = join(home, "Library", "Application Support");
+  const docs = join(workspaceRoot, "docs");
+  mkdirSync(docs, { recursive: true });
+  mkdirSync(external, { recursive: true });
+  mkdirSync(join(workspaceRoot, ".private"));
+  mkdirSync(join(workspaceRoot, "empty"));
+  mkdirSync(join(workspaceRoot, "reports"));
+  const reports = join(home, "Library", "reports");
+  mkdirSync(reports);
+  mkdirSync(join(home, "work-old"));
+  writeFileSync(join(docs, ".DS_Store"), "");
+  writeFileSync(join(docs, "first.txt"), "never sent by inspect");
+  symlinkSync(external, join(workspaceRoot, "outside"), "junction");
+  const { openLocalFile } = await importServer("folders");
+  const inspect = (path: string) => openLocalFile({ mode: "inspect", path, workspaceRoot });
+  const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
+  const previous = process.env[homeKey];
+  try {
+    process.env[homeKey] = home;
+    assert.deepEqual(await inspect("~/Library/Application Support"), { ok: true, directory: true, resolvedPath: external, home });
+    assert.deepEqual(await inspect("~/work/docs/first.txt"), { ok: true, resolvedPath: join(docs, "first.txt") });
+    assert.equal((await inspect("~/work/docs/")).reveal, "docs/first.txt");
+    const sheet = await openLocalFile({ mode: "read", path: external, previewMetadata: true });
+    assert.ok(sheet.ok && sheet.directory && sheet.resolvedPath === external);
+    assert.equal((await inspect(join(workspaceRoot, "empty"))).reveal, "empty");
+    // POSIX walks the symlink before evaluating "..". Windows normalizes it first.
+    if (process.platform !== "win32") for (const root of [workspaceRoot, "~/work"]) {
+      const sibling = await inspect(root + "/outside/../reports");
+      assert.equal(sibling.resolvedPath, realpathSync(reports));
+      assert.equal(sibling.reveal, undefined);
+    }
+    for (const dir of ["work-old", "work/outside", "work/.private"]) {
+      const result = await inspect(join(home, dir));
+      assert.equal(result.directory, true);
+      assert.equal(result.reveal, undefined, dir);
+    }
+    assert.equal((await inspect("docs")).ok, false);
+  } finally {
+    if (previous === undefined) delete process.env[homeKey];
+    else process.env[homeKey] = previous;
+  }
+});
+
+test("folder pages stay bounded, stable and searchable without reading linked or nested directories", async () => {
+  const path = tempRoot();
+  const count = FOLDER_PAGE_SIZE * 2 + 17;
+  for (let i = count; i > 0; i--) writeFileSync(join(path, `Report ${i}.txt`), "private content");
+  mkdirSync(join(path, "Zeta"));
+  mkdirSync(join(path, "Alpha"));
+  writeFileSync(join(path, "Alpha", "nested.txt"), "not listed");
+  writeFileSync(join(path, ".hidden"), "not listed by default");
+  writeFileSync(join(path, "Guía #1.md"), "data");
+  symlinkSync(join(path, "Alpha"), join(path, "Shortcut"), "junction");
+  const first = await listFolder({ path });
+  assert.ok(first.ok && first.more);
+  assert.ok(listFolderRpc.output.safeParse(first).success);
+  assert.equal(first.entries.length, FOLDER_PAGE_SIZE);
+  assert.deepEqual(first.entries.slice(0, 2), [{ name: "Alpha", kind: "folder" }, { name: "Zeta", kind: "folder" }]);
+  // An insertion before the cursor must not repeat the preceding page's last entry.
+  writeFileSync(join(path, "Added.txt"), "");
+  const second = await listFolder({ path, after: first.entries.at(-1) });
+  assert.ok(second.ok && second.more && second.entries.length === FOLDER_PAGE_SIZE);
+  const last = await listFolder({ path, after: second.entries.at(-1) });
+  assert.ok(last.ok && !last.more);
+  const all = [...first.entries, ...second.entries, ...last.entries];
+  assert.equal(all.length, count + 4);
+  assert.deepEqual(all.slice(3, -1).map(entry => entry.name),
+    Array.from({ length: count }, (_, i) => `Report ${i + 1}.txt`));
+  assert.deepEqual(all.at(-1), { name: "Shortcut", kind: "link" });
+  assert.ok(!JSON.stringify(all).includes("private content"));
+  const match = await listFolder({ path, query: ` REPORT ${count}.TXT ` });
+  assert.ok(match.ok && !match.more && match.entries.length === 1);
+  const accents = await listFolder({ path, query: "GUI\u0301A" });
+  assert.ok(accents.ok && accents.entries[0].name.normalize() === "Guía #1.md");
+  const hidden = await listFolder({ path, hidden: true, query: ".hidden" });
+  assert.ok(hidden.ok && hidden.entries[0].name === ".hidden");
+  const concealed = await listFolder({ path, query: ".hidden" });
+  assert.ok(concealed.ok && !concealed.entries.length && concealed.hiddenMatches);
+  assert.ok(!JSON.stringify(concealed).includes(".hidden"));
+  const empty = await listFolder({ path: join(path, "Zeta") });
+  assert.ok(empty.ok && !empty.more && !empty.entries.length && !empty.hiddenMatches);
+  for (const invalid of ["../other", "//host/share", "file:///etc", "C:relative", "not-a-path\0"]) {
+    assert.deepEqual(await listFolder({ path: invalid }), { ok: false, reason: "unavailable" });
+  }
+  assert.deepEqual(await listFolder({ path: join(path, "absent") }), { ok: false, reason: "missing" });
+  assert.deepEqual(await listFolder({ path: join(path, "Report 1.txt") }), { ok: false, reason: "missing" });
 });
 
 test("save resolves only after comments are durably written", async () => {

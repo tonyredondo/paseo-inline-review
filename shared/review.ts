@@ -429,7 +429,9 @@ export const openLocalFileRpc = defineRpc({
     path: z.string(),
     lineStart: z.number().int().optional(),
     lineEnd: z.number().int().optional(),
-    mode: z.enum(["open", "read", "image"]),
+    mode: z.enum(["open", "read", "image", "inspect"]),
+    /** Inspect only. Used to produce a workspace-relative Files reveal target. */
+    workspaceRoot: z.string().optional(),
     /** Mode read: detect an image without transferring it; the viewer loads a bounded preview. */
     imageMetadataOnly: z.boolean().optional(),
     /** Identify playable files without sending the first few MiB as text. */
@@ -453,6 +455,11 @@ export const openLocalFileRpc = defineRpc({
     previewType: z.string().optional(),
     /** Expanded home path for Paseo's native file tab on this same host. */
     resolvedPath: z.string().optional(),
+    directory: z.boolean().optional(),
+    /** For displaying ~ in a folder path that is already inside this home. */
+    home: z.string().optional(),
+    /** Absent for external folders. An empty string represents the workspace root. */
+    reveal: z.string().optional(),
     /** Base64 for the complete image preview data URI. */
     base64: z.string().optional(),
     /** Validated image media type for mode "image". */

@@ -761,7 +761,7 @@ function workspaceImagePath(path: string): boolean {
 /**
  * Classifies a link href as a local file target: `file://` URLs, absolute
  * paths (with VSCode-style line suffixes), home-relative paths, or
- * workspace-relative paths with a known file extension. Explicit Markdown
+ * workspace-relative paths with a known extension or a trailing slash. Explicit Markdown
  * images can also name an extensionless file inside the workspace.
  */
 export function classifyLocalFileLink(
@@ -843,8 +843,11 @@ export function classifyLocalFileLink(
   // A URL scheme is not a workspace path, even if it ends in a known extension.
   if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(path)) return null;
   const normalizedPath = path.replace(/\\/g, "/");
-  const explicit = !options.image && /^\.\.?\//.test(normalizedPath) &&
-    /^[^./]+$/.test(normalizedPath.slice(normalizedPath.lastIndexOf("/") + 1));
+  // A trailing slash identifies a folder. Keep ambiguous dotted names reserved
+  // for provider images, apart from explicitly relative macOS package paths.
+  const leaf = normalizedPath.slice(normalizedPath.lastIndexOf("/") + 1);
+  const explicit = !options.image && (normalizedPath.endsWith("/") ||
+    (/^\.\.?\//.test(normalizedPath) && (!leaf.includes(".") || /\.(app|bundle|framework|xcodeproj|xcworkspace)$/i.test(leaf))));
   if (!explicit && !hasKnownFileExtension(path) && !(options.image && workspaceImagePath(normalizedPath))) return null;
   const root = options.workspaceRoot?.trim().replace(/\\/g, "/");
   if (!root || (!root.startsWith("/") && !/^[A-Za-z]:\//.test(root) && !isHomeRelative(root))) return null;

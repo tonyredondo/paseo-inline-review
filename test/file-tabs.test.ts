@@ -1,8 +1,46 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PluginOpenTabOptions, PluginPanelTarget } from "@getpaseo/plugin/client";
-import { fileIdentity, fileParams, openFileTab } from "../client/file-tabs.ts";
+import { fileIdentity, fileParams, openFileTab, openFolderTab } from "../client/file-tabs.ts";
 import { classifyLocalFileLink } from "../shared/markdown-parse.ts";
+import { linkRuns } from "../client/link-targets.ts";
+
+test("folder routing uses the native Explorer or one agent-scoped fallback in the same pane", () => {
+  const calls: PluginPanelTarget[] = [];
+  let reject = false;
+  const layout = { open(target: PluginPanelTarget, options?: PluginOpenTabOptions) {
+    assert.deepEqual(options, { placement: { type: "explorer" } });
+    calls.push(target);
+    if (reject && target.panelId === "paseo/files") throw new Error("unavailable");
+    return { tabId: "tab", paneId: null };
+  } };
+  assert.ok(openFolderTab(layout, "a", "/repo/docs", "docs/manual.pdf"));
+  assert.ok(openFolderTab(layout, "a", "/repo", ""));
+  assert.ok(openFolderTab(layout, "b", "/other"));
+  reject = true;
+  assert.ok(openFolderTab(layout, "a", "/repo/docs", "docs"));
+  assert.deepEqual(calls, [
+    { panelId: "paseo/files", params: { reveal: "docs/manual.pdf" } },
+    { panelId: "paseo/files", params: {} },
+    { panelId: "folder", params: { agentId: "b", path: "/other" } },
+    { panelId: "paseo/files", params: { reveal: "docs" } },
+    { panelId: "folder", params: { agentId: "a", path: "/repo/docs" } },
+  ]);
+  assert.equal(openFolderTab({ open() { throw new Error("no workspace"); } }, "a", "/repo", "docs"), false);
+});
+
+test("folder links preserve spaces and trailing separators without capturing commands or URLs", () => {
+  const resolve = (href: string) => classifyLocalFileLink(href, { workspaceRoot: "/project" });
+  const links = linkRuns([
+    { type: "link", text: "Docs", url: "docs/" },
+    { type: "code", text: "~/Library/Application Support" },
+    { type: "text", text: "./out/ ../logs/ /tmp/ ~/ /review / //server/path/ https://example.com/" },
+    { type: "code", text: "ls ./out/" },
+  ], resolve).flatMap(run => run.type === "link"
+    ? [typeof run.destination === "string" ? run.destination : run.destination.path] : []);
+  assert.deepEqual(links, ["/project/docs/", "~/Library/Application Support", "/project/out/", "/project/../logs/",
+    "/tmp/", "~/", "https://example.com/"]);
+});
 
 function fixture(failures = 0) {
   const calls: PluginPanelTarget[] = [];
@@ -79,8 +117,10 @@ test("touch tablets give media and documents the focused pane, keeping existing 
       received = options;
       return { tabId: "tab", paneId: null };
     } };
-    assert.ok(openFileTab(tabs, "a", { path }, "/project", true, true));
+    assert.ok(openFileTab(tabs, "a", { path }, "/project", true, { touchTablet: true }));
     assert.deepEqual(received, { placement: { type: placement } }, path);
+    assert.ok(openFileTab(tabs, "a", { path }, null, false, { touchTablet: true, fromExplorer: true }));
+    assert.deepEqual(received, { placement: { type: "focused" } }, path);
   }
 });
 

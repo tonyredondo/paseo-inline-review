@@ -115,6 +115,15 @@ stay in the editor while you wait.
   file opens in your current workspace. Files from a different host stay
   unlinked in forwarded messages. Web addresses go through Paseo’s link
   handler. A `localhost` URL needs a service reachable from your device.
+- Tap a folder such as `docs/` or `~/Library/Application Support`. The
+  agent’s computer resolves `~`. **Files** reveals workspace folders by
+  selecting a child without opening it, or the folder itself if it is empty.
+  External folders and folders that would require changing the hidden-file
+  setting open in a read-only **Folder** tab in the same Explorer.
+- In **Folder**, search the current directory, show hidden items, go up a
+  level or copy the full path. The list loads 100 items at a time. Select a
+  file to preview or download it on your device. On a phone, reopen the
+  sidebar to return to the folder.
 - **View HTML** opens a complete HTML document or an `html` code block
   in an isolated frame. Open only content you trust. Inline scripts can
   run in the frame. The plugin grants no external network origins.
