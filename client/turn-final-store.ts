@@ -1,5 +1,6 @@
 import { disposeTimelineUsers, forgetTimelineUsers, hasTimelineUser, publishTimelineUsers, type TimelineUser } from "./timeline-users.ts";
 import { createTimelineGalleries, type GallerySource } from "./timeline-gallery.ts";
+import { hasTextPrefix } from "./stream-text.ts";
 
 /**
  * Turn-finality index backed by the client timeline. A final card belongs to
@@ -1205,7 +1206,14 @@ const finalFragmentPositionCache = new Map<string, {
 const finalFragmentPositionBuilds = new Map<string, number>();
 let nextFinalFragmentOrder = 1;
 
-function hasRenderableText(text: string): boolean {
+function hasRenderableText(text: string, previous?: TurnFinalFragment): boolean {
+  // Any character outside the horizontal-rule alphabet guarantees visible
+  // content, even after a rewrite. Only ambiguous runs need a prefix check.
+  if (/[^\s*_-]/.test(text)) return true;
+  if (previous && hasTextPrefix(text, previous.text)) {
+    if (previous.visible) return true;
+    text = text.slice(previous.text.length);
+  }
   let lineStart = 0;
   while (lineStart <= text.length) {
     const newline = text.indexOf("\n", lineStart);
@@ -1306,12 +1314,7 @@ export function mountTurnFinalFragment(input: TurnFinalFragmentInput): {
     const existing = fragments.get(input.sourceKey);
     if (existing && existing.token !== token) return;
     const index = stores.get(input.agentId)?.index;
-    const appendOnly = existing !== undefined && next.text.startsWith(existing.text);
-    const visible = existing?.visible && appendOnly
-      ? true
-      : appendOnly
-        ? hasRenderableText(next.text.slice(existing.text.length))
-        : hasRenderableText(next.text);
+    const visible = hasRenderableText(next.text, existing);
     // Keep ordinary streaming appends local. Completion or a rewritten
     // completed row can change which sibling owns the full response.
     const previousMessageId = existing?.messageId ?? null;

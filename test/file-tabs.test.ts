@@ -29,6 +29,16 @@ test("folder routing uses the native Explorer or one agent-scoped fallback in th
   assert.equal(openFolderTab({ open() { throw new Error("no workspace"); } }, "a", "/repo", "docs"), false);
 });
 
+test("prose scans keep extensionless files, port numbers and quoted paths amid ordinary punctuation", () => {
+  const prose = "Just text. Next: more words. ".repeat(120);
+  const text = prose + '(Makefile), README, "Dockerfile", «LICENSE». localhost:8080. [::1]:4000. notes.md. /dir/ "docs/a b.md".';
+  const runs = linkRuns([{ type: "text", text }], href => classifyLocalFileLink(href, { workspaceRoot: "/project" }));
+  assert.deepEqual(runs.flatMap(run => run.type === "link" ? [run.text] : []), [
+    "Makefile", "README", "Dockerfile", "LICENSE", "localhost:8080", "[::1]:4000", "notes.md", "/dir/", "docs/a b.md",
+  ]);
+  assert.equal(runs.map(run => "text" in run ? run.text : "").join(""), text);
+});
+
 test("folder links preserve spaces and trailing separators without capturing commands or URLs", () => {
   const resolve = (href: string) => classifyLocalFileLink(href, { workspaceRoot: "/project" });
   const links = linkRuns([

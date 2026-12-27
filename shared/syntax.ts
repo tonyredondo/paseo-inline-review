@@ -120,7 +120,7 @@ export function normalizeLanguage(language: string): string {
   return typeof alias === "string" ? alias : key;
 }
 
-type Scanner = {
+type ScannerTemplate = {
   keywordSet: Set<string>;
   lineComments: string[];
   blockComments: [string, string][];
@@ -131,11 +131,8 @@ type Scanner = {
   isHtml?: boolean;
   /** CSS mode: brace depth separates selectors from properties. */
   isCss?: boolean;
-  inTag?: boolean;
-  firstWordInTag?: boolean;
 };
 
-type ScannerTemplate = Omit<Scanner, "inTag" | "firstWordInTag">;
 const scannerTemplates = new Map<string, ScannerTemplate>();
 let scannerTemplateBuilds = 0;
 
@@ -213,11 +210,6 @@ export function clearSyntaxScannerCache(): void {
   scannerTemplateBuilds = 0;
 }
 
-function isKeyword(scanner: Scanner, word: string): boolean {
-  const probe = scanner.caseInsensitive ? word.toLowerCase() : word;
-  return scanner.keywordSet.has(probe);
-}
-
 /** Empty rows have zero tokens so the renderer reserves a full line for them. */
 export function highlightCode(code: string, language: string): CodeToken[][] {
   const normalized = normalizeLanguage(language);
@@ -234,179 +226,120 @@ export function highlightCode(code: string, language: string): CodeToken[][] {
   if (!template) {
     return code.split("\n").map(line => line ? [{ type: "plain" as const, text: line }] : []);
   }
-  // Per-highlight structural state stays isolated; the expensive word sets
-  // and delimiter profiles are immutable and shared by language.
-  const scanner: Scanner = {
-    ...template,
-    inTag: false,
-    firstWordInTag: false,
-  };
+  // Match whole identifiers and numbers. Only punctuation that can open a
+  // delimiter or change structure needs a visit. Keep the cursor local.
+  const scan = template.isCss
+    ? /[A-Za-z-][A-Za-z0-9-]*|\d[\d_.]*[a-zA-Z]*|["'/{}]/g
+    : /[A-Za-z_#$][A-Za-z0-9_#$]*|\d[\d_.]*[a-zA-Z]*|["'`/;<>-]/g;
+  const call = /\s*\(/y;
+  const property = template.isHtml ? /\s*=/y : /\s*:/y;
+  function follows(pattern: RegExp, start = scan.lastIndex) {
+    // Sticky matching checks only this offset without slicing the whole tail.
+    pattern.lastIndex = start;
+    return pattern.test(code);
+  }
 
   const lines: CodeToken[][] = [];
   let current: CodeToken[] = [];
-  let inBlockComment: [string, string] | null = null;
+  let inTag = false;
+  let firstWordInTag = false;
   let braceDepth = 0;
+  let plainStart = 0;
+  let newline = code.indexOf("\n");
 
-  const push = (type: CodeTokenType, text: string): void => {
-    if (text.length === 0) return;
-    const parts = text.split("\n");
-    for (let part = 0; part < parts.length; part += 1) {
-      if (part > 0) {
-        lines.push(current);
-        current = [];
-      }
-      if (!parts[part]) continue;
-      const previous = current[current.length - 1];
-      if (previous && previous.type === type) {
-        previous.text += parts[part];
-      } else {
-        current.push({ type, text: parts[part] });
-      }
-    }
-  };
+  function append(type: CodeTokenType, start: number, end: number) {
+    if (start >= end) return;
+    const text = code.slice(start, end);
+    const previous = current[current.length - 1];
+    if (previous?.type === type) previous.text += text;
+    else current.push({ type, text });
+  }
 
-  let i = 0;
-  while (i < code.length) {
-    const rest = code.slice(i);
-    if (code[i] === "\n") {
+  // Token ranges are contiguous. Find each line break once, including
+  // consecutive empty rows in a multiline comment or string.
+  function push(type: CodeTokenType, start: number, end: number) {
+    while (newline >= 0 && newline < end) {
+      append(type, start, newline);
       lines.push(current);
       current = [];
-      i += 1;
-      continue;
+      start = newline + 1;
+      newline = code.indexOf("\n", start);
     }
-    if (inBlockComment) {
-      const end = rest.indexOf(inBlockComment[1]);
-      if (end === -1) {
-        push("comment", rest);
-        i += rest.length;
-        continue;
-      }
-      push("comment", rest.slice(0, end + inBlockComment[1].length));
-      i += end + inBlockComment[1].length;
-      inBlockComment = null;
-      continue;
-    }
-    const openDelim = scanner.stringDelims.find((candidate) => rest.startsWith(candidate));
-    if (openDelim) {
-      let j = i + openDelim.length;
-      while (j < code.length && !code.startsWith(openDelim, j)) {
-        if (code[j] === "\\") j += 2;
-        else j += 1;
-      }
-      const consumed = j < code.length ? code.slice(i, j + openDelim.length) : rest;
-      // JSON object keys read better in the type color than as plain strings.
-      const isJsonKey = normalized === "json" && /^\s*:/.test(code.slice(i + consumed.length));
-      push(isJsonKey ? "type" : "string", consumed);
-      i += consumed.length;
-      continue;
-    }
-    const blockStart = scanner.blockComments.find((pair) => rest.startsWith(pair[0]));
-    if (blockStart) {
-      inBlockComment = blockStart;
-      continue;
-    }
-    const linePrefix = scanner.lineComments.find((prefix) => rest.startsWith(prefix));
-    if (linePrefix) {
-      const end = rest.indexOf("\n");
-      push("comment", end === -1 ? rest : rest.slice(0, end));
-      i += end === -1 ? rest.length : end;
-      continue;
-    }
-    if (/^\d/.test(rest)) {
-      const numberMatch = /^\d[\d_.]*[a-zA-Z]*/.exec(rest)!;
-      push("number", numberMatch[0]);
-      i += numberMatch[0].length;
-      continue;
-    }
-    // CSS names contain hyphens (max-width, font-family): match them whole.
-    const wordMatch = scanner.isCss
-      ? /^[A-Za-z-][A-Za-z0-9-]*/.exec(rest)
-      : /^[A-Za-z_#$][A-Za-z0-9_#$]*/.exec(rest);
-    if (wordMatch) {
-      const word = wordMatch[0];
-      const probe = scanner.caseInsensitive ? word.toLowerCase() : word;
-      const isCall = /^\s*\(/.test(code.slice(i + word.length));
-      if (scanner.isHtml) {
-        if (!scanner.inTag) {
-          push("plain", word);
-        } else if (scanner.firstWordInTag) {
-          push("tag", word);
-          scanner.firstWordInTag = false;
-        } else if (/^\s*=/.test(code.slice(i + word.length))) {
-          push("type", word);
-        } else {
-          push("plain", word);
-        }
-      } else if (scanner.isCss) {
-        if (/^\s*:/.test(code.slice(i + word.length))) {
-          // Property name inside a rule.
-          push("function", word);
-        } else if (braceDepth === 0) {
-          push("type", word);
-        } else {
-          push("plain", word);
-        }
-      } else if (isKeyword(scanner, word)) {
-        push("keyword", word);
-      } else if (scanner.builtinSet.has(probe)) {
-        push("function", word);
-      } else if (isCall) {
-        push("function", word);
-      } else if (word.startsWith("$")) {
-        push("keyword", word);
-      } else if (/^[A-Z][A-Z0-9_]{2,}$/.test(word)) {
-        // SCREAMING_SNAKE constants read like literal values.
-        push("number", word);
-      } else if (/^[A-Z]/.test(word)) {
-        push("type", word);
-      } else {
-        push("plain", word);
-      }
-      i += word.length;
-      continue;
-    }
-    // Shell/PowerShell flags (-v, --force) get their own accent.
-    if ((normalized === "sh" || normalized === "ps") && /^-{1,2}[A-Za-z]/.test(rest)) {
-      const flagMatch = /^-{1,2}[A-Za-z][\w-]*/.exec(rest)!;
-      push("meta", flagMatch[0]);
-      i += flagMatch[0].length;
-      continue;
-    }
-    if (scanner.isHtml && rest.startsWith("<")) {
-      if (rest.startsWith("<!")) {
-        const end = rest.indexOf(">");
-        const consumed = end === -1 ? rest : rest.slice(0, end + 1);
-        push("meta", consumed);
-        i += consumed.length;
-        continue;
-      }
-      push("plain", "<");
-      scanner.inTag = true;
-      scanner.firstWordInTag = true;
-      i += 1;
-      continue;
-    }
-    if (scanner.isHtml && rest.startsWith(">")) {
-      push("plain", ">");
-      scanner.inTag = false;
-      i += 1;
-      continue;
-    }
-    if (scanner.isCss && rest[0] === "{") {
-      braceDepth += 1;
-      push("plain", "{");
-      i += 1;
-      continue;
-    }
-    if (scanner.isCss && rest[0] === "}") {
-      braceDepth = Math.max(0, braceDepth - 1);
-      push("plain", "}");
-      i += 1;
-      continue;
-    }
-    push("plain", rest[0]);
-    i += 1;
+    append(type, start, end);
   }
+
+  function mark(type: CodeTokenType, start: number, end = scan.lastIndex) {
+    push("plain", plainStart, start);
+    push(type, start, end);
+    plainStart = scan.lastIndex = end;
+  }
+
+  for (let match; (match = scan.exec(code));) {
+    const word = match[0];
+    const ch = word[0];
+    const start = match.index;
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const delim = template.stringDelims.find(d => code.startsWith(d, start));
+      if (!delim) continue;
+      let j = start + delim.length;
+      while (j < code.length && !code.startsWith(delim, j)) {
+        j += code[j] === "\\" ? 2 : 1;
+      }
+      const end = Math.min(code.length, j + delim.length);
+      const key = normalized === "json" && follows(property, end);
+      mark(key ? "type" : "string", start, end);
+      continue;
+    }
+    if (ch === "/" || ch === "<" || ch === "#" || ch === "-" || ch === ";") {
+      const block = template.blockComments.find(([open]) => code.startsWith(open, start));
+      if (block) {
+        const end = code.indexOf(block[1], start);
+        mark("comment", start, end < 0 ? code.length : end + block[1].length);
+        continue;
+      }
+      if (template.lineComments.some(prefix => code.startsWith(prefix, start))) {
+        const end = code.indexOf("\n", start);
+        mark("comment", start, end < 0 ? code.length : end);
+        continue;
+      }
+    }
+    if (ch >= "0" && ch <= "9") {
+      mark("number", start);
+    } else if (template.isHtml) {
+      if (ch === "<") {
+        if (code[start + 1] === "!") {
+          const end = code.indexOf(">", start);
+          mark("meta", start, end < 0 ? code.length : end + 1);
+        } else {
+          inTag = firstWordInTag = true;
+        }
+      } else if (ch === ">") {
+        inTag = false;
+      } else if (inTag && /[A-Za-z_#$]/.test(ch)) {
+        if (firstWordInTag) {
+          mark("tag", start);
+          firstWordInTag = false;
+        } else if (follows(property)) mark("type", start);
+      }
+    } else if (template.isCss) {
+      if (ch === "{") braceDepth++;
+      else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+      else if (ch !== "/") {
+        if (follows(property)) mark("function", start);
+        else if (!braceDepth) mark("type", start);
+      }
+    } else if (ch === "-" && (normalized === "sh" || normalized === "ps")) {
+      const flag = /^-{1,2}[A-Za-z][\w-]*/.exec(code.slice(start));
+      if (flag) mark("meta", start, start + flag[0].length);
+    } else if (/[A-Za-z_#$]/.test(ch)) {
+      const probe = template.caseInsensitive ? word.toLowerCase() : word;
+      if (template.keywordSet.has(probe)) mark("keyword", start);
+      else if (template.builtinSet.has(probe) || follows(call)) mark("function", start);
+      else if (ch === "$") mark("keyword", start);
+      else if (ch >= "A" && ch <= "Z") mark(/^[A-Z][A-Z0-9_]{2,}$/.test(word) ? "number" : "type", start);
+    }
+  }
+  push("plain", plainStart, code.length);
   lines.push(current);
   return lines;
 }

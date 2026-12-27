@@ -1,5 +1,11 @@
 type Timer = ReturnType<typeof setTimeout>;
 
+/** Compare the entire previous snapshot, including edits in the middle.
+ * Slice equality lets the engine use its bulk string comparison for long replies. */
+export function hasTextPrefix(text: string, previous: string): boolean {
+  return text.slice(0, previous.length) === previous;
+}
+
 export function createStreamingTextCoalescer({
   publish,
   delayMs = 50,

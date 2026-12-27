@@ -47,3 +47,33 @@ test("cached templates never leak mutable HTML scanner state", () => {
     languages: ["html"],
   });
 });
+
+test("highlighting does not split every character of an indented line into rows", t => {
+  const indent = " ".repeat(512);
+  const split = t.mock.method(String.prototype, "split");
+  const lines = highlightCode(indent + "return n + 4;", "ts");
+  split.mock.restore();
+  const rowSplits = split.mock.calls.filter(call => Object.is(call.arguments[0], "\n"));
+  assert.ok(rowSplits.length <= 1, `split a single row ${rowSplits.length} times`);
+  assert.deepEqual(lines, [[
+    { type: "plain", text: indent }, { type: "keyword", text: "return" },
+    { type: "plain", text: " n + " }, { type: "number", text: "4" }, { type: "plain", text: ";" },
+  ]]);
+});
+
+test("token runs retain exact boundaries across comments, empty rows and adjacent strings", () => {
+  const rows = (code: string, language: string) =>
+    highlightCode(code, language).map(row => row.map(({ type, text }) => [type, text]));
+  assert.deepEqual(rows('/* a\n\nb */ f\n  (s); "one""two" // ok', "js"), [
+    [["comment", "/* a"]], [], [["comment", "b */"], ["plain", " "], ["function", "f"]],
+    [["plain", "  (s); "], ["string", '"one""two"'], ["plain", " "], ["comment", "// ok"]],
+  ]);
+  assert.deepEqual(rows('<!DOCTYPE x><a data-id\n  ="one"><!--\n-->t</a>', "html"), [
+    [["meta", "<!DOCTYPE x>"], ["plain", "<"], ["tag", "a"], ["plain", " data-"], ["type", "id"]],
+    [["plain", "  ="], ["string", '"one"'], ["plain", ">"], ["comment", "<!--"]],
+    [["comment", "-->"], ["plain", "t</"], ["tag", "a"], ["plain", ">"]],
+  ]);
+  assert.deepEqual(rows('x = """a\n\nb""" # end', "python"), [
+    [["plain", "x = "], ["string", '"""a']], [], [["string", 'b"""'], ["plain", " "], ["comment", "# end"]],
+  ]);
+});

@@ -1,4 +1,5 @@
 import { collectReference } from "../shared/markdown-parse.ts";
+import { hasTextPrefix } from "./stream-text.ts";
 
 // Published maps are snapshots. Mutable maps supplied by other callers
 // must still be inspected if the same instance is reused after an edit.
@@ -27,49 +28,61 @@ export function createStableReferenceDefinitions() {
   let committedEnd = 0;
   let committed = new Map<string, string>();
   let committedFence = "";
+  let appendStart: number | null = null;
+  let dirty = true;
   let parses = 0;
   let publications = 0;
   let inspectedCharacters = 0;
   let fullScans = 0;
 
-  function scanCompleteLines(text: string, completeEnd: number): void {
-    while (committedEnd < completeEnd) {
-      const newline = text.indexOf("\n", committedEnd);
-      if (newline < 0 || newline >= completeEnd) break;
+  function scanCompleteLines(text: string, start: number): void {
+    for (let newline = text.indexOf("\n", start); newline >= 0; newline = text.indexOf("\n", committedEnd)) {
       const line = text.slice(committedEnd, newline);
       inspectedCharacters += newline - committedEnd + 1;
+      // Fences still need to advance. Only a definition can change the map.
+      if (line.includes("]:")) dirty = true;
       committedFence = collectReference(line, committed, committedFence);
       committedEnd = newline + 1;
     }
   }
 
   function scan(text: string, streaming: boolean): Map<string, string> {
-    if (previousText === null || !text.startsWith(previousText)) {
+    appendStart = previousText !== null && hasTextPrefix(text, previousText) ? previousText.length : null;
+    if (appendStart === null) {
       fullScans += 1;
+      dirty = true;
       committedEnd = 0;
       committed = new Map<string, string>();
       committedFence = "";
     }
-    const completeEnd = text.lastIndexOf("\n") + 1;
-    scanCompleteLines(text, completeEnd);
+    scanCompleteLines(text, appendStart ?? 0);
+    previousText = text;
 
-    const next = new Map(committed);
     // A reference can supply a file to a previously rendered image. Never
     // publish each prefix as a distinct filename while its line is arriving.
     if (!streaming && committedEnd < text.length) {
       const trailing = text.slice(committedEnd);
       inspectedCharacters += trailing.length;
-      collectReference(trailing, next, committedFence);
+      if (trailing.includes("]:")) {
+        // A provisional last line must be reconsidered even when the next
+        // snapshot only changes phase or appends ordinary text.
+        dirty = true;
+        const next = new Map(committed);
+        collectReference(trailing, next, committedFence);
+        return next;
+      }
     }
-    previousText = text;
-    return next;
+    if (!dirty && current) return current;
+    dirty = false;
+    return new Map(committed);
   }
 
   return {
+    get appendStart() { return appendStart; },
     update(text: string, streaming = false): Map<string, string> {
       parses += 1;
       const next = scan(text, streaming);
-      if (current && sameDefinitions(current, next)) return current;
+      if (current && (current === next || sameDefinitions(current, next))) return current;
       current = next;
       if (current.size) snapshots.add(current);
       publications += 1;

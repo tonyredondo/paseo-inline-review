@@ -8,6 +8,7 @@ import {
   getCommentsForAgent,
   getCommentsForSource,
   getComments,
+  getPendingCount,
   hasPendingSaves,
   hasSaveError,
   subscribePersistence,
@@ -17,6 +18,7 @@ import {
   relocateComment,
   registerPersist,
   saveCommentEdit,
+  subscribe,
   removeComment,
   reopenComment,
   subscribeCommentsForSource,
@@ -333,6 +335,34 @@ test("editing, relocating and sending in one conversation never reindex another"
   assert.equal(getCommentsForSource(agentId, "after", "")[0].status, "sent");
   assert.equal(getCommentsForSource(other.agentId, "other", ""), snapshot);
   assert.equal(visits, 0);
+});
+
+test("editing one anchor leaves the other source indexes in its own conversation untouched", () => {
+  const agentId = "same-source-edit";
+  let visits = 0;
+  const history = Array.from({ length: 240 }, (_, i) => ({
+    agentId, id: String(i), get messageId() { if (i !== 2) visits++; return "m" + i; },
+    paragraphIndex: 0, paragraphText: "body", text: "sent", createdAt: "2026-01-01", revision: 1, status: "sent" as const,
+  }));
+  hydrate(agentId, history);
+  const original = getCommentsForAgent(agentId);
+  const other = getCommentsForSource(agentId, "m120", "");
+  const before = getCommentsForSource(agentId, "m2", "");
+  const events: string[] = [];
+  const stop = subscribe(agentId, () => events.push("agent:" + getPendingCount(agentId)));
+  const unsubscribe = subscribeCommentsForSource(agentId, "m2", "", () =>
+    events.push(getCommentsForSource(agentId, "m2", "")[0].text));
+  visits = 0;
+  updateComment(history[2], "first");
+  updateComment(history[2], "second");
+  assert.equal(visits, 0);
+  assert.deepEqual(events, ["agent:1", "first", "agent:1", "second"]);
+  assert.equal(getCommentsForSource(agentId, "m120", ""), other);
+  assert.equal(original[2].text, "sent");
+  assert.equal(before[0].status, "sent");
+  assert.equal(getCommentsForAgent(agentId)[2], getCommentsForSource(agentId, "m2", "")[0]);
+  stop();
+  unsubscribe();
 });
 
 test("one comment mutation notifies only its mounted message source", () => {

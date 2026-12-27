@@ -65,7 +65,11 @@ function replaceComments(agentId: string, comments: ReviewComment[]) {
     } else notifySource(key);
   }
   if (previous) for (const key of previous.keys()) if (!sources.has(key)) notifySource(key);
-  if (comments.length) commentsByAgent.set(agentId, { comments, pending, sources });
+  publishComments(agentId, { comments, pending, sources }, changed);
+}
+
+function publishComments(agentId: string, state: AgentComments, changed: Set<Listener>) {
+  if (state.comments.length) commentsByAgent.set(agentId, state);
   else commentsByAgent.delete(agentId);
   for (const listener of listeners.get(agentId) ?? []) listener();
   for (const listener of changed) listener();
@@ -249,8 +253,26 @@ export function updateComment(key: CommentKey, text: string): ReviewComment | nu
 }
 
 function replaceComment(existing: ReviewComment, updated: ReviewComment) {
-  const { agentId } = existing;
-  replaceComments(agentId, getCommentsForAgent(agentId).map(comment => comment === existing ? updated : comment));
+  const { agentId, messageId, sourceKey } = existing;
+  const key = reviewSourceIndexKey(agentId, messageId, sourceKey);
+  const state = commentsByAgent.get(agentId);
+  const row = state?.sources.get(key);
+  const replace = (comment: ReviewComment) => comment === existing ? updated : comment;
+  const comments = getCommentsForAgent(agentId).map(replace);
+  if (state && row && messageId === updated.messageId && sourceKey === updated.sourceKey) {
+    // Only the index is private. Publish new arrays for both snapshots and
+    // capture the listeners before an agent subscriber can change them.
+    let pending = state.pending;
+    state.sources.set(key, row.map(comment => {
+      if (comment === existing && existing.status !== updated.status) {
+        pending += updated.status === "pending" ? 1 : -1;
+      }
+      return replace(comment);
+    }));
+    publishComments(agentId, { comments, pending, sources: state.sources }, new Set(sourceListeners.get(key)));
+  } else {
+    replaceComments(agentId, comments);
+  }
   autoSave(agentId);
 }
 

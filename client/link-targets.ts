@@ -101,7 +101,14 @@ function appendProse(runs: Run[], source: string, resolveFile?: LocalFileResolve
   }
   function words(until: number) {
     const from = offset;
-    for (const match of source.slice(from, until).matchAll(/\S+/g)) {
+    const segment = source.slice(from, until);
+    // candidate strips a final period or colon. Skip plain sentences and
+    // words before trimming punctuation or allocating a candidate object.
+    const hint = /[/\\@]|[.:]\S|Makefile|Dockerfile|README|LICENSE/;
+    if (!hint.test(segment)) return;
+    const word = /\S+/g;
+    for (let match; (match = word.exec(segment));) {
+      if (!hint.test(match[0])) continue;
       const { start, text } = candidate(match[0]);
       const destination = automatic(text, resolveFile);
       if (!destination) continue;

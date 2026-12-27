@@ -200,6 +200,17 @@ test("streaming table without separator line yet stays a paragraph", () => {
   assert.deepEqual(kinds(blocks), ["p"]);
 });
 
+test("plain table rows keep empty columns without scanning for code spans", t => {
+  const scan = t.mock.method(String.prototype, "matchAll");
+  const [table] = parseBlocks("A | B | C\n---|---|---\n||two||\n1||3\n|a|b|c|");
+  scan.mock.restore();
+  assert.equal(scan.mock.callCount(), 0);
+  assert.equal(table.kind, "table");
+  assert.deepEqual(table.rows.map(row => row.map(cell => cell.text)), [
+    ["", "two", ""], ["1", "", "3"], ["a", "b", "c"],
+  ]);
+});
+
 test("escaped pipes and inline code stay in the selected table column", () => {
   const blocks = parseBlocks("| A | B |\n| --- | --- |\n| `x|y` | plain |\n| x\\|y | z\\|\n| `open | next |");
   const block = first(blocks);
@@ -471,6 +482,23 @@ test("nested bold survives recursion", () => {
   const tokens = parseInline("**outer *inner* end**");
   assert.deepEqual(inlineTypes(tokens), ["bold"]);
   assert.ok(tokens[0].type === "bold" && tokens[0].tokens.some((token) => token.type === "italic"));
+});
+
+test("nested inline links resume the outer scan without allocating match iterators", t => {
+  const scan = t.mock.method(String.prototype, "matchAll");
+  const file = parseInline("**[one](a.md)** then `two` and *three*");
+  const mail = parseInline("**a@b.co** and [two](f.md) _three_");
+  scan.mock.restore();
+  assert.equal(scan.mock.callCount(), 0);
+  assert.deepEqual(inlineTypes(file), ["bold", "text", "code", "text", "italic"]);
+  assert.deepEqual(inlineTypes(mail), ["bold", "text", "link", "text", "italic"]);
+  for (const [outer, url] of [[file, "a.md"], [mail, "mailto:a@b.co"]] as const) {
+    const first = outer[0];
+    assert.equal(first.type, "bold");
+    const inner = first.tokens[0];
+    assert.equal(inner.type, "link");
+    assert.equal(inner.url, url);
+  }
 });
 
 test("link inside bold keeps its url", () => {

@@ -56,6 +56,25 @@ test("append-only streaming scans new complete lines instead of the full message
   assert.ok((diagnostics.inspectedCharacters ?? Infinity) < cumulativeCharacters / 20);
 });
 
+test("ordinary appends do not revisit every label in a published reference table", () => {
+  const definitions = createStableReferenceDefinitions();
+  let text = Array.from({ length: 240 }, (_, n) => `[r${n}]: docs/${n}.md\n`).join("");
+  const published = definitions.update(text, true);
+  let lookups = 0;
+  const get = published.get.bind(published);
+  published.get = key => { lookups++; return get(key); };
+  for (const piece of ["Body", " of the reply\n", "\n~~~md\n", "a sample\n", "~~~\n", "Done"]) {
+    text += piece;
+    assert.equal(definitions.update(text, true), published);
+  }
+  assert.equal(lookups, 0);
+  const draft = definitions.update(text + "\n[r7]: revised.md");
+  assert.equal(draft.get("r7"), "revised.md");
+  assert.equal(definitions.update(text + "\n[r7]: revised.md", true).get("r7"), "docs/7.md");
+  assert.equal(definitions.update(text + "\n[r7]: revised.md\n", true).get("r7"), "revised.md");
+  assert.equal(get("r7"), "docs/7.md");
+});
+
 test("non-append edits rebuild state without leaking stale references or fence state", () => {
   const definitions = createStableReferenceDefinitions();
   definitions.update("```md\n[hidden]: https://hidden.example\n");

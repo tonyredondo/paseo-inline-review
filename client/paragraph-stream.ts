@@ -103,7 +103,9 @@ export function createStableParagraphs() {
     diagnostics.updates += 1;
     if (wasStreaming === streaming && text === previousText) return lastResult;
     const next = definitions.update(text, streaming);
-    if (wasStreaming === undefined || !text.startsWith(previousText)) {
+    // Both scanners consume the same snapshots. Reuse the exact prefix check.
+    const { appendStart } = definitions;
+    if (appendStart === null) {
       reset();
       diagnostics.fullRebuilds += 1;
     } else if (next !== refs) {
@@ -128,7 +130,7 @@ export function createStableParagraphs() {
     wasStreaming = streaming;
 
     let cursor = processedOffset;
-    for (let newline = text.indexOf("\n", cursor); newline !== -1; newline = text.indexOf("\n", cursor)) {
+    for (let newline = text.indexOf("\n", appendStart ?? 0); newline !== -1; newline = text.indexOf("\n", cursor)) {
       const line = text.slice(cursor, newline);
       diagnostics.inspectedCharacters += line.length + 1;
       processCompleteLine(line);

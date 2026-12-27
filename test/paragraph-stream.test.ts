@@ -5,6 +5,18 @@ import { createStableParagraphs, locateDraft } from "../client/paragraph-stream.
 import { createCodeLineAnchor, locateReviewComment, splitParagraphs } from "../shared/review.ts";
 import { extractRefDefs, parseBlocks } from "../shared/markdown-parse.ts";
 
+test("long updates detect a one-character correction anywhere in the previous answer", () => {
+  const stream = createStableParagraphs();
+  const part = "a".repeat(12_000) + " 📝\r\n\r\n";
+  const first = part + "[x]: docs/A.md\n\n" + part + "See [x].";
+  const corrected = first.replace("A.md", "B.md") + " Continued.";
+  for (const text of [first, corrected, corrected + "\n\n尾", part, "", first]) {
+    assert.deepEqual(stream.update(text), splitParagraphs(text));
+    assert.deepEqual(stream.refs, extractRefDefs(text));
+  }
+  assert.equal(stream.diagnostics().fullRebuilds, 4);
+});
+
 test("late photo definitions join a gallery without consuming unresolved or fenced captions", () => {
   const a = "![A [v1]]( /a.jpg 'Photo' )";
   const b = "![B][second]";

@@ -97,6 +97,18 @@ function splitTableRow(line: string): string[] | null {
       bulletPattern.test(line) || orderedPattern.test(line) || fencePattern.test(line)) return null;
   const row = line.trim();
   const cells: string[] = [];
+  // Without escapes or code spans every pipe is a column boundary.
+  // Ignore only the optional outer pipes, preserving empty inner cells.
+  if (!row.includes("\\") && !row.includes("`")) {
+    let start = row.startsWith("|") ? 1 : 0;
+    for (let pipe = row.indexOf("|", start); pipe >= 0; pipe = row.indexOf("|", start)) {
+      cells.push(row.slice(start, pipe).trim());
+      start = pipe + 1;
+    }
+    if (start < row.length) cells.push(row.slice(start).trim());
+    return cells.length ? cells : null;
+  }
+
   let start = 0;
   // Only actual delimiters set the column for a review. An unfinished
   // code span in a streaming row must not hide the rest of the columns.
@@ -145,8 +157,11 @@ function isTaskItem(text: string): { task: boolean; checked: boolean; rest: stri
 }
 
 export function parseBlocks(text: string, refs?: Map<string, string>): Block[] {
+  // A single line starting with a letter cannot open a block or have
+  // a table separator or Setext underline on the next line.
+  if (/^[A-Za-z]/.test(text) && !text.includes("\n")) return [{ kind: "p", lines: [text] }];
   const blocks: Block[] = [];
-  const lines = text.split(/\r?\n/);
+  const lines = text.includes("\r") ? text.split(/\r?\n/) : text.split("\n");
   let index = 0;
 
   while (index < lines.length) {
@@ -326,29 +341,13 @@ export function parseBlocks(text: string, refs?: Map<string, string>): Block[] {
       index += 1;
       continue;
     }
+    // The block checks above already ruled out every other first line.
     const paragraph: string[] = [];
-    while (
-      index < lines.length &&
-      lines[index].trim().length > 0 &&
-      !fencePattern.test(lines[index]) &&
-      !detailsOpenPattern.test(lines[index]) &&
-      !headingPattern.test(lines[index]) &&
-      !footnoteDefPattern.test(lines[index]) &&
-      !refDefPattern.test(lines[index]) &&
-      !quotePattern.test(lines[index]) &&
-      !(bulletPattern.test(lines[index]) && !fencePattern.test(lines[index])) &&
-      !(orderedPattern.test(lines[index]) && !fencePattern.test(lines[index])) &&
-      !hrPattern.test(lines[index]) &&
-      !tableHeader(lines[index], lines[index + 1])
-    ) {
+    do {
       paragraph.push(lines[index]);
       index += 1;
       // Setext heading: a paragraph line followed by a === or --- underline.
-      if (
-        paragraph.length > 0 &&
-        index < lines.length &&
-        /^(=+|-+)\s*$/.test(lines[index])
-      ) {
+      if (index < lines.length && /^(=+|-+)\s*$/.test(lines[index])) {
         blocks.push({
           kind: "heading",
           level: lines[index].trim().startsWith("=") ? 1 : 2,
@@ -358,7 +357,20 @@ export function parseBlocks(text: string, refs?: Map<string, string>): Block[] {
         index += 1;
         break;
       }
-    }
+    } while (
+      index < lines.length &&
+      lines[index].trim().length > 0 &&
+      !fencePattern.test(lines[index]) &&
+      !detailsOpenPattern.test(lines[index]) &&
+      !headingPattern.test(lines[index]) &&
+      !footnoteDefPattern.test(lines[index]) &&
+      !refDefPattern.test(lines[index]) &&
+      !quotePattern.test(lines[index]) &&
+      !bulletPattern.test(lines[index]) &&
+      !orderedPattern.test(lines[index]) &&
+      !hrPattern.test(lines[index]) &&
+      !tableHeader(lines[index], lines[index + 1])
+    );
     if (paragraph.length > 0) blocks.push({ kind: "p", lines: paragraph });
   }
   return blocks;
@@ -590,9 +602,17 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
   };
   const tokens: InlineToken[] = [];
   let lastIndex = 0;
-  for (const match of masked.matchAll(masked.includes("@") ? inlineWithEmail : inlinePattern)) {
+  const pattern = masked.includes("@") ? inlineWithEmail : inlinePattern;
+  // Nested spans can run the same pattern. Keep its cursor local and advance
+  // even when a match is skipped and the pending text still starts at lastIndex.
+  let cursor = 0;
+  for (;;) {
+    pattern.lastIndex = cursor;
+    const match = pattern.exec(masked);
+    if (!match) break;
+    cursor = pattern.lastIndex;
     const [token, linkedAlt, thumbnail, thumbnailRef, target, targetRef, bang, label, url, imageAlt, imageRef, providerPath, email] = match;
-    const start = match.index ?? 0;
+    const start = match.index;
     if (start < lastIndex) continue;
     // Never link just the tail of an overlong identifier.
     if (email && start > lastIndex && /[A-Za-z0-9._%+-]/.test(masked[start - 1])) continue;
@@ -701,6 +721,7 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
   if (lastIndex < masked.length) {
     tokens.push({ type: "text", text: masked.slice(lastIndex) });
   }
+  if (restore === unchanged && !masked.includes(":")) return tokens;
   return tokens.map((token) => {
     if (token.type === "image") {
       return { ...token, alt: replaceShortcodes(restore(token.alt)) };
@@ -764,6 +785,7 @@ const LINE_FRAGMENT_PATTERNS = [
 
 /** Strict suffix parsers: `path:12`, `path(12,3)`, `path lines 10-20`. */
 function parseInlineLineSuffix(value: string): { path: string; lineStart?: number; lineEnd?: number } | null {
+  if (!/[0-9)]$/.test(value)) return null;
   for (const pattern of LINE_FRAGMENT_PATTERNS) {
     const match = pattern.exec(value);
     if (!match) continue;
