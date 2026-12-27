@@ -433,7 +433,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
                 {!stackCaption && caption}
                 {sideControls ? controls(viewerFocus, 44, stackCaption) : compact ? null : controls(viewerFocus)}
                 {canDownload ? <Pressable accessibilityRole="button" accessibilityLabel={t("original")} accessibilityState={{ disabled: downloadProgress !== null }}
-                  disabled={downloadProgress !== null} onPress={() => download(target.path, label)}
+                  disabled={downloadProgress !== null} onPress={event => download(target.path, label, undefined, event?.nativeEvent?.target)}
                   style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
                   {downloadProgress === null ? <Icon name="Download" size={18} color={theme.colors.foreground} /> : <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{`${Math.round(downloadProgress * 100)}%`}</Text>}
                 </Pressable> : null}

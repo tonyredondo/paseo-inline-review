@@ -1,6 +1,9 @@
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { useLayoutEffect, useRef } from "react";
-import { Platform, type View } from "react-native";
+import { ActionSheetIOS, Platform, type View } from "react-native";
+import { encodeBytes } from "./bytes";
+import { MAX_DOWNLOAD_BYTES } from "../shared/review";
+import { DownloadCancelledError } from "./file-download";
 
 /** Use the device for hints and as a fallback for clicks without pointer metadata. */
 export function hasTouchInput(layout: PluginHostProps["layout"]) {
@@ -95,6 +98,7 @@ interface SaveFileHandle {
 
 type WebGlobals = typeof globalThis & {
   showSaveFilePicker?(options: { suggestedName: string }): Promise<SaveFileHandle>;
+  document?: { createElement(tag: "a"): { href: string; download: string; click(): void } };
 };
 
 type FocusDocument = { activeElement: unknown; body: unknown };
@@ -148,25 +152,95 @@ interface ImageViewerKeyEvent {
   preventDefault(): void;
 }
 
-export class DownloadCancelledError extends Error {
-  constructor() {
-    super("Download cancelled");
-    this.name = "DownloadCancelledError";
-  }
-}
-
 export interface ProgressiveDownload {
+  maxBytes?: number;
   write(bytes: Uint8Array): Promise<void>;
   close(): Promise<void>;
   abort(): Promise<void>;
 }
 
-export function supportsDownloads(): boolean {
-  return Platform.OS === "web" && typeof (globalThis as WebGlobals).showSaveFilePicker === "function";
+export function downloadMethod() {
+  if (Platform.OS === "ios" && typeof ActionSheetIOS?.showShareActionSheetWithOptions === "function") return "share";
+  if (Platform.OS !== "web") return null;
+  const web = globalThis as WebGlobals;
+  if (typeof web.showSaveFilePicker === "function") return "picker";
+  if (web.document && typeof Blob === "function" && typeof URL.createObjectURL === "function") return "browser";
+  return null;
+}
+
+export function downloadLimit(method: ReturnType<typeof downloadMethod>) {
+  if (method === "share") return 32 * 1024 * 1024;
+  if (method === "browser") return 64 * 1024 * 1024;
+  return method === "picker" ? MAX_DOWNLOAD_BYTES : 0;
+}
+
+function shareFileUrl(fileName: string, url: string, anchor?: number): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    ActionSheetIOS.showShareActionSheetWithOptions({
+      url, subject: fileName, ...(typeof anchor === "number" && { anchor }),
+    }, reject, completed => completed ? resolve() : reject(new DownloadCancelledError()));
+  });
+}
+
+function saveBlob(fileName: string, url: string) {
+  const link = (globalThis as WebGlobals).document!.createElement("a");
+  link.download = fileName;
+  link.href = url;
+  link.click();
+}
+
+/** Only for device copies created by Paseo or the PDF viewer. Never pass a link from chat. */
+export async function saveDocument(fileName: string, url: string, anchor?: number) {
+  if (Platform.OS === "ios" && url.startsWith("file:")) return shareFileUrl(fileName, url, anchor);
+  if (Platform.OS === "web" && url.startsWith("blob:")) return saveBlob(fileName, url);
+  throw new Error("Invalid local document URL");
+}
+
+// React Native's Blob declaration excludes byte array views. Browser Blobs support them.
+export function browserBlobUrl(chunks: Uint8Array[], type: "application/pdf" | "application/octet-stream") {
+  const BrowserBlob = Blob as unknown as new (parts: Uint8Array[], options: { type: string }) => Blob;
+  return URL.createObjectURL(new BrowserBlob(chunks, { type }));
+}
+
+/** Mobile share sheets and browsers without writable files need a bounded copy.
+ * The native sheet takes a local data URL. Never share the host's path as a URL. */
+function bufferedDownload(fileName: string, share: boolean, type?: string, anchor?: number): ProgressiveDownload {
+  const chunks: Uint8Array[] = [];
+  return {
+    maxBytes: downloadLimit(share ? "share" : "browser"),
+    async write(bytes) { chunks.push(bytes); },
+    async abort() { chunks.length = 0; },
+    async close() {
+      if (share) {
+        const size = chunks.reduce((total, chunk) => total + chunk.length, 0);
+        const bytes = new Uint8Array(size);
+        let offset = 0;
+        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+        chunks.length = 0;
+        const mime = type && /^(?:image|audio|video)\/[\w.+-]+$|^application\/pdf$/.test(type)
+          ? type : "application/octet-stream";
+        const url = `data:${mime};base64,${encodeBytes(bytes)}`;
+        await shareFileUrl(fileName, url, anchor);
+        return;
+      }
+
+      // Never let an HTML or SVG download execute in the app's origin.
+      const url = browserBlobUrl(chunks, "application/octet-stream");
+      chunks.length = 0;
+      try {
+        saveBlob(fileName, url);
+      } finally {
+        // Safari starts reading the object URL asynchronously.
+        setTimeout(() => URL.revokeObjectURL(url), 30_000);
+      }
+    },
+  };
 }
 
 /** Opens the destination before any file data crosses the RPC boundary. */
-export async function openProgressiveDownload(fileName: string): Promise<ProgressiveDownload> {
+export async function openProgressiveDownload(fileName: string, type?: string, anchor?: number): Promise<ProgressiveDownload> {
+  const method = downloadMethod();
+  if (method === "share" || method === "browser") return bufferedDownload(fileName, method === "share", type, anchor);
   const web = globalThis as WebGlobals;
   if (Platform.OS !== "web" || !web.showSaveFilePicker) {
     throw new Error("Progressive downloads are not supported on this platform");

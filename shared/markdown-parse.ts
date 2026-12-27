@@ -673,9 +673,13 @@ export type LocalFileTarget = {
 
 export type LocalFileResolver = (href: string, options?: { image: true }) => LocalFileTarget | null;
 
+export function isMediaPath(path: string): boolean {
+  return /\.(mp4|mov|m4v|webm|mkv|avi|ogv|mp3|wav|m4a|aac|ogg|oga|opus|flac|weba)$/i.test(path);
+}
+
 /** Keep relative link recognition and the workspace tab choice in sync. */
 export function needsFilePreview(path: string): boolean {
-  return imageFileSuffix.test(path) || /\.(zip|gz|tar|7z|pdf)$/i.test(path);
+  return imageFileSuffix.test(path) || isMediaPath(path) || /\.(zip|gz|tar|7z|pdf)$/i.test(path);
 }
 
 const LOCAL_FILE_EXTENSIONS = new Set([

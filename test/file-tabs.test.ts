@@ -31,7 +31,7 @@ test("workspace tabs pass line ranges directly to Paseo and discard reversed end
 
 test("relative links to archives, binary files and images reach the specialized viewer", () => {
   const layout = fixture();
-  for (const name of ["example.bin", "data.tar.gz", "docs/manual.PDF", "export.zip", "docs/a.7z", "photo.tiff", "a.heic"]) {
+  for (const name of ["example.bin", "data.tar.gz", "export.zip", "docs/a.7z", "photo.tiff", "a.heic"]) {
     const target = classifyLocalFileLink(name, { workspaceRoot: "/project" });
     assert.ok(target, name);
     assert.equal(target.path, "/project/" + name);
@@ -40,15 +40,59 @@ test("relative links to archives, binary files and images reach the specialized 
   }
 });
 
+test("PDF links reach the document panel in the originating workspace, without a source line selection", () => {
+  for (const native of [true, false]) {
+    for (const name of ["docs/manual.PDF", "/outside/Some%20report.pdf", "C:\\reports\\annual.pdf"]) {
+      const target = classifyLocalFileLink(name, { workspaceRoot: "/project" });
+      assert.ok(target, name);
+      const layout = fixture();
+      assert.ok(openFileTab(layout, "origin", { ...target, lineStart: 2, lineEnd: 4 }, "/project", native));
+      assert.deepEqual(layout.calls, [{ panelId: "paseo/file", params: { path: target.path } }]);
+      const rejected = fixture(1);
+      assert.ok(openFileTab(rejected, "origin", target, "/project", native));
+      assert.equal(rejected.calls[1]?.panelId, "file-preview");
+      assert.equal(rejected.calls[1]?.params?.agentId, "origin");
+    }
+  }
+});
+
+test("a relative media link stays on the originating agent, even with native text tabs enabled", () => {
+  const layout = fixture();
+  for (const name of ["demo.mp4", "docs/Demo%202.MOV", "a.webm", "song.mp3", "intro.m4v", "note.m4a", "data.wav", "clip.ogg"]) {
+    const target = classifyLocalFileLink(name, { workspaceRoot: "/project" });
+    assert.ok(target, name);
+    assert.equal(target.path, "/project/" + decodeURIComponent(name));
+    assert.ok(openFileTab(layout, "origin", target, "/project", true));
+    assert.equal(layout.calls.at(-1)?.panelId, "file-preview");
+    assert.equal(layout.calls.at(-1)?.params?.agentId, "origin");
+  }
+  assert.equal(classifyLocalFileLink("https://example.org/demo.mp4", { workspaceRoot: "/project" }), null);
+});
+
+test("touch tablets give media and documents the focused pane, keeping existing placement for other links", () => {
+  for (const [path, placement] of [
+    ["/project/video.MOV", "focused"], ["/project/voice.wav", "focused"], ["/home/file.pdf", "focused"],
+    ["/project/main.ts", "beside"], ["/tmp/photo.jpg", "beside"], ["/archive.zip", "beside"],
+  ]) {
+    let received: PluginOpenTabOptions | undefined;
+    const tabs = { open(_target: PluginPanelTarget, options?: PluginOpenTabOptions) {
+      received = options;
+      return { tabId: "tab", paneId: null };
+    } };
+    assert.ok(openFileTab(tabs, "a", { path }, "/project", true, true));
+    assert.deepEqual(received, { placement: { type: placement } }, path);
+  }
+});
+
 test("specialized and external files keep a stable agent-scoped preview without tab eviction", () => {
   const layout = fixture();
-  for (const path of ["/project/a.PNG", "/project-old/src.ts", "/project/../external.ts", "~/README.md"]) {
+  for (const path of ["/project/a.PNG", "/project-old/src.ts", "/project/../external.ts", "~/README.md", "~/pending.pdf"]) {
     assert.ok(openFileTab(layout, "a", { path }, "/project", true));
   }
   for (let i = 0; i < 10; i++) {
     openFileTab(layout, "a", { path: "/project/" + i + ".md" }, "/project", false);
   }
-  assert.equal(layout.calls.length, 14);
+  assert.equal(layout.calls.length, 15);
   for (const call of layout.calls) {
     assert.equal(call.panelId, "file-preview");
     assert.equal(call.params?.agentId, "a");

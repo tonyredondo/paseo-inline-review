@@ -29,7 +29,7 @@ const hostModules: Record<string, string> = {
     export const useEffect=(effect,deps)=>__bridge.current.effect(effect,deps), useLayoutEffect=useEffect;
     export const useSyncExternalStore=(_subscribe,snapshot)=>snapshot();`,
   "react/jsx-runtime": "export const Fragment='Fragment', jsx=(type,props,key)=>({type,props,key}), jsxs=jsx;",
-  "react-native": `export const AppState={}, View='View', Text='Text', Pressable='Pressable', Image='Image', ScrollView='ScrollView', Modal='Modal', SafeAreaView='SafeAreaView', ActivityIndicator='ActivityIndicator';
+  "react-native": `export const AppState={}, ActionSheetIOS={}, View='View', Text='Text', Pressable='Pressable', Image='Image', ScrollView='ScrollView', Modal='Modal', SafeAreaView='SafeAreaView', ActivityIndicator='ActivityIndicator';
     export const Dimensions={get:()=>({height:844})}, Platform=__bridge.platform, StyleSheet={hairlineWidth:1,create:v=>v}, PanResponder={create:v=>({panHandlers:v})}, Linking={openURL:()=>{}};`,
   "@getpaseo/plugin": "export const defineRpc=v=>v, defineSettings=v=>v, defineSubscription=v=>v;",
   "@getpaseo/plugin/client": `export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null,
@@ -43,7 +43,7 @@ const hostModules: Record<string, string> = {
         ?__bridge.agents.find(a=>a.hostId==="host"&&a.id===ref):ref)});`,
   "@getpaseo/plugin/client/ui": `export const WorkspaceRowBadge='WorkspaceRowBadge', ComposerPill='ComposerPill', ScrollView='ScrollView', Loading='Loading', SettingsRow='SettingsRow', SettingsSection='SettingsSection', SettingsSwitch='SettingsSwitch', Shortcut='Shortcut', Markdown='Markdown';
     export const copyText=text=>__bridge.copy(text), useToast=()=>__bridge.current.memo(()=>({error:message=>__bridge.errors.push(message),show:message=>__bridge.notices.push(message)}),[]);
-    export const Icon='Icon', Modal='Modal', HtmlFrame='HtmlFrame', TextInput='TextInput', FlatList='FlatList';`,
+    export const Icon='Icon', Modal='Modal', HtmlFrame='HtmlFrame', DocumentFrame='DocumentFrame', TextInput='TextInput', FlatList='FlatList';`,
 };
 const bundle = await build({
   stdin: { contents: `

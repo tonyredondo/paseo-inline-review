@@ -76,7 +76,7 @@ export function imageMimeType(header: Buffer): string | null {
   return null;
 }
 
-export async function readImageMimeType(handle: FileHandle): Promise<string | null> {
+export async function readFileHeader(handle: FileHandle): Promise<Buffer> {
   const header = Buffer.alloc(IMAGE_HEADER_BYTES);
   let length = 0;
   while (length < header.length) {
@@ -84,13 +84,13 @@ export async function readImageMimeType(handle: FileHandle): Promise<string | nu
     if (!bytesRead) break;
     length += bytesRead;
   }
-  return imageMimeType(header.subarray(0, length));
+  return header.subarray(0, length);
 }
 
 async function hasSupportedSignature(path: string): Promise<boolean> {
   const handle = await open(path, "r");
   try {
-    return !!(await readImageMimeType(handle));
+    return !!imageMimeType(await readFileHeader(handle));
   } finally {
     await handle.close();
   }

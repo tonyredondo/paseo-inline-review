@@ -1,6 +1,7 @@
 import type { PluginCleanup } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { FilePreviewPanel, ReviewPanel } from "./panel";
+import { PdfPanel } from "./pdf-panel";
 import { openReader, ResumePanel } from "./resume";
 import { fileIdentity, fileParams } from "./file-tabs";
 import { Preferences } from "./preferences";
@@ -45,6 +46,10 @@ export default function contribute(client: PluginClientContext) {
     cleanups.push(client.addAgentPanel({
       id: "file-preview", title: catalog.message("preview"), icon: "FileText",
       params: fileParams, identity: fileIdentity, Component: FilePreviewPanel,
+    }));
+    cleanups.push(client.addFilePanel({
+      id: "pdf", title: catalog.message("pdf"), icon: "FileText",
+      files: { extensions: ["pdf"] }, Component: PdfPanel,
     }));
     cleanups.push(client.addSettingsScreen({
       id: "preferences", title: catalog.message("preferences"), icon: "MessageSquareQuote", Component: Preferences,

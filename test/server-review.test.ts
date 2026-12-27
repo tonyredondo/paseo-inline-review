@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { execFileSync } from "node:child_process";
 import { randomFillSync } from "node:crypto";
-import { deflateSync } from "node:zlib";
+import { deflateSync, gunzipSync } from "node:zlib";
 import {
   mkdirSync,
   mkdtempSync,
@@ -143,6 +143,204 @@ test("preview and download never read more than a 5 MB chunk", async () => {
   await assert.rejects(server.downloadChunk({ ...request, offset: -1 }), /range/);
   await assert.rejects(server.downloadInfo({ path: root }), /regular file/);
 
+});
+
+test("media previews identify the original by signature and version without sending its contents", async () => {
+  const root = tempRoot();
+  const server = await importServer("media-probe");
+  for (const [name, data, mime] of [
+    ["demo.MP4", "\0\0\0\x18ftypisom\0\0\0\0isommp42", "video/mp4"],
+    ["no-extension", "\0\0\0\x18ftypmp42\0\0\0\0isommp42", "video/mp4"],
+    ["sound.m4a", "\0\0\0\x18ftypM4A \0\0\0\0isommp42", "audio/mp4"],
+    ["sound.wav", "RIFF\0\0\0\0WAVEfmt ", "audio/wav"],
+    ["voice.mp3", "ID3\x03\0\0\0\0\0\0", "audio/mpeg"],
+    ["report", "%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n", "application/pdf"],
+  ]) {
+    const path = join(root, name);
+    writeFileSync(path, data, "latin1");
+    const result = await server.openLocalFile({ path, mode: "read", imageMetadataOnly: true, previewMetadata: true });
+    assert.equal(result.previewType, mime, name);
+    assert.equal(result.binary, true);
+    assert.equal(result.mimeType, undefined, "older clients reserve mimeType for images");
+    assert.equal(result.fileVersion, (await server.downloadInfo({ path })).fileVersion);
+    assert.equal(result.size, data.length);
+    assert.equal(result.content, undefined);
+    assert.equal(result.base64, undefined);
+  }
+  const path = join(root, "text.mp4");
+  writeFileSync(path, "plain text under the wrong extension");
+  const text = await server.openLocalFile({ path, mode: "read", imageMetadataOnly: true, previewMetadata: true });
+  assert.equal(text.previewType, undefined);
+  assert.equal(text.content, "plain text under the wrong extension");
+  const before = process.env.HOME;
+  if (process.platform !== "win32") {
+    try {
+      process.env.HOME = root;
+      const viaHome = await server.openLocalFile({ path: "~/text.mp4", mode: "read", previewMetadata: true });
+      assert.equal(viaHome.resolvedPath, path);
+    } finally {
+      if (before === undefined) delete process.env.HOME;
+      else process.env.HOME = before;
+    }
+  }
+});
+
+// Six 32x32 black AVC frames, one per second. The moov follows mdat. Created with
+// ffmpeg -f lavfi -i color=black:s=32x32:d=6:r=1 -c:v libx264 -g 2 -bf 0
+// -pix_fmt yuv420p -bsf:v filter_units=remove_types=6 fixture.mp4
+const movie = Buffer.from(
+  "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAAIZnJlZQAAAHdtZGF0AAAAFGWIhAX//vfUt8yy7gcitguGP6P/AAAACUGaOxBb//" +
+  "7W4AAAABRliIIBf/731LfMsu4HIrYLhj+j/wAAAAlBmjsQW//+1uAAAAAUZYiEBf/+99S3zLLuByK2C4Y/o/8AAAAJQZo7EFf//tbhAAADSW1v" +
+  "b3YAAABsbXZoZAAAAAAAAAAAAAAAAAAAA+gAABdwAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAA" +
+  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAJzdHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAQAAAAAAABdwAAAAAAAAAAAAAAAAAAAA" +
+  "AAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAgAAAAIAAAAAAAJGVkdHMAAAAcZWxzdAAAAAAAAAABAAAXcAAAAAAAAQAAAA" +
+  "AB621kaWEAAAAgbWRoZAAAAAAAAAAAAAAAAAAAQAAAAYAAVcQAAAAAAC1oZGxyAAAAAAAAAAB2aWRlAAAAAAAAAAAAAAAAVmlkZW9IYW5kbGVy" +
+  "AAAAAZZtaW5mAAAAFHZtaGQAAAABAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAAFWc3RibAAAAL5zdHNkAA" +
+  "AAAAAAAAEAAACuYXZjMQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAgACAASAAAAEgAAAAAAAAAARVMYXZjNjMuMjQuMTAwIGxpYngyNjQAAAAA" +
+  "AAAAAAAAABj//wAAADRhdmNDAWQACv/hABdnZAAKrLIS2AiAAAADAIAAAAMBB4kTJAEABmjrw8siwP34+AAAAAAQcGFzcAAAAAEAAAABAAAAFG" +
+  "J0cnQAAAAAAAAAlAAAAAAAAAAYc3R0cwAAAAAAAAABAAAABgAAQAAAAAAcc3RzcwAAAAAAAAADAAAAAQAAAAMAAAAFAAAAHHN0c2MAAAAAAAAA" +
+  "AQAAAAEAAAAGAAAAAQAAACxzdHN6AAAAAAAAAAAAAAAGAAAAGAAAAA0AAAAYAAAADQAAABgAAAANAAAAFHN0Y28AAAAAAAAAAQAAADAAAABidW" +
+  "R0YQAAAFptZXRhAAAAAAAAACFoZGxyAAAAAAAAAABtZGlyYXBwbAAAAAAAAAAAAAAAAC1pbHN0AAAAJal0b28AAAAdZGF0YQAAAAEAAAAATGF2" +
+  "ZjYzLjE2LjEwMA==", "base64");
+
+test("short media reads fill the exact RPC buffer across header and chunk boundaries", async () => {
+  const { readPart } = await import("../server/mp4.ts");
+  const { MEDIA_PART_BYTES } = await import("../shared/media.ts");
+  const header = Buffer.from("init");
+  const data = Buffer.alloc(MEDIA_PART_BYTES + 19, 0x5c);
+  data[MEDIA_PART_BYTES - 4] = 0xff;
+  const segment = { header, start: 17, end: data.length };
+  const index = { info: { codec: "video/mp4", duration: 1, starts: [0] }, fragment: () => segment };
+  const reads: Uint8Array[] = [];
+  const file = {
+    async read(bytes: Uint8Array, offset: number, length: number, position: number) {
+      reads.push(bytes);
+      const count = Math.min(37_123, length);
+      return { bytesRead: data.copy(bytes, offset, position, position + count) };
+    },
+  } as unknown as Parameters<typeof readPart>[0];
+  const first = await readPart(file, index, 1, 0);
+  assert.equal(first.byteLength, MEDIA_PART_BYTES);
+  assert.ok(reads.length > 1 && reads.every(b => b === first), "avoid copying the entire payload per part");
+  reads.length = 0;
+  const last = await readPart(file, index, 1, MEDIA_PART_BYTES);
+  assert.equal(last.byteLength, 6);
+  assert.ok(reads.length === 1 && reads[0] === last);
+  assert.deepEqual(Buffer.concat([first, last]), Buffer.concat([header, data.subarray(17)]));
+});
+
+test("the daemon streams a tail-indexed MP4 and supports independent random-access fragments", async () => {
+  const { mediaInfo, mediaSegment } = await import("../server/media.ts");
+  const { downloadInfo } = await importServer("media-stream");
+  const path = join(tempRoot(), "movie.mp4");
+  writeFileSync(path, movie);
+  const source = { path, fileVersion: (await downloadInfo({ path })).fileVersion };
+  const info = await mediaInfo(source);
+  assert.ok(info);
+  assert.match(info.codec, /video\/mp4.*avc1\./);
+  assert.deepEqual(info.starts, [0, 2, 4]);
+  assert.equal(info.duration, 6);
+  const part = (index: number, offset = 0) => mediaSegment({ ...source, index, offset });
+  const init = Buffer.from(await part(0));
+  assert.ok(init.includes("mvex") && !init.includes("mdat"));
+  const last = Buffer.from(await part(3));
+  assert.ok(last.includes("moof") && last.includes("tfdt"));
+  const samples = last.subarray(last.indexOf("mdat") + 4);
+  assert.deepEqual(samples, movie.subarray(movie.indexOf("moov") - 4 - samples.length, movie.indexOf("moov") - 4));
+  assert.ok(samples.length > 12);
+  assert.notDeepEqual(await part(1), await part(3));
+  const alreadyFragmented = join(tempRoot(), "fragmented.mp4");
+  const pieces = await Promise.all([0, 1, 2, 3].map(i => part(i)));
+  writeFileSync(alreadyFragmented, Buffer.concat(pieces));
+  const copy = { path: alreadyFragmented, fileVersion: (await downloadInfo({ path: alreadyFragmented })).fileVersion };
+  assert.deepEqual(await mediaInfo(copy), info, "an existing fragment index must remain seekable");
+  for (const index of [0, 3, 1, 2]) {
+    assert.deepEqual(await mediaSegment({ ...copy, index, offset: 0 }), pieces[index]);
+  }
+  await assert.rejects(part(4), /range|segment/i);
+  await assert.rejects(part(-1), /range|segment/i);
+  await assert.rejects(part(0, -1), /range|offset/i);
+  await assert.rejects(part(0, init.length + 200), /range|offset/i);
+  writeFileSync(path, Buffer.concat([movie, Buffer.from("new version")]));
+  await assert.rejects(part(1), /changed/i);
+  await assert.rejects(mediaInfo(source), /changed/i);
+});
+
+test("reordered video with AAC never duplicates bytes across media fragments", async () => {
+  // Six seconds of black frames and silence, compressed with gzip -n.
+  // ffmpeg -f lavfi -i color=black:s=32x32:d=6:r=4 -f lavfi -i anullsrc=channel_layout=mono:sample_rate=8000
+  // -t 6 -c:v libx264 -g 8 -bf 2 -pix_fmt yuv420p -bsf:v filter_units=remove_types=6 -c:a aac fixture.mov
+  const data = gunzipSync(Buffer.from(
+    "H4sIAAAAAAAAA9WWTWgTQRTHZzetRo2aYqNRqm5tKwq1tlqLF2kWrVSxIIhFUNRtJmmqu03MblP10lgKflwUL2LFgoL4eVChKAq2hSKKvdWLCI" +
+    "qIeLDgsYKY9T+b2Waz1vp9cJJf5s3He/Pm7bzZEEKKo8aRxCFDkggRSbYm3s42GkF7h0YVA+1A5EQPmWdmxu+cPtb0rLHh3PqzxBzCwAy5t0yV" +
+    "V2f6B1+JZJuSCtetrVpTW1VTXY3B0BxmSu6TD3fXr75EiDQ9C/EKfS0H5LnrJEffXLk3uuWaHDu/zVthZvqHHEMz5b6ehqLKItNt5AozUppv5C" +
+    "qMqDBS5jKCLXSTwoHM+Gj9yN2x3vL+t8cH7mUcE3JbcS7ye94P/gPve8h880fe1/+x92W/5L00ufelZubmsdyQE+9yLR5PYbqqpWKU5JWlIUIe" +
+    "polA2DdXhPxZ7naITFk8+D4xkspByHuMg9aanm+tYV13+Zl1JQ4h5RFq6KhLIqpu5DSYXYnrekIabVOYhkbde4c1IU26TKuxKkbVJBO0mJpMWa" +
+    "mYK75mdMQblXaqRjBJ/KC1tUfRX5zSLKNONyttQxSGOpKq5DQ0a5NiKBN2SDnN2imhyUjUsWUf14MsdulGiwr5pm7o1DHnAjK/xhmmzZubtrP7" +
+    "xELCpxFioz0jkHdTSGpby+E1dbUO14ImC8Q6zNooUDLTfEOCrahvvdiiFoTY82M/omf4ZCQtkGmxD2+fLRv88ukTU/UnFD3B3WAEdcN6LrZrQU" +
+    "xhcgm2YPd7+NgMUATOhHM6/uyYxPVDJLsn/2Rt8S/Ps9ddAV/D3B+R++quGQbmHXWGESwEs4GPMw/Mcch/Oo7THo7z9RaAcrAPsPgdB5fBfTAC" +
+    "3sNNL1gMcFyEBrAf4D4QToEr4DF4CT5ia3gu4hKAoyHi8HieTpHHYrbKy2NB4FHMK1PfH1PkcYGdx/L385jdYYOT5rEe72h3zvTtQAfN5fEYz2" +
+    "O/ruUZ/ds53MNz+IErh29oiVploi1MSH4zk92WFYBcYQHf26mk2OXkiyY1hev7HHbqIjq1EsmTTqcroFKAekEoYA2ykAr+QvQUBk40vyPTIAnM" +
+    "qpdrB8MxJRsymvfQ3CldzT2rdaSJndI2/CqyZHZMC7n83JUy7H9LgG/1f8WdklsBS5su0Atug2HwmocH+xVWgg1gF0DMhW5wETwCo4Cl7meEcD" +
+    "6oBCGwG8qL9NYEZVaScVW1Y2zd3iV6Syu7iO0R/qSsurSDGuyMLLyudybJ7J3DeCFE8UKoqWMvhK/QTx6glQoAAA==", "base64"));
+  const { mediaInfo, mediaSegment } = await import("../server/media.ts");
+  const { downloadInfo } = await importServer("media-bframes");
+  const path = join(tempRoot(), "bframes.mov");
+  writeFileSync(path, data);
+  const source = { path, fileVersion: (await downloadInfo({ path })).fileVersion };
+  const info = await mediaInfo(source);
+  assert.deepEqual(info?.starts, [0, 2, 4]);
+  const payloads = await Promise.all([1, 2, 3].map(async index => {
+    const part = Buffer.from(await mediaSegment({ ...source, index, offset: 0 }));
+    return part.subarray(part.indexOf("mdat") + 4);
+  }));
+  const original = data.subarray(data.indexOf("mdat") + 4, data.indexOf("moov") - 4);
+  assert.equal(Buffer.concat(payloads).length, original.length);
+  assert.deepEqual(Buffer.concat(payloads), original);
+  const init = Buffer.from(await mediaSegment({ ...source, index: 0, offset: 0 }));
+  const audio = init.indexOf("mp4a") - 4;
+  assert.ok(audio > 0);
+  assert.equal(init.readUInt16BE(audio + 16), 0, "use the ISO sample entry for QuickTime audio");
+  assert.equal(init.indexOf("esds"), audio + 40);
+  const esds = data.indexOf("esds") - 4;
+  assert.ok(init.includes(data.subarray(esds, esds + data.readUInt32BE(esds))));
+});
+
+test("MOV streams advertise the HEVC profile, compatibility bits, tier and constraints to the device", async () => {
+  const { mediaInfo } = await import("../server/media.ts");
+  const { downloadInfo } = await importServer("media-hevc");
+  // Only test the sample description here. The samples themselves are never read.
+  for (const [type, header, codec] of [
+    ["hvc1", "0101600000009000000000003c", "hvc1.1.6.L60.90"],
+    ["hev1", "01628000000190010000000078", "hev1.A2.80000001.H120.90.01"],
+    ["hvc1", "0201600000009000000000003c", null],
+  ] as const) {
+    const data = Buffer.from(movie);
+    data.write(type, data.indexOf("avc1", data.indexOf("stsd")));
+    const config = data.indexOf("avcC");
+    data.write("hvcC", config);
+    data.write(header, config + 4, "hex");
+    const path = join(tempRoot(), type + ".mov");
+    writeFileSync(path, data);
+    const info = await mediaInfo({ path, fileVersion: (await downloadInfo({ path })).fileVersion });
+    assert.equal(info?.codec ?? null, codec && `video/mp4; codecs="${codec}"`);
+  }
+});
+
+test("malformed container tables and unsupported files fall back without reading sample data", async () => {
+  const { mediaInfo } = await import("../server/media.ts");
+  const { downloadInfo } = await importServer("media-tables");
+  const root = tempRoot();
+  for (const [i, offset] of [0, movie.indexOf("stsz") + 12, movie.indexOf("stco") + 12,
+    movie.indexOf("stss") + 12, movie.indexOf("stsc") + 16, movie.indexOf("stts") + 12].entries()) {
+    const data = Buffer.from(movie);
+    data.writeUInt32BE(0xffffffff, offset);
+    const path = join(root, "bad" + i + ".mp4");
+    writeFileSync(path, data);
+    const source = { path, fileVersion: (await downloadInfo({ path })).fileVersion };
+    assert.equal(await mediaInfo(source), null, String(offset));
+  }
+  await assert.rejects(mediaInfo({ path: "relative.mp4", fileVersion: "v1" }), /absolute/);
 });
 
 test("local image previews return a complete typed data payload", async () => {

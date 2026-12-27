@@ -459,16 +459,21 @@ test("file tabs are owned by one context and use the host's real tab close contr
   const entrySource = String(readFileSync(path.resolve("client/plugin-entry.tsx")));
   const panelSource = String(readFileSync(path.resolve("client/panel.tsx")));
   assert.match(entrySource, /addAgentPanel\([\s\S]*params: fileParams, identity: fileIdentity/);
+  assert.match(entrySource, /addFilePanel\(\{[^}]*extensions: \["pdf"\][\s\S]*Component: PdfPanel/);
   assert.doesNotMatch(entrySource, /MAX_FILE_TABS|client\.openPanel|client\.addWorkspacePanel/);
   assert.match(panelSource, /<PanelFilePreview key=\{revision\}/);
   assert.ok(!panelSource.includes("Close the file preview"));
   assert.ok(!panelSource.includes("✕ Close"));
 });
 
-test("download actions are hidden outside the web platform", () => {
+test("downloads require a device destination and never open files on the host as a fallback", () => {
   const panelSource = String(readFileSync(path.resolve("client/panel.tsx")));
-  assert.match(webSource, /Platform\.OS === "web" && typeof .*showSaveFilePicker/);
-  assert.match(panelSource, /supported: canDownload/);
+  assert.match(webSource, /Platform\.OS === "ios" && typeof ActionSheetIOS/);
+  assert.match(webSource, /typeof web.showSaveFilePicker === "function"/);
+  assert.match(webSource, /URL\.revokeObjectURL/);
+  assert.doesNotMatch(webSource, /openLocalFileRpc/);
+  assert.match(panelSource, /<FileToolbar/);
+  assert.match(String(readFileSync(path.resolve("client/file-toolbar.tsx"))), /supported: canDownload/);
   assert.match(panelSource, /<Modal\.Content[\s\S]{0,160}<PanelFilePreview/);
 });
 

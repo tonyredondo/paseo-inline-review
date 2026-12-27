@@ -38,9 +38,10 @@ import { insertReview } from "./review-actions";
 import { targetLabel, useReviewTranslation } from "./translations";
 import { FileCodeBlock, MarkdownText } from "./markdown";
 import { HtmlPreview } from "./html-preview";
+import { MediaPlayer } from "./media-player";
 import { FullImage } from "./image-gallery";
-import { formatFileSize } from "./file-download";
-import { useDownload } from "./use-download";
+import { FileToolbar } from "./file-toolbar";
+import { PdfPanel } from "./pdf-panel";
 import { hasTouchInput } from "./web";
 
 type FileProps = Pick<PluginAgentPanelProps, "theme" | "layout" | "workspaceId"> & { agentId: string };
@@ -67,7 +68,7 @@ export function FileRequest({ target, workspaceId, agentId, theme, layout, close
   const [fallback, setFallback] = useState(!workspaceId);
   const t = useReviewTranslation();
   if (workspaceId && !fallback) {
-    return <OpenFile {...{ target, workspaceId, agentId }} onResult={opened => {
+    return <OpenFile {...{ target, workspaceId, agentId }} touchTablet={!layout.compact && hasTouchInput(layout)} onResult={opened => {
       if (opened) close();
       else setFallback(true);
     }} />;
@@ -75,28 +76,41 @@ export function FileRequest({ target, workspaceId, agentId, theme, layout, close
   return (
     <Modal title={t("preview")} open onOpenChange={open => { if (!open) close(); }}>
       <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1 }}>
-        <PanelFilePreview workspaceId={workspaceId ?? ""} agentId={agentId}
+        <PanelFilePreview key={target.path} workspaceId={workspaceId ?? ""} agentId={agentId}
           target={{ ...target, requestId: 0 }} theme={theme} layout={layout} />
       </Modal.Content>
     </Modal>
   );
 }
 
-function OpenFile({ target, workspaceId, agentId, onResult }: {
+function OpenFile({ target, workspaceId, agentId, touchTablet, onResult }: {
   target: LocalFileTarget;
   workspaceId: string;
   agentId: string;
+  touchTablet: boolean;
   onResult(opened: boolean): void;
 }) {
   const layout = useWorkspaceLayout(workspaceId);
   const directory = useWorkspace(workspaceId, workspace => workspace.directory);
   const settings = useSettings(preferences);
+  const readFile = useRpc(openLocalFileRpc);
   const handled = useRef<LocalFileTarget | null>(null);
   useEffect(() => {
     if (handled.current === target || settings.status === "loading") return;
-    handled.current = target;
-    onResult(openFileTab(layout, agentId, target, directory, settings.status === "ready" && settings.values.nativeFiles));
-  }, [agentId, directory, layout, target, settings, onResult]);
+    let active = true;
+    function open(path?: string) {
+      if (!active) return;
+      handled.current = target;
+      onResult(openFileTab(layout, agentId, path ? { ...target, path } : target, directory,
+        settings.status === "ready" && settings.values.nativeFiles, touchTablet));
+    }
+    // A native file tab can't expand ~. Only the originating daemon knows this home.
+    if (!target.image && /^~[\\/].*\.pdf$/i.test(target.path)) {
+      void readFile({ path: target.path, mode: "read", imageMetadataOnly: true, previewMetadata: true })
+        .then(result => open(result.resolvedPath), () => open());
+    } else open();
+    return () => { active = false; };
+  }, [agentId, directory, layout, target, settings, onResult, readFile, touchTablet]);
   return null;
 }
 
@@ -106,16 +120,17 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
   const t = useReviewTranslation();
   const [attempt, setAttempt] = useState(0);
   const [linked, setLinked] = useState<LocalFileTarget | null>(null);
+  const [resolvedPath, setResolvedPath] = useState<string>();
   const openFile = useRpc(openLocalFileRpc);
-  const toast = useToast();
-  const { progress: downloadProgress, download, supported: canDownload } = useDownload(layout.compact);
   const [textView, setTextView] = useState<"source" | "preview">("source");
   const [state, setState] = useState<
     | { kind: "loading" }
     | { kind: "error"; message?: string }
-    | { kind: "binary"; size?: number }
-    | { kind: "text"; content: string; truncated: boolean }
-    | { kind: "image" }
+    | { kind: "binary"; size?: number; type?: string }
+    | { kind: "pdf"; path: string; size: number; fileVersion: string }
+    | { kind: "media"; size: number; type: string; fileVersion: string; attempt: number }
+    | { kind: "text"; size?: number; content: string; truncated: boolean }
+    | { kind: "image"; type: string; size?: number }
   >({ kind: "loading" });
   const canPreviewMarkdown = state.kind === "text" && isMarkdownPath(target.path);
   const canPreviewHtml = state.kind === "text" && !state.truncated && /\.html?$/i.test(target.path);
@@ -138,15 +153,23 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
       lineEnd: target.lineEnd,
       mode: "read",
       imageMetadataOnly: true,
+      previewMetadata: true,
     })
       .then((result) => {
         if (cancelled) return;
+        setResolvedPath(result.resolvedPath);
         if (result.ok && result.mimeType) {
-          setState({ kind: "image" });
+          setState({ kind: "image", type: result.mimeType, size: result.size });
+        } else if (result.ok && result.previewType === "application/pdf" && result.fileVersion && result.size !== undefined) {
+          setState({ kind: "pdf", path: result.resolvedPath ?? target.path, size: result.size, fileVersion: result.fileVersion });
+        } else if (result.ok && result.previewType && /^(audio|video)\//.test(result.previewType) &&
+          result.fileVersion && result.size !== undefined) {
+          // A fast retry can skip rendering "loading". Remount only when its new metadata arrives.
+          setState({ kind: "media", type: result.previewType, size: result.size, fileVersion: result.fileVersion, attempt });
         } else if (result.ok && result.binary) {
-          setState({ kind: "binary", size: result.size });
+          setState({ kind: "binary", type: result.previewType, size: result.size });
         } else if (result.ok) {
-          setState({ kind: "text", content: result.content ?? "", truncated: result.truncated ?? false });
+          setState({ kind: "text", size: result.size, content: result.content ?? "", truncated: result.truncated ?? false });
         } else {
           setState({ kind: "error", message: result.error });
         }
@@ -162,15 +185,6 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
   const styles = useMemo(
     () => ({
       root: { flex: 1, padding: layout.compact ? 12 : 20, gap: 8, backgroundColor: theme.colors.surface0 } as const,
-      header: layout.compact ? { gap: 2 } : { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 } as const,
-      path: {
-        color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12,
-        ...(!layout.compact && { flexGrow: 1, flexShrink: 1, flexBasis: 180 }),
-      },
-      actions: {
-        flexDirection: "row", alignItems: "center", gap: 12, flexShrink: 1,
-        justifyContent: layout.compact ? "space-between" : "flex-start",
-      } as const,
       action: { minHeight: layout.compact ? 44 : 28, justifyContent: "center" } as const,
       link: { color: readableInk(theme.colors.accent, theme.colors.surface0), fontSize: theme.fontSize?.base ?? 14 } as const,
       muted: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.base ?? 14 } as const,
@@ -178,77 +192,42 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
       body: { flex: 1 } as const,
       binaryBox: { gap: 8, paddingVertical: 24, alignItems: "center" } as const,
       markdownBody: { paddingHorizontal: 8, paddingTop: 4, paddingBottom: 28 } as const,
-      downloadButton: {
-        backgroundColor: theme.colors.accent,
-        minHeight: layout.compact ? 44 : 32,
-        justifyContent: "center",
-        borderRadius: 8,
-        paddingHorizontal: 14,
-        paddingVertical: 8,
-      } as const,
     }),
     [theme, layout.compact],
   );
 
-  function openLocally(): void {
-    void openFile({ path: target.path, mode: "open" }).then((result) => {
-      if (!result.ok) toast.error(result.error ?? t("openError"));
-    }).catch(() => toast.error(t("openError")));
+  if (state.kind === "pdf") {
+    return <PdfPanel file={state} {...{ theme, layout, workspaceId }} retry={() => setAttempt(n => n + 1)} />;
   }
-
   return (
     <View style={styles.root}>
       {linked && <FileRequest target={linked} {...{ workspaceId, agentId, theme, layout }} close={() => setLinked(null)} />}
-      <View style={styles.header}>
-        <Text style={styles.path} numberOfLines={2}>
-          {`${target.path}${state.kind === "text" && state.truncated ? ` (${t("truncated")})` : ""}`}
-        </Text>
-        <View style={styles.actions}>
-          {canPreviewMarkdown || canPreviewHtml ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={canPreviewHtml
-                ? t(textView === "preview" ? "htmlSource" : "htmlPreview")
-                : t(textView === "preview" ? "markdownSource" : "markdownPreview")}
-              style={styles.action} hitSlop={6}
-              onPress={() => setTextView((current) => current === "source" ? "preview" : "source")}
-            >
-              <Text style={styles.link}>{t(textView === "preview" ? "source" : "rendered")}</Text>
-            </Pressable>
-          ) : null}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("openFile")}
-            style={{ ...styles.action, flexShrink: 1 }} hitSlop={6}
-            onPress={openLocally}
-          >
-            <Text style={{ ...styles.link, textAlign: "center" }}>{t("openOnHost")}</Text>
-          </Pressable>
-          {canDownload && state.kind !== "binary" ? (
-            downloadProgress === null ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("downloadFile")}
-                style={styles.action} hitSlop={6}
-                onPress={() => download(target.path)}
-              >
-                <Text style={styles.link}>{t("download")}</Text>
-              </Pressable>
-            ) : (
-              <Text style={styles.muted}>{`${Math.round(downloadProgress * 100)}%`}</Text>
-            )
-          ) : null}
-        </View>
-      </View>
+      <FileToolbar path={resolvedPath ?? target.path} theme={theme} layout={layout} workspaceId={workspaceId}
+        unavailable={state.kind === "error" || state.kind === "loading"}
+        type={"type" in state ? state.type : undefined} size={"size" in state ? state.size : undefined}
+        truncated={state.kind === "text" && state.truncated}
+        toggle={canPreviewMarkdown || canPreviewHtml ? {
+          preview: textView === "preview",
+          label: canPreviewHtml
+            ? t(textView === "preview" ? "htmlSource" : "htmlPreview")
+            : t(textView === "preview" ? "markdownSource" : "markdownPreview"),
+          press: () => setTextView(current => current === "source" ? "preview" : "source"),
+        } : undefined} />
       {state.kind === "loading" ? (
         <Text style={styles.muted}>{t("loading")}</Text>
       ) : state.kind === "error" ? (
         <View style={{ gap: 12 }}>
-          <Text accessibilityRole="alert" style={styles.error}>{state.message ?? t("readError")}</Text>
+          <Text accessibilityRole="alert" style={styles.error}>
+            {state.message?.startsWith("ENOENT") ? t("fileMissing") :
+              /^(?:EPERM|EACCES)/.test(state.message ?? "") ? t("fileDenied") : state.message ?? t("readError")}
+          </Text>
           <Pressable accessibilityRole="button" style={styles.action} hitSlop={6} onPress={() => setAttempt(n => n + 1)}>
             <Text style={styles.link}>{t("retry")}</Text>
           </Pressable>
         </View>
+      ) : state.kind === "media" ? (
+        <MediaPlayer key={`${state.fileVersion}:${state.attempt}`} path={target.path} type={state.type} size={state.size}
+          fileVersion={state.fileVersion} theme={theme} retry={() => setAttempt(n => n + 1)} />
       ) : state.kind === "image" ? (
         <View key={target.requestId} style={[styles.body, { padding: 4 }]}>
           <FullImage
@@ -261,23 +240,7 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
         </View>
       ) : state.kind === "binary" ? (
         <View style={styles.binaryBox}>
-          <Text style={styles.muted}>
-            {t("binary") + (state.size !== undefined ? ` · ${formatFileSize(state.size)}` : "")}
-          </Text>
-          {canDownload ? (
-            downloadProgress === null ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("downloadFile")}
-                onPress={() => download(target.path)}
-                style={styles.downloadButton}
-              >
-                <Text style={{ color: readableInk(theme.colors.accentForeground, theme.colors.accent), fontSize: theme.fontSize?.base ?? 14 }}>{t("download")}</Text>
-              </Pressable>
-            ) : (
-              <Text style={styles.muted}>{`${t("downloading")} ${Math.round(downloadProgress * 100)}%`}</Text>
-            )
-          ) : null}
+          <Text style={{ ...styles.muted, textAlign: "center" }}>{t("binary")}</Text>
         </View>
       ) : textView === "preview" && canPreviewHtml ? (
         <HtmlPreview html={state.content} theme={theme} />

@@ -10,6 +10,21 @@ import type { ProgressiveDownload } from "./web.ts";
 
 type OpenDestination = (fileName: string) => Promise<ProgressiveDownload>;
 
+export class DownloadCancelledError extends Error {
+  constructor() {
+    super("Download cancelled");
+    this.name = "DownloadCancelledError";
+  }
+}
+
+export class DownloadLimitError extends Error {
+  readonly limit: number;
+  constructor(limit: number) {
+    super("File exceeds the device transfer limit");
+    this.limit = limit;
+  }
+}
+
 const openDefaultDestination: OpenDestination = async fileName => {
   const { openProgressiveDownload } = await import("./web.ts");
   return openProgressiveDownload(fileName);
@@ -20,6 +35,7 @@ export async function downloadLocalFileProgressively({
   info,
   readChunk,
   onProgress,
+  cancelled,
   chunkBytes = DESKTOP_FILE_TRANSFER_CHUNK_BYTES,
   openDestination = openDefaultDestination,
 }: {
@@ -27,6 +43,7 @@ export async function downloadLocalFileProgressively({
   info(input: RpcInput<typeof downloadInfoRpc>): Promise<RpcOutput<typeof downloadInfoRpc>>;
   readChunk(input: RpcInput<typeof downloadChunkRpc>): Promise<Uint8Array>;
   onProgress?(progress: number | null): void;
+  cancelled?(): boolean;
   chunkBytes?: number;
   openDestination?: OpenDestination;
 }): Promise<number> {
@@ -35,15 +52,25 @@ export async function downloadLocalFileProgressively({
   }
   // Ask for a destination during the user gesture, before requesting any data.
   const destination = await openDestination(path.split(/[\\/]/).pop() || "download");
+  function checkActive() {
+    if (cancelled?.()) throw new DownloadCancelledError();
+  }
   try {
+    checkActive();
     const { size, fileVersion } = await info({ path });
+    checkActive();
     if (!Number.isSafeInteger(size) || size < 0 || !fileVersion) throw new Error("Invalid download metadata");
     if (size > MAX_DOWNLOAD_BYTES) throw new Error("File exceeds the download cap");
+    if (destination.maxBytes !== undefined && size > destination.maxBytes) {
+      throw new DownloadLimitError(destination.maxBytes);
+    }
     for (let offset = 0; offset < size;) {
       const length = Math.min(chunkBytes, size - offset);
       const bytes = await readChunk({ path, fileVersion, offset, length });
+      checkActive();
       if (bytes.byteLength !== length) throw new Error("Unexpected download chunk size");
       await destination.write(bytes);
+      checkActive();
       offset += length;
       onProgress?.(offset / size);
     }

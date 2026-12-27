@@ -120,16 +120,37 @@ stay in the editor while you wait.
   run in the frame. The plugin grants no external network origins.
   The plugin file viewer also offers **Preview HTML** for complete
   `.html` and `.htm` files. **Show HTML source** returns to the code.
-- Follow a workspace link to open the file at the referenced lines. The
-  plugin keeps a separate preview for images, archives and files outside the
-  workspace. It supports Markdown previews, syntax highlighting and image
-  zoom. Opening another line in the same file reuses its tab.
-- Browsers with a file save picker can download local originals up to 1 GiB.
-  Transfers use binary chunks with progress and stop if the file changes.
-  Viewer transfers are capped at 3 MiB on compact layouts and 5 MiB on
-  desktop. macOS daemons can generate smaller previews without changing
-  the original. On hosts without thumbnail support, you can still open
-  recovered attachments within the viewer limit.
+- Follow a workspace link to open the file at the referenced lines. Opening
+  another line in the same file reuses its tab. The plugin viewer handles
+  images, media, downloads and paths outside the workspace. It also supports
+  Markdown previews and syntax highlighting. Open **…** to copy the full
+  path or open the file on the agent’s computer. On touch tablets, PDFs,
+  video and audio open in the current pane so you can use its full width.
+- Open a `.pdf` link to read the document in Paseo. The viewer uses a local
+  copy of up to 32 MiB on iOS and compact screens or 64 MiB on larger web
+  and desktop screens. **Download** saves that copy without fetching it
+  twice. The web viewer also recognizes PDFs by their contents when a
+  link opens in the plugin preview. On Android, use the file tab’s menu
+  to download the PDF.
+- Play video and audio on the device you’re using. Compatible MP4, MOV
+  and M4A files stream over the existing Paseo connection. You can seek
+  without downloading the whole file. Playback depends on your device’s
+  support for H.264, HEVC and AAC. Other media, including MP3, WAV and
+  WebM, can play after loading up to 24 MiB into memory. Switching away
+  from a playing panel on the web pauses it. Press play to resume.
+- Choose **Download** to save the original, even if a preview is unavailable.
+  On iPhone and iPad, choose **Save to Files** in the share sheet for files
+  up to 32 MiB. Browsers can save up to 1 GiB with a file picker or 64 MiB
+  without one. Direct transfers stop if the source changes while reading.
+  For larger files and on Android, use **Download** in Paseo’s file tab.
+  Open the file menu on a phone, press and hold the tab in the tablet app
+  or right-click it on desktop. In a touch browser, narrow the window
+  and open **…** beside the file in the tab list. Paseo’s transfer limits
+  apply.
+- Image previews support zoom and use up to 3 MiB on compact layouts or
+  5 MiB on desktop. macOS daemons can generate smaller previews without
+  changing the original. On hosts without thumbnail support, you can still
+  open recovered attachments within the viewer limit.
 - On the web and desktop, select **View gallery** next to a message with
   two or more attached images to browse them together. You can still open
   individual attachments in Paseo’s viewer.

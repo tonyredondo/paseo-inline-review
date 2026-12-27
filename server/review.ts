@@ -22,7 +22,8 @@ import {
   type CommentChange,
   type ReviewComment,
 } from "../shared/review.ts";
-import { imageMimeType, imagePreviewService, readImageMimeType, versionOf as fileVersion } from "./image-preview.ts";
+import { imageMimeType, imagePreviewService, readFileHeader, versionOf as fileVersion } from "./image-preview.ts";
+import { mediaType } from "./media-type.ts";
 import { appendExpired, clearExpiredCache, readExpired } from "./expired-comments.ts";
 
 type StoredAgents = Record<string, ReviewComment[]>;
@@ -433,24 +434,15 @@ const MAX_READ_BYTES = FILE_TRANSFER_CHUNK_BYTES;
  */
 export async function openLocalFile(
   input: RpcInput<typeof openLocalFileRpc>,
-): Promise<{
-  ok: boolean;
-  error?: string;
-  content?: string;
-  truncated?: boolean;
-  size?: number;
-  binary?: boolean;
-  base64?: string;
-  mimeType?: string;
-  fileVersion?: string;
-  unchanged?: boolean;
-}> {
+): Promise<RpcOutput<typeof openLocalFileRpc>> {
   const absolutePath = expandHome(input.path);
   if (!absolutePath) {
     return { ok: false, error: "path could not be resolved to an absolute location" };
   }
   if (input.mode === "read") {
-    return readLocalFile(absolutePath, input.imageMetadataOnly);
+    const result = await readLocalFile(absolutePath, input.imageMetadataOnly, input.previewMetadata);
+    return result.ok && input.previewMetadata && input.path !== absolutePath
+      ? { ...result, resolvedPath: absolutePath } : result;
   }
   if (input.mode === "image") {
     return readLocalImage(absolutePath, input.optimizeImage, input.imageMaxBytes, input.fileVersion);
@@ -549,29 +541,26 @@ async function readLocalImage(absolutePath: string, optimizeImage = false, image
   }
 }
 
-async function readLocalFile(absolutePath: string, imageMetadataOnly = false): Promise<{
-  ok: boolean;
-  error?: string;
-  content?: string;
-  truncated?: boolean;
-  size?: number;
-  binary?: boolean;
-  base64?: string;
-  mimeType?: string;
-}> {
+async function readLocalFile(
+  absolutePath: string, imageMetadataOnly = false, previewMetadata = false,
+): Promise<RpcOutput<typeof openLocalFileRpc>> {
   let handle: Awaited<ReturnType<typeof open>> | null = null;
   try {
     handle = await open(absolutePath, "r");
     const stats = await handle.stat();
     if (!stats.isFile()) return { ok: false, error: "Path is not a regular file" };
     const size = stats.size;
-    if (imageMetadataOnly) {
-      const mimeType = await readImageMimeType(handle);
-      if (mimeType) {
+    if (imageMetadataOnly || previewMetadata) {
+      const header = await readFileHeader(handle);
+      const mimeType = imageMimeType(header);
+      const previewType = previewMetadata && !mimeType ? mediaType(header, absolutePath) : undefined;
+      if ((imageMetadataOnly && mimeType) || previewType) {
         if (fileVersion(await handle.stat()) !== fileVersion(stats)) {
           return { ok: false, error: "The file changed while it was being read" };
         }
-        return { ok: true, mimeType, size };
+        return previewType
+          ? { ok: true, previewType, binary: true, size, fileVersion: fileVersion(stats) }
+          : { ok: true, mimeType: mimeType!, size };
       }
     }
     const buffer = Buffer.alloc(Math.min(size, MAX_READ_BYTES));
@@ -618,7 +607,7 @@ async function readLocalFile(absolutePath: string, imageMetadataOnly = false): P
   }
 }
 
-async function openDownload(filePath: string) {
+export async function openDownload(filePath: string) {
   const resolved = expandHome(filePath);
   if (!resolved) throw new Error("The file path must be absolute.");
   return open(resolved, "r");

@@ -432,6 +432,8 @@ export const openLocalFileRpc = defineRpc({
     mode: z.enum(["open", "read", "image"]),
     /** Mode read: detect an image without transferring it; the viewer loads a bounded preview. */
     imageMetadataOnly: z.boolean().optional(),
+    /** Identify playable files without sending the first few MiB as text. */
+    previewMetadata: z.boolean().optional(),
     /** For mode image, derive a detailed preview when the original exceeds imageMaxBytes. */
     optimizeImage: z.boolean().optional(),
     /** Maximum image file bytes before Base64; defaults to 5 MiB independently of download chunks. */
@@ -447,11 +449,15 @@ export const openLocalFileRpc = defineRpc({
     size: z.number().optional(),
     /** True when the file looks binary: no text content is served. */
     binary: z.boolean().optional(),
+    /** Keep this distinct from mimeType, which older viewers interpret as an image. */
+    previewType: z.string().optional(),
+    /** Expanded home path for Paseo's native file tab on this same host. */
+    resolvedPath: z.string().optional(),
     /** Base64 for the complete image preview data URI. */
     base64: z.string().optional(),
     /** Validated image media type for mode "image". */
     mimeType: z.string().optional(),
-    /** Stable source-file identity for image previews. */
+    /** Stable source-file identity for previews. */
     fileVersion: z.string().optional(),
     /** Mode image: the client's cached version still matches; no payload is sent. */
     unchanged: z.boolean().optional(),

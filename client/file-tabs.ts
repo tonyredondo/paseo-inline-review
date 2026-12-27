@@ -1,6 +1,6 @@
 import type { PluginWorkspaceLayout } from "@getpaseo/plugin/client";
 import { z } from "zod";
-import { needsFilePreview, type LocalFileTarget } from "../shared/markdown-parse.ts";
+import { isMediaPath, needsFilePreview, type LocalFileTarget } from "../shared/markdown-parse.ts";
 
 export const fileParams = z.object({
   path: z.string().min(1),
@@ -25,13 +25,19 @@ export function openFileTab(
   target: LocalFileTarget,
   workspaceRoot: string | null,
   nativeFiles: boolean,
+  touchTablet = false,
 ): boolean {
   const { path, lineStart, lineEnd } = target;
   const params = { path, lineStart, lineEnd: lineStart && lineEnd && lineEnd >= lineStart ? lineEnd : undefined };
-  const options = { placement: { type: "beside" } } as const;
-  if (nativeFiles && !target.image && !needsFilePreview(path) && isWorkspaceFile(path, workspaceRoot)) {
+  // Only Paseo's file panel can materialize a device-local document URL on iOS.
+  // A line selection asks the host for source, which a PDF doesn't have.
+  const pdf = !target.image && /\.pdf$/i.test(path) && /^(?:\/|[A-Za-z]:[\\/])/.test(path);
+  // A second pane beside the chat can leave only 220px for a whole page or a video.
+  const focused = touchTablet && (pdf || isMediaPath(path));
+  const options = { placement: { type: focused ? "focused" : "beside" } } as const;
+  if (pdf || (nativeFiles && !target.image && !needsFilePreview(path) && isWorkspaceFile(path, workspaceRoot))) {
     try {
-      layout.open({ panelId: "paseo/file", params }, options);
+      layout.open({ panelId: "paseo/file", params: pdf ? { path } : params }, options);
       return true;
     } catch {
       // A host can reject a path or placement. The review viewer also handles remote files.

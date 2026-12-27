@@ -31,18 +31,19 @@ const hostModules: Record<string, string> = {
     export const Text = "Text", View = "View", Pressable = "Pressable", ScrollView = "ScrollView", Modal = "Modal", SafeAreaView = "SafeAreaView", ActivityIndicator = "ActivityIndicator";
     export const PanResponder = { create: callbacks => ({ panHandlers: callbacks }) };
     export const Platform = __hooks.platform;
+    export const ActionSheetIOS = { showShareActionSheetWithOptions: (...args) => __hooks.share(...args) };
     export const Dimensions = { get: () => ({ height: 844 }) };
     export const StyleSheet = { hairlineWidth: 1, create: value => value };
     export const Linking = { openURL: () => {} };
   `,
   "@getpaseo/plugin": "export const defineRpc = v=>v, defineSettings=v=>v, defineSubscription=v=>v;",
-  "@getpaseo/plugin/client": "export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null, useTabState=()=>[], defineTranslations=v=>v, useTranslation=({resources})=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources[__hooks.locale][key]??resources[__hooks.locale][key+(args.count===1?'_one':'_other')])}); export const useRpc = contract => __hooks.rpc(contract.name), usePaseo = () => __hooks.paseo, useAgent=()=>null, useSettings=()=>({status:\"ready\",values:{}});",
-  "@getpaseo/plugin/client/ui": "export const ScrollView='ScrollView', Loading='Loading', SettingsRow='SettingsRow', SettingsSection='SettingsSection', SettingsSwitch='SettingsSwitch', Shortcut='Shortcut', Markdown='Markdown'; export const copyText = () => {}; export const Modal='Modal', HtmlFrame='HtmlFrame', Icon = 'Icon', TextInput = 'TextInput', useToast = () => __hooks.toast; export const FlatList = props => props.data.slice(0, props.initialNumToRender).map((item, index) => props.renderItem({ item, index }));",
+  "@getpaseo/plugin/client": "export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=(id,select)=>select?select({tabs:__hooks.layoutTabs}):({open:tab=>__hooks.tabs.push([id,tab.panelId,tab.params.path])}), useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null, useTabState=()=>[], defineTranslations=v=>v, useTranslation=({resources})=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources[__hooks.locale][key]??resources[__hooks.locale][key+(args.count===1?'_one':'_other')])}); export const useRpc = contract => __hooks.rpc(contract.name), usePaseo = () => __hooks.paseo, useAgent=()=>null, useSettings=()=>({status:\"ready\",values:{}});",
+  "@getpaseo/plugin/client/ui": "export const ScrollView='ScrollView', Loading='Loading', SettingsRow='SettingsRow', SettingsSection='SettingsSection', SettingsSwitch='SettingsSwitch', Shortcut='Shortcut', Markdown='Markdown'; export const copyText = () => {}; export const Modal='Modal', DocumentFrame='DocumentFrame', HtmlFrame='HtmlFrame', Icon = 'Icon', TextInput = 'TextInput', useToast = () => __hooks.toast; export const FlatList = props => props.data.slice(0, props.initialNumToRender).map((item, index) => props.renderItem({ item, index }));",
 };
 
 const bundle = await build({
   stdin: {
-    contents: 'export { FileCodeBlock, MarkdownText } from "./client/markdown"; export { ImageGallery } from "./client/image-gallery"; export { PanelFilePreview } from "./client/panel"; export { ZoomableImage } from "./client/image-zoom"; export { disposeImagePreviews } from "./client/image-preview-store";',
+    contents: 'export { FileCodeBlock, MarkdownText } from "./client/markdown"; export { ImageGallery } from "./client/image-gallery"; export { PanelFilePreview, OpenFile } from "./client/panel"; export { PdfPanel } from "./client/pdf-panel"; export { ZoomableImage } from "./client/image-zoom"; export { disposeImagePreviews } from "./client/image-preview-store";',
     resolveDir: process.cwd(),
     loader: "tsx",
   },
@@ -56,7 +57,8 @@ const bundle = await build({
     setup(builder) {
       // Exercise the private file-tab renderer without making it public API.
       builder.onLoad({ filter: /client\/panel\.tsx$/ }, args => ({
-        contents: readFileSync(args.path, "utf8").replace("function PanelFilePreview(", "export function PanelFilePreview("), loader: "tsx",
+        contents: readFileSync(args.path, "utf8").replace("function PanelFilePreview(", "export function PanelFilePreview(")
+          .replace("function OpenFile(", "export function OpenFile("), loader: "tsx",
       }));
       builder.onResolve({ filter: /^(react|react-native|@getpaseo\/plugin)(\/.*)?$/ }, (args) => ({
         path: args.path, namespace: "host",
@@ -68,11 +70,15 @@ const bundle = await build({
   }],
 });
 type Component = (props: Record<string, unknown>) => unknown;
-const module = { exports: {} as { MarkdownText: Component; FileCodeBlock: Component; ImageGallery: Component; PanelFilePreview: Component; ZoomableImage: Component; disposeImagePreviews(): void } };
+const module = { exports: {} as { MarkdownText: Component; FileCodeBlock: Component; ImageGallery: Component; PanelFilePreview: Component; OpenFile: Component; PdfPanel: Component; ZoomableImage: Component; disposeImagePreviews(): void } };
 const openedUrls: string[] = [];
 const keys = new Set<(event: Record<string, unknown>) => void>();
 const hooks = {
   paseo: {},
+  tabs: [] as string[][],
+  layoutTabs: [] as { id: string; paneId: string | null }[],
+  navigator: { maxTouchPoints: 0 },
+  share: (_options: { url: string; subject: string; anchor?: number }, _fail: (error: Error) => void, _done: (saved: boolean) => void): void => { throw new Error("Unexpected iOS share sheet"); },
   locale: "en",
   toast: { show: (message: string) => notices.push(message), error: (message: string) => errors.push(message) },
   filePicker: async (_options: { suggestedName: string }): Promise<unknown> => { throw new Error("Unexpected download picker"); },
@@ -85,7 +91,7 @@ const hooks = {
 };
 const notices: string[] = [], errors: string[] = [];
 runInNewContext(`(function(module, exports) {\n${bundle.outputFiles[0].text}\n})(module, exports);`, {
-  module, exports: module.exports, URL, Error, atob,
+  module, exports: module.exports, URL, Blob, Error, atob, btoa, navigator: hooks.navigator,
   setTimeout: (callback: () => void, delay: number) => setTimeout(callback, delay),
   clearTimeout: (timer: ReturnType<typeof setTimeout>) => clearTimeout(timer),
   showSaveFilePicker: (options: { suggestedName: string }) => hooks.filePicker(options),
@@ -758,7 +764,7 @@ test("gallery downloads match file-preview support and require a local target", 
     const fixture = new GalleryFixture(true);
     try {
       fixture.press("Enlarge image");
-      assert.equal(descendants(fixture.tree).some(element => element.props.accessibilityLabel === "Download original image"), OS === "web");
+      assert.equal(descendants(fixture.tree).some(element => element.props.accessibilityLabel === "Download original image"), OS !== "android");
       fixture.props.resolveFile = () => null;
       fixture.render();
       assert.equal(descendants(fixture.tree).some(element => element.props.accessibilityLabel === "Download original image"), false);
@@ -1351,6 +1357,7 @@ test("changing a resolved file target or clearing an open gallery discards its f
 
 class FilePreviewFixture {
   scope = new HookScope();
+  toolbar = new HookScope();
   fullScope?: HookScope;
   tree: unknown;
   fullTree: unknown;
@@ -1364,12 +1371,14 @@ class FilePreviewFixture {
   }
   render(): void {
     this.tree = this.scope.render(module.exports.PanelFilePreview, this.props);
+    const toolbar = descendants(this.tree).find(node => typeof node.type === "function" && node.type.name === "FileToolbar");
+    if (toolbar) this.tree = [this.tree, this.toolbar.render(toolbar.type as Component, toolbar.props)];
     const full = descendants(this.tree).find(element => typeof element.type === "function" && element.type.name === "FullImage");
     if (!full) { this.fullScope?.dispose(); this.fullScope = undefined; }
     this.fullTree = full ? (this.fullScope ??= new HookScope()).render(full.type as Component, full.props) : null;
   }
   async settle(): Promise<void> { await new Promise(resolve => setImmediate(resolve)); this.render(); }
-  dispose(): void { this.scope.dispose(); this.fullScope?.dispose(); module.exports.disposeImagePreviews(); }
+  dispose(): void { this.scope.dispose(); this.toolbar.dispose(); this.fullScope?.dispose(); module.exports.disposeImagePreviews(); }
 }
 
 test("only complete HTML offers a preview and the isolated frame lives only while open", () => {
@@ -1429,15 +1438,82 @@ test("HTML files switch between preview and original source on demand, never exe
   }
 });
 
+test("the viewer offers the inline player and keeps Download reachable on a phone", async () => {
+  for (const [type, extension] of [["video/mp4", "mp4"], ["audio/wav", "wav"]]) {
+    const fixture = new FilePreviewFixture(true, "/demo/a long directory name/clip." + extension);
+    try {
+      assert.equal(fixture.requests[0].input.previewMetadata, true);
+      fixture.requests[0].resolve({ ok: true, binary: true, size: 998316, previewType: type, fileVersion: "v1" });
+      await fixture.settle();
+      const elements = descendants(fixture.tree);
+      const player = elements.find(node => typeof node.type === "function" && node.type.name === "MediaPlayer");
+      assert.ok(player);
+      assert.equal(player.props.type, type);
+      assert.equal(player.props.path, "/demo/a long directory name/clip." + extension);
+      assert.equal(player.props.fileVersion, "v1");
+      assert.equal(elements.filter(node => node.props.accessibilityLabel === "Download the file").length, 1);
+      const actions = () => descendants(fixture.tree).find(node => node.props.accessibilityLabel === "More file actions")!;
+      assert.equal(actions().props["aria-expanded"], false);
+      (actions().props.onPress as () => void)();
+      fixture.render();
+      assert.equal(actions().props["aria-expanded"], true);
+      assert.doesNotMatch(visibleText(fixture.tree), /Binary file|No preview/);
+      assert.equal(fixture.requests.length, 1);
+    } finally { fixture.dispose(); }
+  }
+});
+
+test("a player retry replaces the failed session even when metadata resolves immediately for the same file", async () => {
+  const fixture = new FilePreviewFixture(true, "/demo/movie.mp4");
+  const meta = { ok: true, binary: true, size: 998316, previewType: "video/mp4", fileVersion: "v1" };
+  const player = () => descendants(fixture.tree)
+    .find(node => typeof node.type === "function" && node.type.name === "MediaPlayer")!;
+  try {
+    fixture.requests[0].resolve(meta);
+    await fixture.settle();
+    const first = player();
+    (first.props.retry as () => void)();
+    fixture.render();
+    fixture.requests[1].resolve(meta);
+    await fixture.settle();
+    assert.equal(player().props.fileVersion, first.props.fileVersion);
+    assert.notEqual(player().key, first.key, "React can batch the loading state and the reply");
+  } finally { fixture.dispose(); }
+});
+
+test("the loading indicator never covers a host without an HTML engine", async () => {
+  const fixture = new FilePreviewFixture(true, "/demo/movie.mp4");
+  const scope = new HookScope();
+  try {
+    fixture.requests[0].resolve({ ok: true, binary: true, size: 998316, previewType: "video/mp4", fileVersion: "v1" });
+    await fixture.settle();
+    const player = descendants(fixture.tree)
+      .find(node => typeof node.type === "function" && node.type.name === "MediaPlayer")!;
+    const render = () => scope.render(player.type as Component, player.props);
+    const initial = render();
+    const frame = descendants(initial).find(node => node.type === "HtmlFrame")!;
+    assert.ok(frame);
+    assert.doesNotMatch(visibleText(initial), /Loading preview/);
+    (frame.props.onMessage as (v: unknown) => void)({ op: "ready", streaming: true });
+    assert.match(visibleText(render()), /Loading preview/);
+    assert.equal(fixture.requests.length, 2);
+    (frame.props.onError as () => void)();
+    assert.match(visibleText(render()), /Retry/);
+  } finally { scope.dispose(); fixture.dispose(); }
+});
+
 test("binary and text previews offer exactly one download action on supported devices", async () => {
   for (const OS of ["web", "ios", "android"]) for (const binary of [true, false]) {
     hooks.platform.OS = OS;
     const fixture = new FilePreviewFixture(false, binary ? "/demo/archive.bin" : "/demo/doc.md");
     try {
+      assert.ok(!descendants(fixture.tree).some(node => node.props.accessibilityLabel === "Download the file"),
+        "wait for file size and availability before offering a transfer");
       fixture.requests[0].resolve({ ok: true, binary, size: 12, content: binary ? undefined : "Sample" });
       await fixture.settle();
+      if (binary) assert.match(visibleText(fixture.tree), /No preview available for this file type/);
       const downloads = descendants(fixture.tree).filter(node => node.props.accessibilityLabel === "Download the file");
-      assert.equal(downloads.length, OS === "web" ? 1 : 0, OS + (binary ? " binary" : " text"));
+      assert.equal(downloads.length, OS === "android" ? 0 : 1, OS + (binary ? " binary" : " text"));
     } finally {
       fixture.dispose();
       hooks.platform.OS = "web";
@@ -1445,10 +1521,273 @@ test("binary and text previews offer exactly one download action on supported de
   }
 });
 
-test("compact preview actions stay together below the path with full touch targets", async () => {
+test("iOS shares the exact original using a single local handoff and treats cancellation as neutral", async () => {
+  const previous = hooks.share;
+  hooks.platform.OS = "ios";
+  const fixture = new FilePreviewFixture(true, "/agent/long path/🎥 demo.mp4");
+  const length = COMPACT_FILE_TRANSFER_CHUNK_BYTES + 2;
+  const original = Buffer.alloc(length, 237);
+  const start = [errors.length, notices.length];
+  const calls: Parameters<typeof hooks.share>[] = [];
+  try {
+    hooks.share = (...args) => { calls.push(args); };
+    fixture.requests[0].resolve({ ok: true, binary: true, previewType: "video/mp4", size: length, fileVersion: "v1" });
+    await fixture.settle();
+    const press = () => {
+      const button = descendants(fixture.tree).find(node => node.props.accessibilityLabel === "Download the file");
+      assert.ok(button);
+      assert.match(String(button.props.accessibilityHint), /Save to Files/);
+      (button.props.onPress as (event: unknown) => void)({ nativeEvent: { target: 73 } });
+    };
+    press(); press();
+    await fixture.settle();
+    const active = descendants(fixture.tree).find(node => node.props.accessibilityLabel === "Downloading…")!;
+    assert.equal(active.props["aria-busy"], true);
+    assert.equal(active.props.disabled, true);
+    assert.equal(fixture.requests.length, 2);
+    fixture.requests[1].resolve({ size: length, fileVersion: "v1" });
+    await fixture.settle();
+    for (const index of [2, 3]) {
+      assert.equal(calls.length, 0);
+      const request = fixture.requests[index];
+      assert.equal(request.input.path, "/agent/long path/🎥 demo.mp4");
+      assert.equal(request.input.fileVersion, "v1");
+      const offset = Number(request.input.offset);
+      request.resolve(original.subarray(offset, offset + Number(request.input.length)));
+      await fixture.settle();
+    }
+    assert.equal(calls.length, 1);
+    const [item, , done] = calls[0];
+    assert.equal(item.anchor, 73);
+    assert.equal(item.subject, "🎥 demo.mp4");
+    assert.ok(item.url.startsWith("data:video/mp4;base64,"));
+    assert.deepEqual(Buffer.from(item.url.split(",")[1], "base64"), original);
+    done(false);
+    await fixture.settle();
+    assert.deepEqual([errors.length, notices.length], start);
+    press(); await fixture.settle();
+    fixture.requests[4].resolve({ size: 128 * 1024 * 1024, fileVersion: "v2" });
+    await fixture.settle();
+    assert.equal(fixture.requests.length, 5, "no unbounded transfer to iOS");
+    assert.equal(calls.length, 1);
+    assert.match(errors.at(-1) ?? "", /MB/);
+  } finally { fixture.dispose(); hooks.platform.OS = "web"; hooks.share = previous; }
+});
+
+test("home PDFs resolve on the active host and late replies cannot reopen the previous document", async () => {
+  const scope = new HookScope();
+  const requests: ((result: unknown) => void)[] = [];
+  const rpc = hooks.rpc;
+  const results: boolean[] = [];
+  const props = { agentId: "a", workspaceId: "b", onResult: (opened: boolean) => results.push(opened) };
+  const load = (params: Record<string, unknown>) => {
+    assert.equal(params.mode, "read");
+    return new Promise(resolve => requests.push(resolve));
+  };
+  try {
+    hooks.rpc = () => load;
+    for (const path of ["~/one.pdf", "~/two.PDF"]) {
+      scope.render(module.exports.OpenFile, { ...props, target: { path } });
+    }
+    assert.equal(requests.length, 2);
+    requests[1]({ ok: true, resolvedPath: "/b/two.PDF" });
+    requests[0]({ ok: true, resolvedPath: "/a/one.pdf" });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(results, [true]);
+    assert.deepEqual(Array.from(hooks.tabs.pop()!), ["b", "paseo/file", "/b/two.PDF"]);
+  } finally { scope.dispose(); hooks.rpc = rpc; }
+});
+
+test("only current, bounded device copies reach the PDF frame, even when a file changes during loading", async () => {
+  const scope = new HookScope();
+  const pending: { resolve(url: string): void; reject(error: Error): void }[] = [];
+  let notify: (event: { type: string }) => void = () => assert.fail();
+  let watches = 0;
+  const file = {
+    name: "Report.pdf", path: "/agent/Report.pdf", mimeType: "application/pdf", size: 4000,
+    url: () => new Promise<string>((resolve, reject) => pending.push({ resolve, reject })),
+    watch: (fn: typeof notify) => { notify = fn; watches++; return () => { watches--; }; },
+  };
+  hooks.platform.OS = "ios";
+  const render = () => scope.render(module.exports.PdfPanel, { file, workspaceId: "current", theme, layout: { compact: true } });
+  const ui = () => descendants(render());
+  const toolbar = () => ui().find(el => typeof el.type === "function" && el.type.name === "FileToolbar")!;
+  try {
+    assert.match(visibleText(render()), /Loading preview/);
+    notify({ type: "changed" });
+    pending[1].resolve("file:///cache/new.pdf");
+    pending[0].resolve("file:///cache/old.pdf");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ui().find(el => el.type === "DocumentFrame")?.props.url, "file:///cache/new.pdf");
+    assert.equal(toolbar().props.documentUrl, "file:///cache/new.pdf");
+    assert.ok(!ui().some(el => el.type === "HtmlFrame"));
+    file.size = 33 * 1024 * 1024;
+    notify({ type: "changed" });
+    assert.match(visibleText(render()), /too large/);
+    assert.equal(pending.length, 2);
+    assert.equal(toolbar().props.documentUrl, undefined);
+    file.size = 4500;
+    notify({ type: "changed" });
+    pending[2].reject(new Error("Offline"));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(visibleText(render()), /Could not open this PDF/);
+    const retry = ui().find(el => el.type === "Pressable" && visibleText(el) === "Retry")!;
+    (retry.props.onPress as () => void)();
+    render();
+    pending[3].resolve("https://example.org/not-local");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(!ui().some(el => el.type === "DocumentFrame"));
+    assert.equal(toolbar().props.documentUrl, undefined);
+    notify({ type: "changed" });
+    notify({ type: "deleted" });
+    pending[4].resolve("file:///cache/removed.pdf");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(toolbar().props.unavailable, true);
+    assert.ok(!ui().some(el => el.type === "DocumentFrame"));
+    assert.equal(watches, 1);
+  } finally { scope.dispose(); hooks.platform.OS = "web"; }
+  assert.equal(watches, 0);
+});
+
+test("a PDF without an extension uses the exact linked version and releases only its own browser URL", async () => {
+  const fixture = new FilePreviewFixture(true, "~/attachment");
+  const panel = new HookScope();
+  let url: string | undefined;
+  try {
+    const bytes = Buffer.from("%PDF-1.6\n%%EOF\n");
+    fixture.requests[0].resolve({ ok: true, binary: true, previewType: "application/pdf",
+      size: bytes.length, fileVersion: "v7", resolvedPath: "/host/attachment" });
+    await fixture.settle();
+    const pdf = descendants(fixture.tree).find(el => typeof el.type === "function" && el.type.name === "PdfPanel");
+    assert.ok(pdf);
+    const render = () => panel.render(pdf.type as Component, pdf.props);
+    render();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual({ ...fixture.requests[1].input }, { path: "/host/attachment", offset: 0, length: bytes.length, fileVersion: "v7" });
+    fixture.requests[1].resolve(bytes);
+    await new Promise(resolve => setImmediate(resolve));
+    const body = descendants(render());
+    url = body.find(el => el.type === "DocumentFrame")?.props.url as string;
+    assert.match(url, /^blob:/);
+    assert.equal(body.find(el => typeof el.type === "function" && el.type.name === "FileToolbar")?.props.documentUrl, url);
+    const download = await fetch(url);
+    assert.equal(download.headers.get("content-type"), "application/pdf");
+    assert.deepEqual(Buffer.from(await download.arrayBuffer()), bytes);
+  } finally { panel.dispose(); fixture.dispose(); }
+  await assert.rejects(fetch(url));
+});
+
+test("the iPad share sheet reuses the device PDF without transferring it again or sharing the host path", async () => {
+  const previous = hooks.share;
+  hooks.platform.OS = "ios";
+  const fixture = new FilePreviewFixture(true, "/agent/Documents/report.pdf");
+  const calls: Parameters<typeof hooks.share>[0][] = [];
+  try {
+    hooks.share = (options, _fail, done) => { calls.push(options); done(true); };
+    const url = "file:///device/cache/report.pdf";
+    const toolbar = descendants(fixture.tree).find(node => typeof node.type === "function" && node.type.name === "FileToolbar")!;
+    const tree = fixture.toolbar.render(toolbar.type as Component, {
+      ...toolbar.props, type: "application/pdf", size: 4000, unavailable: false, documentUrl: url, fileTab: "sheet",
+    });
+    assert.doesNotMatch(visibleText(tree), /report\.pdf/, "Paseo already shows the name in the mobile file header");
+    assert.match(visibleText(tree), /PDF · 3.9 KB/);
+    const button = descendants(tree).find(node => node.props.accessibilityLabel === "Download the file");
+    assert.ok(button);
+    (button.props.onPress as (event: unknown) => void)({ nativeEvent: { target: 73 } });
+    await fixture.settle();
+    assert.equal(fixture.requests.length, 1);
+    assert.deepEqual(calls.map(c => ({ ...c })), [{ url, subject: "report.pdf", anchor: 73 }]);
+  } finally { fixture.dispose(); hooks.platform.OS = "web"; hooks.share = previous; }
+});
+
+test("large downloads explain the tab menu for each input and reuse the same workspace", async () => {
+  const path = "/elsewhere/video.mp4";
+  hooks.platform.OS = "ios";
+  const fixture = new FilePreviewFixture(true, path);
+  const handoff = new HookScope();
+  try {
+    fixture.props.workspaceId = "current";
+    fixture.requests[0].resolve({ ok: true, binary: true, size: 96 * 1024 * 1024, previewType: "video/mp4", fileVersion: "v1" });
+    await fixture.settle();
+    const native = descendants(fixture.tree).find(node => typeof node.type === "function" && node.type.name === "PaseoDownload");
+    assert.ok(native);
+    assert.equal(native.props.path, path);
+    assert.equal(native.props.workspaceId, "current");
+    const body = handoff.render(native.type as Component, native.props);
+    const button = descendants(body).find(node => node.props.accessibilityLabel === "Download with Paseo");
+    assert.ok(button);
+    assert.equal(hooks.tabs.length, 0);
+    (button.props.onPress as () => void)();
+    assert.deepEqual(Array.from(hooks.tabs.pop()!), ["current", "paseo/file", path]);
+    assert.match(notices.at(-1) ?? "", /Choose Download/);
+
+    // A toast on top of the desktop tab would obscure its Download menu item.
+    hooks.platform.OS = "web";
+    const toolbar = descendants(fixture.tree).find(node => typeof node.type === "function" && node.type.name === "FileToolbar")!;
+    const render = () => fixture.toolbar.render(toolbar.type as Component, {
+      ...toolbar.props, path: "/report.pdf", type: "application/pdf", fileTab: "tab",
+      size: 2 ** 31, layout: { compact: false, platform: "web" },
+    });
+    const desktop = descendants(render()).find(node => node.type === native.type)!;
+    const buttonTree = handoff.render(desktop.type as Component, desktop.props);
+    const action = descendants(buttonTree).find(node => node.props.accessibilityLabel === "Download with Paseo")!;
+    const count = notices.length;
+    (action.props.onPress as () => void)();
+    assert.equal(notices.length, count);
+    assert.match(visibleText(render()), /Right-click the file tab/);
+    assert.match(String(action.props.accessibilityHint), /Right-click the file tab/);
+    assert.equal(hooks.tabs.length, 0);
+    assert.equal(fixture.requests.length, 1);
+    assert.ok(!descendants(fixture.tree).some(node => node.props.accessibilityLabel === "Download the file"));
+  } finally { fixture.dispose(); handoff.dispose(); hooks.platform.OS = "web"; }
+});
+
+test("compact file tabs keep the filename after resizing, sheets use the host title and tablets explain the right gesture", () => {
+  const panel = new HookScope(), toolbar = new HookScope();
+  const file = {
+    path: "/demo/extenso.pdf", name: "extenso.pdf", mimeType: "application/pdf", size: 2 ** 31,
+    url: () => assert.fail("an oversized file must not be loaded"), watch: () => () => {},
+  };
+  const tab = { id: "pdf", paneId: "main" as string | null };
+  hooks.layoutTabs = [{ id: "other", paneId: null }, tab];
+  hooks.navigator.maxTouchPoints = 5;
+  function show(compact: boolean, platform = "web") {
+    hooks.platform.OS = platform;
+    const view = panel.render(module.exports.PdfPanel, { file, workspaceId: "here", tab, theme, layout: { compact, platform } });
+    const bar = descendants(view).find(n => typeof n.type === "function" && n.type.name === "FileToolbar")!;
+    const content = toolbar.render(bar.type as Component, bar.props);
+    const handoff = descendants(content).find(n => typeof n.type === "function" && n.type.name === "PaseoDownload")!;
+    return { name: visibleText(content), hint: String(handoff.props.hint) };
+  }
+  try {
+    assert.match(show(true).name, /extenso\.pdf/);
+    assert.match(show(true).hint, /tab list/);
+    assert.match(show(false).hint, /narrow the window/);
+    assert.match(show(false, "ios").hint, /Touch and hold/);
+    tab.paneId = null;
+    assert.doesNotMatch(show(true).name, /extenso\.pdf/);
+    assert.match(show(true).hint, /Choose Download/);
+  } finally {
+    panel.dispose(); toolbar.dispose();
+    hooks.platform.OS = "web"; hooks.layoutTabs = []; hooks.navigator.maxTouchPoints = 0;
+  }
+});
+
+test("a missing file has a localized retry and no misleading download", async () => {
+  const fixture = new FilePreviewFixture(true, "/demo/gone.m4a");
+  try {
+    fixture.requests[0].resolve({ ok: false, error: "ENOENT: no such file or directory" });
+    await fixture.settle();
+    assert.match(visibleText(fixture.tree), /file.*not found/i);
+    assert.doesNotMatch(visibleText(fixture.tree), /ENOENT/);
+    assert.ok(!descendants(fixture.tree).some(node => node.props.accessibilityLabel === "Download the file"));
+  } finally { fixture.dispose(); }
+});
+
+test("compact preview prioritizes the device, with the path and host action under More", async () => {
   const fixture = new FilePreviewFixture(true, "/demo/a long directory name/README.md");
   try {
-    fixture.requests[0].resolve({ ok: true, content: "# Project" });
+    fixture.requests[0].resolve({ ok: true, content: "# Project", size: 1300 });
     await fixture.settle();
     const toolbar = descendants(fixture.tree).find(node => node.type === "View" &&
       (node.props.style as { flexDirection?: string })?.flexDirection === "row" &&
@@ -1458,8 +1797,25 @@ test("compact preview actions stay together below the path with full touch targe
     assert.ok(!controls.some(child => child.props.children === "/demo/a long directory name/README.md"));
     const buttons = controls.filter(child => child.type === "Pressable");
     assert.deepEqual(Array.from(buttons, child => child.props.accessibilityLabel),
-      ["Preview rendered Markdown", "Open the file on the agent machine", "Download the file"]);
+      ["Preview rendered Markdown", "Download the file", "More file actions"]);
     for (const button of buttons) assert.ok((button.props.style as { minHeight: number }).minHeight >= 44);
+    assert.match(visibleText(fixture.tree), /README\.md/);
+    assert.match(visibleText(fixture.tree), /1\.3 KB/);
+    assert.doesNotMatch(visibleText(fixture.tree), /a long directory name/);
+    (buttons[2].props.onPress as () => void)();
+    fixture.render();
+    const expanded = descendants(fixture.tree);
+    assert.match(visibleText(fixture.tree), /a long directory name/);
+    assert.ok(expanded.some(node => node.props.accessibilityLabel === "Copy file path"));
+    const host = expanded.find(node => node.props.accessibilityLabel === "Open the file on the agent machine");
+    assert.ok(host);
+    assert.equal(fixture.requests.length, 1);
+    (host.props.onPress as () => void)();
+    assert.equal(fixture.requests[1].input.path, "/demo/a long directory name/README.md");
+    assert.equal(fixture.requests[1].input.mode, "open");
+    fixture.requests[1].resolve({ ok: true });
+    await fixture.settle();
+    assert.doesNotMatch(visibleText(fixture.tree), /a long directory name/);
   } finally { fixture.dispose(); }
 });
 

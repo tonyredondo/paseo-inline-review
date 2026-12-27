@@ -24,6 +24,8 @@ import {
   syncComments,
 } from "./server/review";
 import { imagePreviewService } from "./server/image-preview";
+import { mediaInfoRpc, mediaSegmentRpc } from "./shared/media";
+import { clearMediaIndices, mediaInfo, mediaSegment } from "./server/media";
 import { userImages, userImageService } from "./server/user-images";
 
 export default function contribute(server: PluginServerContext) {
@@ -38,9 +40,12 @@ export default function contribute(server: PluginServerContext) {
     return downloadInfo(input);
   });
   server.handle(downloadChunkRpc, downloadChunk);
+  server.handle(mediaInfoRpc, mediaInfo);
+  server.handle(mediaSegmentRpc, mediaSegment);
   server.handle(localImagePreviewRpc, async input => { await userImageService.preparePath(input.path); return localImagePreview(input); });
   server.handle(openLocalFileRpc, async input => { await userImageService.preparePath(input.path); return openLocalFile(input); });
   return async () => {
+    clearMediaIndices();
     imagePreviewService.dispose();
     await Promise.all([disposeComments(), userImageService.dispose()]);
   };
