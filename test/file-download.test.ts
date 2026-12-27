@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
@@ -6,7 +7,7 @@ import { build } from "esbuild";
 import { downloadLocalFileProgressively } from "../client/file-download.ts";
 import { MAX_DOWNLOAD_BYTES } from "../shared/review.ts";
 import { createPlayback, type PlaybackIO } from "../client/playback.ts";
-import { encodeBytes } from "../client/bytes.ts";
+import { encodeBytes, imageByteSource, textByteSource } from "../client/bytes.ts";
 import { playerDocument } from "../client/player-document.ts";
 
 function fixture(size = 5) {
@@ -42,6 +43,96 @@ test("binary downloads write each exact chunk before requesting the next", async
   assert.deepEqual(events, ["open", "info", "read 0 3", "write", "read 3 2", "write", "close"]);
   assert.deepEqual(writes, ["abc", "de"]);
   assert.deepEqual(progress, [0.6, 1, null]);
+});
+
+test("an open original image can be saved byte for byte without fetching the same chunks again", async () => {
+  for (const size of [1, 2, 3, 5, 37]) {
+    const bytes = Buffer.from(Array.from({ length: size }, (_, i) => (i * 97 + 191) & 255));
+    for (const chunkBytes of [1, 2, 3, 4, 17]) {
+      const { input, events } = fixture(size);
+      const chunks: Buffer[] = [];
+      await downloadLocalFileProgressively({
+        ...input, chunkBytes,
+        original(path, version, currentSize) {
+          assert.equal(path, input.path);
+          assert.equal(version, "v1");
+          return imageByteSource("data:image/png;base64," + bytes.toString("base64"), currentSize);
+        },
+        async openDestination() {
+          return { async write(chunk) { chunks.push(Buffer.from(chunk)); }, async close() {}, async abort() {} };
+        },
+      });
+      assert.deepEqual(Buffer.concat(chunks), bytes);
+      assert.ok(!events.some(event => event.startsWith("read")));
+      assert.equal(chunks.length, Math.ceil(size / chunkBytes));
+    }
+  }
+});
+
+test("older image decoders read bounded slices or defer to the remote source", () => {
+  const uri = "data:image/png;base64,YWJjZGVmZ2hp";
+  const read = runInNewContext("Uint8Array.fromBase64 = undefined; (" + imageByteSource.toString() + ")", {
+    atob(value: string) {
+      assert.equal(value.length, 4);
+      return atob(value);
+    },
+  });
+  assert.equal(Buffer.from(read(uri, 9)(4, 2)).toString(), "ef");
+  assert.equal(read("data:image/png;base64,!!!!", 3)(0, 3), undefined);
+  const unsupported = runInNewContext("Uint8Array.fromBase64 = undefined; (" + imageByteSource.toString() + ")");
+  assert.equal(unsupported(uri, 9), undefined);
+});
+
+test("saving a cached original still checks for replacements and falls back on a size mismatch", async () => {
+  const { input, events, writes } = fixture();
+  let version = "v1";
+  input.info = async () => ({ size: 5, fileVersion: version });
+  input.onProgress = () => { version = "v2"; };
+  await assert.rejects(downloadLocalFileProgressively({
+    ...input, original: (_, __, size) => imageByteSource("data:image/png;base64,YWJjZGU=", size),
+  }), /changed/);
+  assert.deepEqual(writes, ["abc"]);
+  assert.deepEqual(events, ["open", "write", "abort"]);
+  const stale = fixture();
+  await downloadLocalFileProgressively({ ...stale.input, original: (_, __, size) => imageByteSource("data:image/png;base64,YQ==", size) });
+  assert.deepEqual(stale.events, ["open", "info", "read 0 3", "write", "read 3 2", "write", "close"]);
+});
+
+test("text saves keep CRLF, BOM and multibyte characters crossing any chunk boundary", async () => {
+  const host = {}, path = "/data/example.bin";
+  const content = "\ufeffÁ雪📖\r\n".repeat(5);
+  const preview = { host, path, fileVersion: "v1", content };
+  const expected = Buffer.from(content);
+  for (const chunkBytes of [1, 2, 3, 5, 6, 8, 41, 1000]) {
+    const { input, events } = fixture(expected.length);
+    const parts: Buffer[] = [];
+    await downloadLocalFileProgressively({
+      ...input, chunkBytes,
+      original: (path, version) => textByteSource(preview, host, path, version),
+      async openDestination() {
+        return { async write(bytes) { parts.push(Buffer.from(bytes)); }, async close() {}, async abort() {} };
+      },
+    });
+    assert.deepEqual(Buffer.concat(parts), expected);
+    assert.ok(!events.some(event => event.startsWith("read")));
+    assert.equal(parts.length, Math.ceil(expected.length / chunkBytes));
+  }
+  assert.equal(textByteSource(preview, {}, path, "v1"), undefined);
+  assert.equal(textByteSource(preview, host, path, "v2"), undefined);
+  assert.equal(textByteSource(preview, host, path + "2", "v1"), undefined);
+  assert.equal(textByteSource({ ...preview, fileVersion: undefined }, host, path, "v1"), undefined);
+});
+
+test("if a local codec fails mid-save only the remaining blocks come from the daemon", async () => {
+  const { input, events, writes } = fixture();
+  await downloadLocalFileProgressively({
+    ...input, original: () => (offset, length) => {
+      if (offset > 0) throw new TypeError("Unsupported encoder");
+      return Buffer.from("abc").subarray(0, length);
+    },
+  });
+  assert.deepEqual(events, ["open", "info", "info", "write", "read 3 2", "write", "close"]);
+  assert.deepEqual(writes, ["abc", "de"]);
 });
 
 test("a failed source chunk aborts the destination without closing it", async () => {
@@ -241,7 +332,27 @@ test("a decoder error while another part is being fetched never strands the fall
   assert.match(JSON.stringify(messages.at(-1)), /"op":"bytes"/);
 });
 
-test("switching a Paseo tab or host pauses the hidden player without losing its position or resuming automatically", () => {
+// Exercise the script that actually ships, as well as the readable source.
+const bundledPlayer = readFileSync("client/generated-entry.js", "utf8").match(/String\.raw`([^`]*<script>[^`]*)`/)?.[1];
+const scriptTag = /<script>([\s\S]+?)<\/script>/;
+
+test("the built player compacts only its trusted script and preserves the enclosing document", () => {
+  assert.ok(bundledPlayer);
+  assert.equal(bundledPlayer.replace(scriptTag, ""), playerDocument.replace(scriptTag, ""));
+  assert.ok(bundledPlayer.length < playerDocument.length * 0.7);
+});
+
+function testPlayer(name: string, run: (script: string) => void) {
+  for (const [label, html] of [["source", playerDocument], ["prebundle", bundledPlayer]] as const) {
+    test(name + " (" + label + ")", () => {
+      const script = html?.match(scriptTag)?.[1];
+      assert.ok(script);
+      run(script);
+    });
+  }
+}
+
+testPlayer("switching a Paseo tab or host pauses the hidden player without losing its position or resuming automatically", script => {
   for (const type of ["audio/mpeg", "video/mp4"]) {
     let update: ((entries: { isIntersecting: boolean; target: unknown }[]) => void) | undefined;
     let observing = false;
@@ -257,7 +368,7 @@ test("switching a Paseo tab or host pauses the hidden player without losing its 
     const parent = { postMessage() {} };
     const frame = Object.assign(new EventTarget(), { parent, IntersectionObserver: Visibility });
     const document = Object.assign(new EventTarget(), { hidden: false, createElement: () => player, body: { append() {} } });
-    runInNewContext(playerDocument.match(/<script>([\s\S]+?)<\/script>/)![1], {
+    runInNewContext(script, {
       window: frame, document, IntersectionObserver: Visibility,
     });
     frame.dispatchEvent(Object.assign(new Event("message"), { data: { op: "open", type }, source: parent }));
@@ -276,7 +387,7 @@ test("switching a Paseo tab or host pauses the hidden player without losing its 
   }
 });
 
-test("the frame bounds prefetch even with delayed first samples and seeks without filling gaps", () => {
+testPlayer("the frame bounds prefetch even with delayed first samples and seeks without filling gaps", script => {
   const requests: number[] = [];
   const parent = { postMessage(v: { op: string; index: number }) {
     if (v.op === "segment") requests.push(v.index);
@@ -300,7 +411,6 @@ test("the frame bounds prefetch even with delayed first samples and seeks withou
     addSourceBuffer() { return buffer; }
   }
   const document = Object.assign(new EventTarget(), { createElement: () => player, body: { append() {} } });
-  const script = playerDocument.match(/<script>([\s\S]+?)<\/script>/)![1];
   runInNewContext(script, {
     window: Object.assign(frame, { ManagedMediaSource: Source }), document, atob,
     URL: { createObjectURL: () => "blob:local" },

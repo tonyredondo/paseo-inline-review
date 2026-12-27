@@ -1,8 +1,67 @@
 import type { RpcInput } from "@getpaseo/plugin";
-import type { userImagesRpc, UserImageResult } from "../shared/review";
+import { MAX_IMAGE_LOOKUPS, MAX_LOOKUP_TEXT, userImageLookupsRpc, type userImagesRpc, type UserImageResult } from "../shared/review.ts";
+import { missingRpc } from "./rpc-compat.ts";
 
 export type UserImageRequest = RpcInput<typeof userImagesRpc>;
 export type UserImageLoader = (request: UserImageRequest) => Promise<UserImageResult>;
+
+type Batch = { rows: UserImageRequest[]; result: Promise<UserImageResult[] | undefined> };
+const batches = new WeakMap<object, Map<string, Batch>>();
+
+/** Share one request for rows mounted together, without a timer or cross-host cache. */
+export function createUserImageLoader(
+  load: UserImageLoader,
+  lookup: (input: RpcInput<typeof userImageLookupsRpc>) => Promise<UserImageResult[]>,
+  subtle: typeof globalThis.crypto.subtle | null | undefined = globalThis.crypto?.subtle,
+  host: object = lookup,
+): UserImageLoader {
+  async function send(agentId: string, rows: UserImageRequest[]): Promise<UserImageResult[] | undefined> {
+    if (rows.length === 1 && rows[0].text.length <= MAX_LOOKUP_TEXT) return;
+    let messages: RpcInput<typeof userImageLookupsRpc>["messages"];
+    try {
+      messages = await Promise.all(rows.map(async ({ messageId, timestamp, text }) => {
+        if (text.length <= MAX_LOOKUP_TEXT) return { messageId, timestamp, text };
+        // Match the existing daemon index instead of uploading long prompts.
+        const digest = await subtle!.digest("SHA-256", new TextEncoder().encode(text));
+        const textHash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+        return { messageId, timestamp, textHash };
+      }));
+    } catch {
+      return;
+    }
+    try {
+      const results = await lookup({ agentId, messages });
+      if (results.length !== rows.length) throw new Error("Incomplete image lookups");
+      return results;
+    } catch (error) {
+      if (!missingRpc(error, userImageLookupsRpc.name)) throw error;
+      return;
+    }
+  }
+  return async request => {
+    if (request.text.length > MAX_LOOKUP_TEXT && (!subtle || typeof TextEncoder === "undefined")) return load(request);
+    const { agentId } = request;
+    let group = batches.get(host);
+    if (!group) batches.set(host, group = new Map());
+    let batch = group.get(agentId);
+    if (!batch) {
+      const rows: UserImageRequest[] = [];
+      batch = {
+        rows,
+        result: Promise.resolve().then(() => {
+          if (group.get(agentId)?.rows === rows) group.delete(agentId);
+          return send(agentId, rows);
+        }),
+      };
+      group.set(agentId, batch);
+    }
+    const index = batch.rows.push(request) - 1;
+    if (batch.rows.length === MAX_IMAGE_LOOKUPS) group.delete(agentId);
+    const results = await batch.result;
+    return results ? results[index] : load(request);
+  };
+}
+
 type Entry = { result: UserImageResult; listeners: Set<(result: UserImageResult) => void>; loading: boolean; timer: ReturnType<typeof setTimeout> | null; attempts: number };
 const entries = new Map<string, Entry>();
 

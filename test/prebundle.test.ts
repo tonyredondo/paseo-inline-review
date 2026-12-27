@@ -200,6 +200,7 @@ test("the compiled plugin registers timeline first and releases partial and comp
       return () => { assert.ok(live.delete(id), "double cleanup " + id); };
     }
     const host = new Proxy({
+      paseo: {},
       i18n: translations,
       subscribe: () => Object.assign(track("subscribe"), { ready: Promise.resolve() }),
     } as Record<string, unknown>, {

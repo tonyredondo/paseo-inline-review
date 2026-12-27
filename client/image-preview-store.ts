@@ -4,6 +4,7 @@ export type ThumbnailResult = {
   fileVersion?: string;
   mimeType?: string;
   base64?: string;
+  original?: boolean;
   thumbnailSize?: number;
   unchanged?: boolean;
 };
@@ -11,7 +12,7 @@ export type ThumbnailResult = {
 export type ThumbnailState =
   | { status: "idle" }
   | { status: "loading" }
-  | { status: "ready"; dataUri: string; fileVersion?: string; bytes: number }
+  | { status: "ready"; dataUri: string; fileVersion?: string; bytes: number; original?: boolean }
   | { status: "error"; message: string };
 
 type Loader = (input: {
@@ -19,6 +20,7 @@ type Loader = (input: {
   maxEdge: number;
   quality: number;
   knownFileVersion?: string;
+  binaryImage: true;
 }) => Promise<ThumbnailResult>;
 
 export type ThumbnailOptions = {
@@ -27,6 +29,8 @@ export type ThumbnailOptions = {
   quality?: number;
   /** Stable RPC owner; paths on different hosts must never share payloads. */
   scope?: object;
+  /** Full viewers have independent lifetimes even when they share a host. */
+  viewer?: object;
   variant?: string;
 };
 
@@ -34,6 +38,8 @@ type RetryOptions = ThumbnailOptions & { onlyIfFailed?: boolean };
 
 type Entry = {
   path: string;
+  hostId: number;
+  reuseKey?: string;
   maxEdge: number;
   quality: number;
   state: ThumbnailState;
@@ -115,13 +121,28 @@ export function createImagePreviewStore({
     }
   }
 
+  function scopeId(scope?: object): number {
+    if (!scope) return 0;
+    const id = scopes.get(scope) ?? ++nextScope;
+    scopes.set(scope, id);
+    return id;
+  }
+
   function entryKey(path: string, maxEdge: number, quality: number, scope?: object, variant = "thumbnail"): string {
-    let scopeId = 0;
-    if (scope) {
-      scopeId = scopes.get(scope) ?? ++nextScope;
-      scopes.set(scope, scopeId);
+    return `${scopeId(scope)}\u0000${variant}\u0000${path}\u0000${maxEdge}\u0000${quality}`;
+  }
+
+  function takeReleasedPayload(entry: Entry) {
+    // At most 8 mobile / 16 desktop full images are retained. Move the
+    // existing charge only once the new viewer starts its conditional read.
+    // Its visible state stays "loading" until the daemon confirms the version.
+    for (const [key, previous] of entries) {
+      if (previous.reuseKey !== entry.reuseKey || previous.interests || previous.running ||
+          !previous.ready?.fileVersion) continue;
+      entries.delete(key);
+      entry.ready = previous.ready;
+      return;
     }
-    return `${scopeId}\u0000${variant}\u0000${path}\u0000${maxEdge}\u0000${quality}`;
   }
 
   function enqueue(key: string, force = false): void {
@@ -148,10 +169,11 @@ export function createImagePreviewStore({
       entry.running = true;
       active += 1;
       maxActive = Math.max(maxActive, active);
+      if (entry.reuseKey && !entry.ready && !entry.force) takeReleasedPayload(entry);
       const knownFileVersion = entry.force ? undefined : entry.ready?.fileVersion;
       let request: Promise<ThumbnailResult>;
       try {
-        request = entry.loader({ path: entry.path, maxEdge: entry.maxEdge, quality: entry.quality, knownFileVersion });
+        request = entry.loader({ path: entry.path, maxEdge: entry.maxEdge, quality: entry.quality, knownFileVersion, binaryImage: true });
       } catch (error) {
         request = Promise.reject(error);
       }
@@ -176,6 +198,7 @@ export function createImagePreviewStore({
           publish(entry, {
             status: "ready",
             dataUri,
+            original: result.original,
             fileVersion: result.fileVersion,
             // The client retains the encoded URI, not the compressed source
             // buffer. Budget two bytes per character conservatively; engine
@@ -204,11 +227,13 @@ export function createImagePreviewStore({
     if (disposed) return () => {};
     const maxEdge = options.maxEdge ?? 640;
     const quality = options.quality ?? 78;
-    const key = entryKey(path, maxEdge, quality, options.scope, options.variant);
+    const profile = entryKey(path, maxEdge, quality, options.scope, options.variant);
+    const key = options.viewer ? scopeId(options.viewer) + ":" + profile : profile;
     let entry = entries.get(key);
     if (!entry) {
       entry = {
-        path, maxEdge, quality,
+        path, maxEdge, quality, hostId: scopeId(options.scope),
+        reuseKey: options.viewer && options.scope ? profile : undefined,
         state: { status: "idle" }, ready: null, listeners: new Set(), interests: 0, loader,
         timer: null, running: false, force: false, touchedAt: now(), loadedAt: 0,
       };
@@ -258,7 +283,8 @@ export function createImagePreviewStore({
   }
 
   function retry(path: string, options: RetryOptions = {}): void {
-    const key = entryKey(path, options.maxEdge ?? 640, options.quality ?? 78, options.scope, options.variant);
+    const profile = entryKey(path, options.maxEdge ?? 640, options.quality ?? 78, options.scope, options.variant);
+    const key = options.viewer ? scopeId(options.viewer) + ":" + profile : profile;
     const entry = entries.get(key);
     if (!entry || (options.onlyIfFailed && entry.state.status !== "error")) return;
     enqueue(key, true);
@@ -281,6 +307,15 @@ export function createImagePreviewStore({
     retain,
     retry,
     dispose,
+    original(host: object, path: string, version: string): string | undefined {
+      const hostId = scopes.get(host);
+      if (!hostId) return;
+      for (const entry of entries.values()) {
+        const { state } = entry;
+        if (entry.interests && entry.hostId === hostId && entry.path === path && state.status === "ready" &&
+            state.original && state.fileVersion === version) return state.dataUri;
+      }
+    },
     setLimits(limits: { maxEntries: number; maxBytes: number }): void {
       maxEntries = limits.maxEntries;
       maxBytes = limits.maxBytes;
@@ -296,6 +331,7 @@ export type FullImageLoader = (input: {
   path: string;
   mode: "image";
   optimizeImage: true;
+  binaryImage: true;
   imageMaxBytes: number;
   fileVersion?: string;
 }) => Promise<ThumbnailResult & { size?: number }>;
@@ -308,20 +344,21 @@ export function createFullImagePreviewStore(options: Parameters<typeof createIma
     loadErrorMessage: "Could not load the full image.",
     ...options,
   });
-  function profile(loader: FullImageLoader, imageMaxBytes: number): ThumbnailOptions {
+  function profile(loader: FullImageLoader, imageMaxBytes: number, host?: object): ThumbnailOptions {
     // The byte limit separates mobile and desktop variants of the same path.
-    return { scope: loader, variant: `viewer:${imageMaxBytes}`, maxEdge: 4096, quality: 88 };
+    return { scope: host ?? loader, viewer: host && loader, variant: `viewer:${imageMaxBytes}`, maxEdge: 4096, quality: 88 };
   }
   return {
-    retain(path: string, loader: FullImageLoader, listener: (state: ThumbnailState) => void, imageMaxBytes: number): () => void {
+    retain(path: string, loader: FullImageLoader, listener: (state: ThumbnailState) => void, imageMaxBytes: number, host?: object): () => void {
       return store.retain(path, ({ path, knownFileVersion }) => loader({
-        path, mode: "image", optimizeImage: true, imageMaxBytes, fileVersion: knownFileVersion,
-      }), listener, profile(loader, imageMaxBytes));
+        path, mode: "image", optimizeImage: true, imageMaxBytes, fileVersion: knownFileVersion, binaryImage: true,
+      }), listener, profile(loader, imageMaxBytes, host));
     },
-    retry(path: string, loader: FullImageLoader, imageMaxBytes: number): void {
-      store.retry(path, profile(loader, imageMaxBytes));
+    retry(path: string, loader: FullImageLoader, imageMaxBytes: number, host?: object): void {
+      store.retry(path, profile(loader, imageMaxBytes, host));
     },
     dispose: store.dispose,
+    original: store.original,
     setLimits: store.setLimits,
     diagnostics: store.diagnostics,
   };
@@ -337,12 +374,16 @@ function fullImageStore(imageMaxBytes: number) {
   return defaultFullStore;
 }
 
-export function retainFullImage(path: string, loader: FullImageLoader, listener: (state: ThumbnailState) => void, imageMaxBytes: number): () => void {
-  return fullImageStore(imageMaxBytes).retain(path, loader, listener, imageMaxBytes);
+export function retainFullImage(path: string, loader: FullImageLoader, listener: (state: ThumbnailState) => void, imageMaxBytes: number, host: object): () => void {
+  return fullImageStore(imageMaxBytes).retain(path, loader, listener, imageMaxBytes, host);
 }
 
-export function retryFullImage(path: string, loader: FullImageLoader, imageMaxBytes: number): void {
-  fullImageStore(imageMaxBytes).retry(path, loader, imageMaxBytes);
+export function retryFullImage(path: string, loader: FullImageLoader, imageMaxBytes: number, host: object): void {
+  fullImageStore(imageMaxBytes).retry(path, loader, imageMaxBytes, host);
+}
+
+export function openOriginalImage(host: object, path: string, version: string) {
+  return defaultFullStore?.original(host, path, version);
 }
 
 export function retainImagePreview(

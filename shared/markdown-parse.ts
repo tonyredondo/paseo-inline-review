@@ -74,6 +74,7 @@ export function createBlockScanner() {
   return {
     get inside() { return !!fence || depth > 0; },
     read(line: string, stopAtClose = false) {
+      if (!line || (!depth && !fence && !/^[\s<~`]/.test(line))) return;
       const previous = fence;
       fence = nextFence(line, fence);
       if (previous || fence || !line.includes("<") || (!depth && !detailsOpenPattern.test(line))) return;
@@ -92,23 +93,30 @@ function cellText(value: string): string {
   return value.trim().replace(/\\\|/g, "|");
 }
 
-function splitTableRow(line: string): string[] | null {
-  if (!line.includes("|") || headingPattern.test(line) || quotePattern.test(line) ||
-      bulletPattern.test(line) || orderedPattern.test(line) || fencePattern.test(line)) return null;
-  const row = line.trim();
+// Ignore only the optional outer pipes, preserving empty inner cells.
+function plainCells(row: string): string[] {
   const cells: string[] = [];
+  let start = row.startsWith("|") ? 1 : 0;
+  for (let pipe = row.indexOf("|", start); pipe >= 0; pipe = row.indexOf("|", start)) {
+    cells.push(row.slice(start, pipe).trim());
+    start = pipe + 1;
+  }
+  if (start < row.length) cells.push(row.slice(start).trim());
+  return cells;
+}
+
+function splitTableRow(line: string): string[] | null {
+  if (!line.includes("|")) return null;
+  const row = line.trim();
+  if (!row.startsWith("|") && (headingPattern.test(line) || quotePattern.test(line) ||
+      bulletPattern.test(line) || orderedPattern.test(line) || fencePattern.test(line))) return null;
   // Without escapes or code spans every pipe is a column boundary.
-  // Ignore only the optional outer pipes, preserving empty inner cells.
   if (!row.includes("\\") && !row.includes("`")) {
-    let start = row.startsWith("|") ? 1 : 0;
-    for (let pipe = row.indexOf("|", start); pipe >= 0; pipe = row.indexOf("|", start)) {
-      cells.push(row.slice(start, pipe).trim());
-      start = pipe + 1;
-    }
-    if (start < row.length) cells.push(row.slice(start).trim());
+    const cells = plainCells(row);
     return cells.length ? cells : null;
   }
 
+  const cells: string[] = [];
   let start = 0;
   // Only actual delimiters set the column for a review. An unfinished
   // code span in a streaming row must not hide the rest of the columns.
@@ -124,8 +132,8 @@ function splitTableRow(line: string): string[] | null {
 
 function tableHeader(line: string, separator: string | undefined) {
   if (!separator?.includes("|") || !/^[\s:|-]+$/.test(separator)) return null;
-  const columns = separator.trim().replace(/^\||\|$/g, "").split("|").map(cell => cell.trim());
-  if (!columns.every(cell => /^:?-+:?$/.test(cell))) return null;
+  const columns = plainCells(separator.trim());
+  if (!columns.length || !columns.every(cell => /^:?-+:?$/.test(cell))) return null;
   const names = splitTableRow(line);
   return names?.length === columns.length ? { names, columns } : null;
 }
@@ -166,7 +174,22 @@ export function parseBlocks(text: string, refs?: Map<string, string>): Block[] {
 
   while (index < lines.length) {
     const line = lines[index];
-    if (line.trim().length === 0) {
+    // The same single-line shortcut applies between blank separators.
+    if (!lines[index + 1] && /^[A-Za-z]/.test(line)) {
+      blocks.push({ kind: "p", lines: [line] });
+      index++;
+      continue;
+    }
+    // A heading cannot be a table header or the start of a disclosure.
+    if (line[0] === "#") {
+      const match = headingPattern.exec(line);
+      if (match) {
+        blocks.push({ kind: "heading", level: match[1].length, text: match[2] });
+        index++;
+        continue;
+      }
+    }
+    if (!line || line.trim().length === 0) {
       index += 1;
       continue;
     }
@@ -230,12 +253,6 @@ export function parseBlocks(text: string, refs?: Map<string, string>): Block[] {
       index += 1;
       continue;
     }
-    const heading = headingPattern.exec(line);
-    if (heading) {
-      blocks.push({ kind: "heading", level: heading[1].length, text: heading[2] });
-      index += 1;
-      continue;
-    }
     const footnoteDef = footnoteDefPattern.exec(line);
     if (footnoteDef) {
       const label = footnoteDef[1];
@@ -248,16 +265,16 @@ export function parseBlocks(text: string, refs?: Map<string, string>): Block[] {
       blocks.push({ kind: "footnote", label, text: content.join(" ").trim() });
       continue;
     }
-    if (quotePattern.test(line)) {
-      const first = quotePattern.exec(line)!;
+    const first = quotePattern.exec(line);
+    if (first) {
       const depth = Math.min(4, first[2].length);
       const parts: string[] = [first[3]];
       index += 1;
       // Contiguous lines of the SAME depth merge; a depth change starts a
       // new nested quote block (renderer indents by depth).
-      while (index < lines.length && quotePattern.test(lines[index])) {
-        const match = quotePattern.exec(lines[index])!;
-        if (Math.min(4, match[2].length) !== depth) break;
+      while (index < lines.length) {
+        const match = quotePattern.exec(lines[index]);
+        if (!match || Math.min(4, match[2].length) !== depth) break;
         parts.push(match[3]);
         index += 1;
       }
@@ -275,43 +292,41 @@ export function parseBlocks(text: string, refs?: Map<string, string>): Block[] {
       }
       continue;
     }
-    const bullet = bulletPattern.exec(line);
+    let bullet = bulletPattern.exec(line);
     if (bullet) {
       const items: ListItem[] = [];
-      while (index < lines.length && bulletPattern.test(lines[index]) && !fencePattern.test(lines[index])) {
-        const match = bulletPattern.exec(lines[index])!;
-        const indent = match[1].replace(/\t/g, "  ").length;
+      while (bullet) {
+        const match = bullet;
+        const indent = match[1] ? match[1].replace(/\t/g, "  ").length : 0;
         const level = Math.min(4, Math.floor(indent / 2));
         const task = isTaskItem(match[2]);
         const content: string[] = [task.rest];
-        index += 1;
-        consumeListContinuation(lines, index, (nextIndex, extraLines) => {
-          index = nextIndex;
-          content.push(...extraLines);
-        });
+        index = consumeListContinuation(lines, index + 1, content);
+        bullet = index < lines.length ? bulletPattern.exec(lines[index]) : null;
         items.push({
           level,
           task: task.task,
           checked: task.checked,
-          spans: parseInline(content.join("\n"), refs),
+          spans: parseInline(content.length === 1 ? content[0] : content.join("\n"), refs),
         });
       }
       blocks.push({ kind: "bullet", items });
       continue;
     }
-    const ordered = orderedPattern.exec(line);
+    let ordered = orderedPattern.exec(line);
     if (ordered) {
       const items: { marker: string; level: number; spans: InlineToken[] }[] = [];
-      while (index < lines.length && orderedPattern.test(lines[index]) && !fencePattern.test(lines[index])) {
-        const match = orderedPattern.exec(lines[index])!;
-        const indent = match[1].replace(/\t/g, "  ").length;
+      while (ordered) {
+        const match = ordered;
+        const indent = match[1] ? match[1].replace(/\t/g, "  ").length : 0;
         const content: string[] = [match[3]];
-        index += 1;
-        consumeListContinuation(lines, index, (nextIndex, extraLines) => {
-          index = nextIndex;
-          content.push(...extraLines);
+        index = consumeListContinuation(lines, index + 1, content);
+        ordered = index < lines.length ? orderedPattern.exec(lines[index]) : null;
+        items.push({
+          marker: match[2],
+          level: Math.min(4, Math.floor(indent / 2)),
+          spans: parseInline(content.length === 1 ? content[0] : content.join("\n"), refs),
         });
-        items.push({ marker: match[2], level: Math.min(4, Math.floor(indent / 2)), spans: parseInline(content.join("\n"), refs) });
       }
       blocks.push({ kind: "ordered", items });
       continue;
@@ -320,9 +335,6 @@ export function parseBlocks(text: string, refs?: Map<string, string>): Block[] {
     // not to interrupt a paragraph, so only after a blank line or at the start.
     if (
       indentedCodePattern.test(line) &&
-      !bulletPattern.test(line) &&
-      !orderedPattern.test(line) &&
-      !quotePattern.test(line) &&
       (index === 0 || lines[index - 1].trim().length === 0)
     ) {
       const code: string[] = [];
@@ -410,21 +422,33 @@ export function compactQuotedImages(text: string): string {
   }).replace(/<?data:image\/[^\s,<>]+,[^\s)<>]*>?/gi, "…");
 }
 
-const inlinePattern = new RegExp([
-  codeSpan,
-  /\*\*(?:[^*]|\*(?!\*))+\*\*|__[^_]+__|~~[^~]+~~|\*[^*\n]+\*|_[^_\n]+_|<br\s*\/?>/.source,
-  /\[!/.source + linkLabel + imageDestination + "?" + /\]/.source + imageDestination,
-  /(!?)/.source + linkLabel + destination,
-  "!" + linkLabel + "(?:" + reference + "|" + providerImagePath + ")?",
-  /\[[^\]]+\]\[[^\]]*\]|\[\^[^\]\s]+\]|\[[^\]]+\]|<(?:https?:\/\/|mailto:|paseo:\/\/)[^>\s]+>/.source,
-  // A comma can separate bare URLs, but a query or fragment can itself contain URLs.
-  /(?:https?:\/\/|mailto:|paseo:\/\/)(?:[^\s<>"“”«»‘’,?#]|,(?!https?:\/\/))+(?:[?#][^\s<>"“”«»‘’]*)?/.source,
-  /www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d+)?(?:[/?#](?:[^\s()<>"“”«»‘’]|\((?:[^\s()]|\([^\s()]*\))*\))*)?/.source,
-].join("|"), "gi");
-// An unbounded local part retries every suffix of a log token or a partial
-// base64 image. Only scan for mail when needed, with the ASCII limit from RFC 5321.
-const inlineWithEmail = new RegExp(inlinePattern.source + "|" +
-  /([A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/.source, "gi");
+// Most passages need neither image destinations nor the email matcher.
+// Build each variant only on first use, keeping the token precedence fixed.
+function inlineGrammar(images: boolean, email = false): RegExp {
+  const direct = /(!?)/.source + linkLabel + destination;
+  const links = images ? [
+    /\[!/.source + linkLabel + imageDestination + "?" + /\]/.source + imageDestination,
+    direct,
+    "!" + linkLabel + "(?:" + reference + "|" + providerImagePath + ")?",
+  ] : [linkLabel + destination];
+  const parts = [
+    codeSpan,
+    /\*\*(?:[^*]|\*(?!\*))+\*\*|__[^_]+__|~~[^~]+~~|\*[^*\n]+\*|_[^_\n]+_|<br\s*\/?>/.source,
+    ...links,
+    /\[[^\]]+\]\[[^\]]*\]|\[\^[^\]\s]+\]|\[[^\]]+\]|<(?:https?:\/\/|mailto:|paseo:\/\/)[^>\s]+>/.source,
+    // A comma can separate bare URLs, but a query or fragment can itself contain URLs.
+    /(?:https?:\/\/|mailto:|paseo:\/\/)(?:[^\s<>"“”«»‘’,?#]|,(?!https?:\/\/))+(?:[?#][^\s<>"“”«»‘’]*)?/.source,
+    /www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d+)?(?:[/?#](?:[^\s()<>"“”«»‘’]|\((?:[^\s()]|\([^\s()]*\))*\))*)?/.source,
+  ];
+  // An unbounded local part retries every suffix of a log token or a partial
+  // base64 image. Only scan for mail when needed, with the ASCII limit from RFC 5321.
+  if (email) parts.push(/([A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/.source);
+  return new RegExp(parts.join("|"), "gi");
+}
+
+let inlineSimple: RegExp | undefined;
+let inlinePattern: RegExp | undefined;
+let inlineWithEmail: RegExp | undefined;
 
 /**
  * Consumes wrapped and indented continuation lines of a list item:
@@ -432,13 +456,7 @@ const inlineWithEmail = new RegExp(inlinePattern.source + "|" +
  * - after a blank line, further INDENTED lines still belong to the item
  *   (multi-paragraph items); any other line ends the item.
  */
-function consumeListContinuation(
-  lines: string[],
-  startIndex: number,
-  accept: (nextIndex: number, extraLines: string[]) => void,
-): void {
-  let index = startIndex;
-  const extra: string[] = [];
+function consumeListContinuation(lines: string[], index: number, content: string[]): number {
   while (index < lines.length) {
     const line = lines[index];
     if (line.trim().length === 0) {
@@ -450,12 +468,13 @@ function consumeListContinuation(
         !orderedPattern.test(next) &&
         !fencePattern.test(next)
       ) {
-        extra.push("");
+        content.push("");
         index += 1;
         continue;
       }
       break;
     }
+    if (!/^[ ]{2,}|\t/.test(line)) break;
     if (
       fencePattern.test(line) ||
       headingPattern.test(line) ||
@@ -466,14 +485,10 @@ function consumeListContinuation(
     ) {
       break;
     }
-    if (/^[ ]{2,}|\t/.test(line)) {
-      extra.push(line.replace(/^(?: {2}|\t+)/, ""));
-      index += 1;
-      continue;
-    }
-    break;
+    content.push(line.replace(/^(?: {2}|\t+)/, ""));
+    index += 1;
   }
-  if (extra.length > 0) accept(index, extra);
+  return index;
 }
 
 /** Reference link definition lines are removed from rendering and resolved. */
@@ -490,6 +505,7 @@ function markdownDestination(value: string): string {
 }
 
 export function collectReference(line: string, refs: Map<string, string>, fence: string): string {
+  if (!line || !/^[\s\[~`]/.test(line)) return fence;
   const next = nextFence(line, fence);
   if (fence || next) return next;
   const match = refDefPattern.exec(line);
@@ -505,7 +521,7 @@ export function collectReference(line: string, refs: Map<string, string>, fence:
  * of other passages, including prose, code, footnotes and details. */
 export function reviewParagraphSource(source: string): string {
   const raw = source.trim();
-  if (!raw.includes("]:") || !(raw.startsWith("[") || raw.startsWith("!["))) return raw;
+  if ((!raw.startsWith("[") && !raw.startsWith("![")) || !raw.includes("]:")) return raw;
   const visible = source.trimEnd().split("\n").filter(line => !refDefPattern.test(line));
   return visible.every(line => /^\s*\[?!\[/.test(line)) ? visible.join("\n").trim() : raw;
 }
@@ -602,16 +618,24 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
   };
   const tokens: InlineToken[] = [];
   let lastIndex = 0;
-  const pattern = masked.includes("@") ? inlineWithEmail : inlinePattern;
+  const pattern = masked.includes("@") ? (inlineWithEmail ??= inlineGrammar(true, true))
+    : masked.includes("![") ? (inlinePattern ??= inlineGrammar(true))
+    : (inlineSimple ??= inlineGrammar(false));
   // Nested spans can run the same pattern. Keep its cursor local and advance
   // even when a match is skipped and the pending text still starts at lastIndex.
+  const simple = pattern === inlineSimple;
   let cursor = 0;
   for (;;) {
     pattern.lastIndex = cursor;
     const match = pattern.exec(masked);
     if (!match) break;
     cursor = pattern.lastIndex;
-    const [token, linkedAlt, thumbnail, thumbnailRef, target, targetRef, bang, label, url, imageAlt, imageRef, providerPath, email] = match;
+    // Only the first two captures exist in the image-free grammar.
+    const [token, firstLabel, firstUrl, thumbnailRef, target, targetRef, bang, fullLabel, fullUrl,
+      imageAlt, imageRef, providerPath, email] = match;
+    const linkedAlt = simple ? undefined : firstLabel;
+    const label = simple ? firstLabel : fullLabel;
+    const url = simple ? firstUrl : fullUrl;
     const start = match.index;
     if (start < lastIndex) continue;
     // Never link just the tail of an overlong identifier.
@@ -641,7 +665,7 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
       continue;
     }
     if (linkedAlt !== undefined) {
-      const source = thumbnail === undefined ? imageReference(thumbnailRef || linkedAlt) : imageHref(thumbnail);
+      const source = firstUrl === undefined ? imageReference(thumbnailRef || linkedAlt) : imageHref(firstUrl);
       const linkUrl = target === undefined ? imageReference(targetRef) : href(target);
       tokens.push(source && linkUrl ? { type: "image", alt: linkedAlt, url: source, linkUrl } : { type: "text", text: token });
     } else if (bang || providerPath !== undefined) {
@@ -721,26 +745,15 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
   if (lastIndex < masked.length) {
     tokens.push({ type: "text", text: masked.slice(lastIndex) });
   }
-  if (restore === unchanged && !masked.includes(":")) return tokens;
-  return tokens.map((token) => {
-    if (token.type === "image") {
-      return { ...token, alt: replaceShortcodes(restore(token.alt)) };
-    }
-    if (token.type === "code") {
-      return { ...token, text: restore(token.text) };
-    }
-    if (token.type === "break") {
-      return token;
-    }
-    if (token.type === "bold" || token.type === "italic" || token.type === "strike") {
-      // Nested tokens are already unescaped by the recursive call.
-      return { ...token, text: replaceShortcodes(restore(token.text)) };
-    }
-    if (token.type === "footnoteRef") {
-      return token;
-    }
-    return { ...token, text: replaceShortcodes(restore(token.text)) };
-  });
+  // All objects here belong to this invocation. Nested runs have already
+  // restored their own escapes. A URL alone needs no shortcode pass.
+  if (restore === unchanged && (!masked.includes(":") || !/:[a-z0-9_+-]{1,30}:/i.test(masked))) return tokens;
+  for (const token of tokens) {
+    if (token.type === "image") token.alt = replaceShortcodes(restore(token.alt));
+    else if (token.type === "code") token.text = restore(token.text);
+    else if ("text" in token) token.text = replaceShortcodes(restore(token.text));
+  }
+  return tokens;
 }
 
 
@@ -813,6 +826,7 @@ export function decodeMarkdownPath(value: string): string {
 }
 
 function parseFragmentLines(fragment: string): { lineStart?: number; lineEnd?: number } | null {
+  if (!fragment) return null;
   const raw = fragment.replace(/^L/i, "");
   if (!raw) return null;
   const range = /^(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i.exec(raw);
@@ -857,14 +871,15 @@ export function classifyLocalFileLink(
 ): LocalFileTarget | null {
   // Provider sandbox links refer to the agent filesystem. Never turn a
   // network authority into a path on whatever host happens to be active.
-  let raw = (href ?? "").trim().replace(/^sandbox:(?=\/[^/])/i, "");
+  let raw = (href ?? "").trim();
+  if (/^sandbox:\/[^/]/i.test(raw)) raw = raw.slice("sandbox:".length);
   if (!raw || /^(?:\\|\/[\\/])/.test(raw)) return null;
   if (/^https?:\/\//i.test(raw) || raw.startsWith("#")) return null;
   // Query parameters on Markdown images describe the resource. Do not
   // reinterpret ambiguous provider names or strip an encoded question mark.
   const query = raw.indexOf("?");
   if (options.image && query > 0 && hasKnownFileExtension(raw.slice(0, query))) raw = raw.slice(0, query);
-  if (/^[A-Za-z0-9._%+-]+@/.test(raw) && !(options.image && /@\d+x\./i.test(raw) && imageFileSuffix.test(raw))) return null;
+  if (raw.includes("@") && /^[A-Za-z0-9._%+-]+@/.test(raw) && !(options.image && /@\d+x\./i.test(raw) && imageFileSuffix.test(raw))) return null;
 
   let path = "";
   let lineStart: number | undefined;
@@ -903,12 +918,14 @@ export function classifyLocalFileLink(
       path = suffix.path;
       lineStart = suffix.lineStart;
       lineEnd = suffix.lineEnd;
+    } else if (!raw.includes("#")) {
+      path = raw;
     } else {
       const { path: hashless, fragment } = splitHash(raw);
       // The provider emits relative filenames verbatim. Never silently
       // select "Imagen" for "Imagen#1". Keep ordinary URL fragments on
       // names such as "photo.png#overview" and line links unchanged.
-      if (raw.includes("#") && !/[\\/]/.test(fragment) &&
+      if (!/[\\/]/.test(fragment) &&
         (options.image ? !hasKnownFileExtension(hashless) || imageFileSuffix.test(fragment)
           : !hasKnownFileExtension(hashless) && hasKnownFileExtension(raw))) {
         path = raw;
@@ -934,15 +951,17 @@ export function classifyLocalFileLink(
 
   // A URL scheme is not a workspace path, even if it ends in a known extension.
   if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(path)) return null;
-  const normalizedPath = path.replace(/\\/g, "/");
+  const normalizedPath = path.includes("\\") ? path.replace(/\\/g, "/") : path;
   // A trailing slash identifies a folder. Keep ambiguous dotted names reserved
   // for provider images, apart from explicitly relative macOS package paths.
   const leaf = normalizedPath.slice(normalizedPath.lastIndexOf("/") + 1);
   const explicit = !options.image && (normalizedPath.endsWith("/") ||
     (/^\.\.?\//.test(normalizedPath) && (!leaf.includes(".") || /\.(app|bundle|framework|xcodeproj|xcworkspace)$/i.test(leaf))));
   if (!explicit && !hasKnownFileExtension(path) && !(options.image && workspaceImagePath(normalizedPath))) return null;
-  const root = options.workspaceRoot?.trim().replace(/\\/g, "/");
+  let root = options.workspaceRoot?.trim();
+  if (root?.includes("\\")) root = root.replace(/\\/g, "/");
   if (!root || (!root.startsWith("/") && !/^[A-Za-z]:\//.test(root) && !isHomeRelative(root))) return null;
-  const normalizedRoot = root.replace(/\/+$/, "");
-  return { path: `${normalizedRoot}/${normalizedPath.replace(/^\.\//, "")}`, lineStart, lineEnd };
+  const normalizedRoot = root.endsWith("/") ? root.replace(/\/+$/, "") : root;
+  const relative = normalizedPath.startsWith("./") ? normalizedPath.slice(2) : normalizedPath;
+  return { path: `${normalizedRoot}/${relative}`, lineStart, lineEnd };
 }

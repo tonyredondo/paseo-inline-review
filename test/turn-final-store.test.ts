@@ -1853,6 +1853,7 @@ test("incremental timeline storage remains bounded across long turns", async (co
   const release = retainTurnIndex(agentId, timeline, 0);
   await new Promise<void>((resolve) => setImmediate(resolve));
 
+  const minimum = context.mock.method(Math, "min");
   for (let seq = 2; seq <= 251; seq += 1) {
     (notify as unknown as (message: unknown) => void)({
       agentId,
@@ -1866,11 +1867,97 @@ test("incremental timeline storage remains bounded across long turns", async (co
       },
     });
   }
+  minimum.mock.restore();
   context.mock.timers.tick(50);
 
+  assert.ok(minimum.mock.callCount() < 500, "rescanned every projected row for each new message");
   assert.deepEqual(turnIndexDiagnostics(agentId), { tailEntries: 100, liveEntries: 100 });
   assert.equal(calls, 1);
   release();
+});
+
+test("live frames leave older replies alone until their source is replaced", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const scope = "live-frames";
+  const first = "First\r\n---\r\nbody\r\n<oai-mem-citation>old</oai-mem-citation>";
+  let emit!: (message: unknown) => void;
+  const release = retainTurnIndex(scope, {
+    subscribe(handler) { emit = handler; return () => {}; },
+    async refetch() { return {
+      entries: [photo("a", 1, "old", first), photo("b", 2, "live", "writing")],
+      hasOlder: false, agent: { status: "running" },
+    }; },
+  }, 0);
+  t.after(release);
+  await settle();
+  assert.ok(isTurnFinalText(scope, "First\n---\nbody"));
+  const send = (seq: number, turnId: string, messageId: string, text: string) => {
+    emit({ seq, epoch: "live", event: { type: "timeline", turnId,
+      item: { type: "assistant_message", messageId, text },
+    } });
+    t.mock.timers.tick(50);
+  };
+  const scan = t.mock.method(String.prototype, "lastIndexOf");
+  for (let seq = 3; seq <= 8; seq++) send(seq, "live", "b", "!");
+  scan.mock.restore();
+  assert.equal(scan.mock.calls.filter(call => call.arguments[0] === "</oai-mem-citation>").length, 0);
+
+  send(1, "old", "a", "---\r\nEdited\r\n***");
+  assert.equal(isTurnFinalText(scope, "First\n---\nbody"), false);
+  assert.ok(isTurnFinalText(scope, "Edited"));
+  emit({ event: { type: "turn_completed", turnId: "live" } });
+  assert.ok(isTurnFinalText(scope, "writing!!!!!!"));
+});
+
+test("ordered deltas roll the replay window without searching every stored sequence", async t => {
+  const scope = "ordered-replay";
+  let emit!: (message: unknown) => void;
+  const release = retainTurnIndex(scope, {
+    subscribe(handler) { emit = handler; return () => {}; },
+    async refetch() { return { entries: [], hasOlder: false, agent: { status: "running" } }; },
+  }, 0);
+  t.after(release);
+  await settle();
+  const minimum = t.mock.method(Math, "min");
+  for (let seq = 1; seq <= 120; seq++) {
+    emit({ seq, epoch: "live", event: { type: "timeline", turnId: "turn",
+      item: { type: "assistant_message", messageId: "answer", text: "x" },
+    } });
+  }
+  minimum.mock.restore();
+  assert.ok(minimum.mock.callCount() <= 120, "scanned the entire window on eviction");
+  emit({ event: { type: "turn_completed", turnId: "turn" } });
+  assert.deepEqual(turnIndexDiagnostics(scope), { tailEntries: 1, liveEntries: 100 });
+  assert.ok(isTurnFinalText(scope, "x".repeat(120)));
+});
+
+test("a late arrival during bootstrap evicts the lowest sequence, even if it arrived last", async t => {
+  const scope = "out-of-order-replay";
+  let emit!: (message: unknown) => void;
+  const release = retainTurnIndex(scope, {
+    subscribe(handler) { emit = handler; return () => {}; },
+    async refetch() { return { entries: [], hasOlder: false, agent: { status: "running" } }; },
+  }, 0);
+  t.after(release);
+  const send = (seq: number, text: string) => emit({ seq, epoch: "live", event: {
+    type: "timeline", turnId: "turn-" + seq, item: { type: "assistant_message", messageId: "m" + seq, text },
+  } });
+  for (let seq = 2; seq <= 101; seq++) send(seq, "row " + seq);
+  send(2, "edited");
+  send(1, "late");
+  await settle();
+  assert.deepEqual(turnIndexDiagnostics(scope), { tailEntries: 100, liveEntries: 100 });
+  assert.ok(isTurnFinalText(scope, "edited"));
+  assert.equal(isTurnFinalText(scope, "late"), false);
+  assert.equal(isTurnFinalText(scope, "row 2"), false);
+
+  // An integer successor is not necessarily the next retained key.
+  send(3.5, "between");
+  send(102, "new");
+  send(103, "newest");
+  emit({ event: { type: "turn_completed", turnId: "turn-103" } });
+  assert.equal(isTurnFinalText(scope, "between"), false);
+  assert.ok(isTurnFinalText(scope, "row 4"));
 });
 
 test("bootstrap overlap keeps evicted tail history demand-loadable", async () => {
@@ -3011,7 +3098,7 @@ test("an older mounted user card gets public media without an assistant row or a
   let subscriptions = 0;
   const release = retainTurnIndex(scope, {
     subscribe() { subscriptions++; return () => {}; },
-    async refetch({ direction = "tail" } = {}) {
+    async refetch({ direction }) {
       directions.push(direction);
       const older = direction === "before";
       return {
@@ -3048,6 +3135,9 @@ test("id-less timeline users cannot shadow a real message ID or another ambiguou
   assert.equal(timelineUser(scope, "timestamp:9", "test"), named);
   publishTimelineUsers(scope, [{ user: anonymous }, { user: anonymous }, { user: named }]);
   assert.equal(timelineUser(scope, null, "test", 9), null);
+  const optimistic = { ...named, clientMessageId: named.messageId };
+  publishTimelineUsers(scope, [{ user: optimistic }]);
+  assert.equal(timelineUser(scope, named.messageId, "test"), optimistic);
   forgetTimelineUsers(scope);
 });
 

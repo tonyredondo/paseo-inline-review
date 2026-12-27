@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { useAgent, usePaseo, useWorkspaceLayout, type PluginAgentPanelProps, type PluginWorkspaceLayout } from "@getpaseo/plugin/client";
+import { useAgent, useWorkspaceLayout, type PluginAgentPanelProps, type PluginWorkspaceLayout } from "@getpaseo/plugin/client";
 import { FlatList, Icon, Loading, useToast } from "@getpaseo/plugin/client/ui";
 import { classifyLocalFileLink, type LocalFileTarget } from "../shared/markdown-parse";
 import { looksLikeSentReview } from "../shared/review";
@@ -14,6 +14,7 @@ import { createResumeSearch, type ReaderRow, type SearchResult } from "./resume-
 import { FinalCardControls, SentReviewCard } from "./timeline";
 import { useReviewTranslation } from "./translations";
 import { UserImageAttachments } from "./user-image-attachments";
+import { useHistorySource } from "./use-history-source";
 
 export function openReader(workspace: PluginWorkspaceLayout, agentId: string) {
   // Splitting the chat can leave less than 250px for the reader on a tablet.
@@ -30,7 +31,7 @@ type Snapshot = SearchResult | { kind: "changed" | "error" };
 // Keep the reader still when a new message arrives. Only a rewind or replacement
 // invalidates an open snapshot. Never retain the content outside this panel.
 function useHistory(agentId: string) {
-  const paseo = usePaseo();
+  const getTimeline = useHistorySource(agentId, "reader");
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [busy, setBusy] = useState(true);
   const [updated, setUpdated] = useState(false);
@@ -49,16 +50,16 @@ function useHistory(agentId: string) {
     setBusy(true);
     setUpdated(false);
     try {
-      const timeline = paseo.agents.ref(agentId).timeline;
+      const timeline = getTimeline();
       const search = createResumeSearch(timeline, agentId);
       const subscription = timeline.subscribe(({ agentId: source, event }) => {
         if (!active || source !== agentId) return;
         if (event.type === "replacement" || event.type === "rewind" || event.type === "subscription_restored") {
           invalidate("changed");
         } else if (event.type === "error") invalidate("error");
-        else if (event.type === "timeline" && (event.item.type === "user_message" ||
-          event.item.type === "assistant_message" || event.item.type === "error" ||
-          (event.item.type === "tool_call" && event.item.agentMessage?.event === "message"))) setUpdated(true);
+        else if (event.type === "updated" || (event.type === "timeline" && (event.item?.type === "user_message" ||
+          event.item?.type === "assistant_message" || event.item?.type === "error" ||
+          (event.item?.type === "tool_call" && event.item.agentMessage?.event === "message")))) setUpdated(true);
       });
       stop = () => {
         more.current = null;
@@ -81,7 +82,7 @@ function useHistory(agentId: string) {
       invalidate("error");
     }
     return () => { if (active) stop?.(); active = false; };
-  }, [paseo, agentId, attempt]);
+  }, [getTimeline, agentId, attempt]);
   return { snapshot, busy, updated, refresh: () => setAttempt(n => n + 1), next: () => more.current?.() };
 }
 

@@ -11,6 +11,7 @@ import { registerTimeline } from "./timeline";
 import { messages } from "./translations";
 import { openReview } from "./use-review";
 import { disposeTurnIndexes } from "./turn-final-store";
+import { registerHistory } from "./history-subscription";
 import { disposeImagePreviews } from "./image-preview-store";
 import { disposeUserImages } from "./user-image-store";
 import { clearMarkdownCache } from "./markdown-compile";
@@ -33,6 +34,7 @@ export default function contribute(client: PluginClientContext) {
 
   try {
     registerTimeline(client, hostCardLease, cleanups);
+    cleanups.push(registerHistory(client));
     const catalog = messages();
     const userCardStyles = retainUserCardStyles(client.i18n.t(catalog, "you"));
     cleanups.push(() => releaseUserCardStyles(userCardStyles),

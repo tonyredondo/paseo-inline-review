@@ -74,7 +74,9 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
     async sync(input) {
       const version = countVersion;
       const result = await client.rpc(syncCommentsRpc, {
-        ...input, ...(input.agents.length ? { omitDeleted: true } : {}), ...(failures ? { includePending: true } : {}),
+        ...input, ...(input.agents.length ? { omitDeleted: true } : {}),
+        ...(input.agents.some(agent => agent.revision !== undefined) && { acceptPatches: true }),
+        ...(failures ? { includePending: true } : {}),
       });
       if (result.pending && version === countVersion && !sync.live) {
         replaceCounts(result.pending);

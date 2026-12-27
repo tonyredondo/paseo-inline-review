@@ -144,6 +144,87 @@ test("only changed buckets hydrate and an epoch replacement refreshes every buck
   controller.stop();
 });
 
+test("patched edits and deletions hydrate the exact original ordering, even after a local save", async () => {
+  const history: string[][] = [];
+  let busy = false;
+  const controller = createCommentSyncController<string>({
+    async sync({ agents: [{ revision }] }) {
+      const base = { agentId: "a", deleted: [] };
+      return { epoch: "e", buckets: [revision === undefined
+        ? { ...base, revision: 1, comments: ["first", "old", "last"] }
+        : { ...base, revision: revision + 1, comments: revision === 1 ? ["new"] : [],
+          patch: { length: 3, prefix: 1, suffix: 1 } }] };
+    },
+    hydrate(_, comments) { history.push(comments); },
+    hasPendingSaves: () => busy,
+  });
+  controller.addAgent("a");
+  await controller.refresh();
+  busy = true;
+  await controller.refresh();
+  assert.equal(controller.snapshot("a")?.revision, 1);
+  busy = false;
+  await controller.refresh();
+  await controller.refresh();
+  assert.deepEqual(history, [["first", "old", "last"], ["first", "new", "last"], ["first", "last"]]);
+  assert.equal(controller.snapshot("a")?.revision, 3);
+  controller.stop();
+});
+
+test("a mismatched range, revision or epoch cannot replace local comments with a partial bucket", async () => {
+  for (const fault of ["length", "overlap", "revision", "epoch"]) {
+    const history: string[][] = [];
+    const known: (number | undefined)[] = [];
+    const controller = createCommentSyncController<string>({
+      async sync({ agents: [{ revision }] }) {
+        known.push(revision);
+        const common = { agentId: "a", deleted: [] };
+        if (known.length === 2) return { epoch: fault === "epoch" ? "b" : "a", buckets: [{
+          ...common, revision: fault === "revision" ? 9 : 2, comments: ["partial"],
+          patch: { length: fault === "length" ? 4 : 2, prefix: 1, suffix: fault === "overlap" ? 2 : 0 },
+        }] };
+        return { epoch: "a", buckets: [{ ...common, revision: 1, comments: ["one", "two"] }] };
+      },
+      hydrate(_, comments) { history.push(comments); },
+      hasPendingSaves: () => false,
+    });
+    controller.addAgent("a");
+    await controller.refresh();
+    await controller.refresh();
+    assert.deepEqual(known, [undefined, 1, undefined], fault);
+    assert.deepEqual(history, [["one", "two"], ["one", "two"]], fault);
+    controller.stop();
+  }
+});
+
+test("a repeated invalid patch waits for the scheduled retry instead of refetching in a loop", async () => {
+  const known: (number | undefined)[] = [];
+  const delays: number[] = [];
+  const controller = createCommentSyncController<string>({
+    async sync({ agents: [{ revision }] }) {
+      known.push(revision);
+      if (known.length > 3) throw new Error("Unbounded reads");
+      return { epoch: "e", buckets: [{
+        agentId: "a", revision: known.length, deleted: [], comments: ["ok"],
+        ...(known.length > 1 && { patch: { length: 10, prefix: 10, suffix: 0 } }),
+      }] };
+    },
+    hydrate(_, comments) { assert.deepEqual(comments, ["ok"]); },
+    hasPendingSaves: () => false, random: () => 0,
+    schedule: (_, delay) => { delays.push(delay); return {} as ReturnType<typeof setTimeout>; },
+    cancel() {},
+  });
+  controller.addAgent("a");
+  controller.setLive(true);
+  controller.start();
+  await controller.refresh();
+  await controller.refresh();
+  assert.deepEqual(known, [undefined, 1, undefined]);
+  assert.equal(controller.snapshot("a"), undefined);
+  assert.deepEqual(delays, [30_000]);
+  controller.stop();
+});
+
 test("dirty buckets are not hydrated and refresh as soon as their save settles", async () => {
   let dirty = true;
   let calls = 0;

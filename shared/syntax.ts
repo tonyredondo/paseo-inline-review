@@ -120,13 +120,53 @@ export function normalizeLanguage(language: string): string {
   return typeof alias === "string" ? alias : key;
 }
 
+// Bit flags can overlap. For example, '#' starts a comment in Python but
+// is an identifier character inside a word. CSS has different word boundaries.
+const LETTER = 1;
+const DIGIT = 2;
+const IDENTIFIER = 4;
+const NUMBER_PART = 8;
+const QUOTE = 16;
+const COMMENT = 32;
+const STRUCTURE = 64;
+const WORD_START = LETTER | IDENTIFIER;
+const WORD_CHAR = WORD_START | DIGIT;
+const NUMERIC = DIGIT | NUMBER_PART;
+const MULTILINE = COMMENT | QUOTE | STRUCTURE;
+
+function characterKinds(config: ReturnType<typeof profile>, language: string): Uint8Array {
+  const kinds = new Uint8Array(128);
+  function mark(chars: string, flag: number) {
+    for (const ch of chars) kinds[ch.charCodeAt(0)] |= flag;
+  }
+  mark("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", LETTER);
+  mark("0123456789", DIGIT);
+  mark("._", NUMBER_PART);
+  mark(language === "css" ? "-" : "_#$", IDENTIFIER);
+  for (const delim of config.stringDelims) mark(delim[0], QUOTE);
+  for (const prefix of config.lineComments) mark(prefix[0], COMMENT);
+  for (const [open] of config.blockComments) mark(open[0], COMMENT);
+  if (language === "html") mark("<>", STRUCTURE);
+  if (language === "css") mark("{}", STRUCTURE);
+  if (language === "ps" || language === "sh") mark("-", STRUCTURE);
+  return kinds;
+}
+
+type Word = { readonly value: string; readonly type: "keyword" | "function" };
+
+// Most identifiers are user-defined. Narrow the dictionary by length and
+// the two ASCII end characters, then verify every character in place.
+function wordKey(text: string, start: number, end: number): number {
+  return ((end - start) * 128 + text.charCodeAt(start)) * 128 + text.charCodeAt(end - 1);
+}
+
 type ScannerTemplate = {
-  keywordSet: Set<string>;
+  kinds: Readonly<Uint8Array>;
+  dictionary: ReadonlyMap<number, readonly Word[]>;
   lineComments: string[];
   blockComments: [string, string][];
   stringDelims: string[];
   caseInsensitive: boolean;
-  builtinSet: Set<string>;
   /** HTML mode: tag names, attributes and text need structural context. */
   isHtml?: boolean;
   /** CSS mode: brace depth separates selectors from properties. */
@@ -180,11 +220,21 @@ function scannerTemplate(language: string): ScannerTemplate | null {
   const packed = PACKED_FAMILIES[language];
   if (!Array.isArray(packed)) return null;
   const config = profile(packed[2]);
-  const normalize = (word: string): string => config.caseInsensitive ? word.toLowerCase() : word;
+  const dictionary = new Map<number, Word[]>();
+  function insert(value: string, type: Word["type"]) {
+    if (config.caseInsensitive) value = value.toLowerCase();
+    const key = wordKey(value, 0, value.length);
+    const bucket = dictionary.get(key);
+    if (bucket) bucket.push({ value, type });
+    else dictionary.set(key, [{ value, type }]);
+  }
+  // The first exact match wins, including words found in both lists.
+  for (const word of words(packed[0])) insert(word, "keyword");
+  for (const word of words(packed[1])) insert(word, "function");
   const template: ScannerTemplate = {
     ...config,
-    keywordSet: new Set(words(packed[0]).map(normalize)),
-    builtinSet: new Set(words(packed[1]).map(normalize)),
+    dictionary,
+    kinds: characterKinds(config, language),
     isHtml: language === "html",
     isCss: language === "css",
   };
@@ -226,120 +276,173 @@ export function highlightCode(code: string, language: string): CodeToken[][] {
   if (!template) {
     return code.split("\n").map(line => line ? [{ type: "plain" as const, text: line }] : []);
   }
-  // Match whole identifiers and numbers. Only punctuation that can open a
-  // delimiter or change structure needs a visit. Keep the cursor local.
-  const scan = template.isCss
-    ? /[A-Za-z-][A-Za-z0-9-]*|\d[\d_.]*[a-zA-Z]*|["'/{}]/g
-    : /[A-Za-z_#$][A-Za-z0-9_#$]*|\d[\d_.]*[a-zA-Z]*|["'`/;<>-]/g;
-  const call = /\s*\(/y;
-  const property = template.isHtml ? /\s*=/y : /\s*:/y;
-  function follows(pattern: RegExp, start = scan.lastIndex) {
-    // Sticky matching checks only this offset without slicing the whole tail.
-    pattern.lastIndex = start;
-    return pattern.test(code);
-  }
+  return tokenize(template, code, normalized);
+}
 
+function lookup(dictionary: ScannerTemplate["dictionary"], text: string, start: number, end: number) {
+  const bucket = dictionary.get(wordKey(text, start, end));
+  if (bucket) {
+    for (let i = 0; i < bucket.length; i++) {
+      if (text.startsWith(bucket[i].value, start)) return bucket[i];
+    }
+  }
+}
+
+function follows(code: string, offset: number, expected: string): boolean {
+  const target = expected.charCodeAt(0);
+  while (offset < code.length) {
+    const ch = code.charCodeAt(offset++);
+    if (ch === target) return true;
+    if (ch === 32 || (ch >= 9 && ch <= 13)) continue;
+    if (ch < 128 || !/\s/.test(code[offset - 1])) return false;
+  }
+  return false;
+}
+
+function endOfComment(template: ScannerTemplate, code: string, start: number): number {
+  for (const [open, close] of template.blockComments) {
+    if (!code.startsWith(open, start)) continue;
+    const end = code.indexOf(close, start);
+    return end < 0 ? code.length : end + close.length;
+  }
+  for (const prefix of template.lineComments) {
+    if (!code.startsWith(prefix, start)) continue;
+    const end = code.indexOf("\n", start);
+    return end < 0 ? code.length : end;
+  }
+  return -1;
+}
+
+function endOfString(template: ScannerTemplate, code: string, start: number): number {
+  for (const delim of template.stringDelims) {
+    if (!code.startsWith(delim, start)) continue;
+    // An odd run of backslashes escapes just the first quote. Resume one
+    // character later because triple-quoted strings may overlap there.
+    let end = code.indexOf(delim, start + delim.length);
+    while (end !== -1) {
+      let before = end;
+      while (code[before - 1] === "\\") before--;
+      if ((end - before) % 2 === 0) return end + delim.length;
+      end = code.indexOf(delim, end + 1);
+    }
+    return code.length;
+  }
+  return -1;
+}
+
+function runEnd(kinds: ScannerTemplate["kinds"], code: string, offset: number, mask: number): number {
+  while (offset < code.length && (kinds[code.charCodeAt(offset)] & mask)) offset++;
+  return offset;
+}
+
+function tokenize(template: ScannerTemplate, code: string, language: string): CodeToken[][] {
+  const { kinds, dictionary } = template;
   const lines: CodeToken[][] = [];
-  let current: CodeToken[] = [];
+  let row: CodeToken[] = [];
   let inTag = false;
   let firstWordInTag = false;
   let braceDepth = 0;
-  let plainStart = 0;
-  let newline = code.indexOf("\n");
+  let plain = 0;
+  let offset = 0;
 
-  function append(type: CodeTokenType, start: number, end: number) {
-    if (start >= end) return;
-    const text = code.slice(start, end);
-    const previous = current[current.length - 1];
-    if (previous?.type === type) previous.text += text;
-    else current.push({ type, text });
-  }
-
-  // Token ranges are contiguous. Find each line break once, including
-  // consecutive empty rows in a multiline comment or string.
-  function push(type: CodeTokenType, start: number, end: number) {
-    while (newline >= 0 && newline < end) {
-      append(type, start, newline);
-      lines.push(current);
-      current = [];
-      start = newline + 1;
-      newline = code.indexOf("\n", start);
-    }
-    append(type, start, end);
-  }
-
-  function mark(type: CodeTokenType, start: number, end = scan.lastIndex) {
-    push("plain", plainStart, start);
-    push(type, start, end);
-    plainStart = scan.lastIndex = end;
-  }
-
-  for (let match; (match = scan.exec(code));) {
-    const word = match[0];
-    const ch = word[0];
-    const start = match.index;
-    if (ch === '"' || ch === "'" || ch === "`") {
-      const delim = template.stringDelims.find(d => code.startsWith(d, start));
-      if (!delim) continue;
-      let j = start + delim.length;
-      while (j < code.length && !code.startsWith(delim, j)) {
-        j += code[j] === "\\" ? 2 : 1;
+  // Defer plain text until a colored token or a newline ends its run.
+  // Only ASCII characters can start tokens. Keep all other text verbatim.
+  while (offset < code.length) {
+    const start = offset;
+    const ch = code.charCodeAt(offset++);
+    if (ch <= 32) {
+      if (ch === 32 && code.charCodeAt(offset) === 32) {
+        while (offset < code.length && code.charCodeAt(offset) === 32) offset++;
+      } else if (ch === 10) {
+        if (plain < start) row.push({ type: "plain", text: code.slice(plain, start) });
+        lines.push(row);
+        row = [];
+        plain = offset;
       }
-      const end = Math.min(code.length, j + delim.length);
-      const key = normalized === "json" && follows(property, end);
-      mark(key ? "type" : "string", start, end);
       continue;
     }
-    if (ch === "/" || ch === "<" || ch === "#" || ch === "-" || ch === ";") {
-      const block = template.blockComments.find(([open]) => code.startsWith(open, start));
-      if (block) {
-        const end = code.indexOf(block[1], start);
-        mark("comment", start, end < 0 ? code.length : end + block[1].length);
-        continue;
+    const kind = kinds[ch];
+    if (!kind) continue;
+    let type: CodeTokenType | undefined;
+    let word: string | undefined;
+    const commentEnd = kind & COMMENT ? endOfComment(template, code, start) : -1;
+    if (commentEnd >= 0) {
+      offset = commentEnd;
+      type = "comment";
+    } else if (kind === DIGIT) {
+      offset = runEnd(kinds, code, offset, NUMERIC);
+      offset = runEnd(kinds, code, offset, LETTER);
+      type = "number";
+    } else if (kind & WORD_START) {
+      offset = runEnd(kinds, code, offset, WORD_CHAR);
+      if (template.isHtml) {
+        if (!inTag) continue;
+        if (firstWordInTag) {
+          type = "tag";
+          firstWordInTag = false;
+        } else if (follows(code, offset, "=")) type = "type";
+      } else if (template.isCss) {
+        if (follows(code, offset, ":")) type = "function";
+        else if (!braceDepth) type = "type";
+      } else {
+        const match = template.caseInsensitive
+          ? lookup(dictionary, code.slice(start, offset).toLowerCase(), 0, offset - start)
+          : lookup(dictionary, code, start, offset);
+        if (match) {
+          type = match.type;
+          if (!template.caseInsensitive) word = match.value;
+        } else {
+          if (follows(code, offset, "(")) type = "function";
+          else if (code[start] === "$") type = "keyword";
+          else if (ch >= 65 && ch <= 90) type = /^[A-Z][A-Z0-9_]{2,}$/.test(code.slice(start, offset)) ? "number" : "type";
+        }
       }
-      if (template.lineComments.some(prefix => code.startsWith(prefix, start))) {
-        const end = code.indexOf("\n", start);
-        mark("comment", start, end < 0 ? code.length : end);
-        continue;
-      }
-    }
-    if (ch >= "0" && ch <= "9") {
-      mark("number", start);
+    } else if (kind & QUOTE) {
+      const end = endOfString(template, code, start);
+      if (end < 0) continue;
+      offset = end;
+      type = language === "json" && follows(code, offset, ":") ? "type" : "string";
     } else if (template.isHtml) {
-      if (ch === "<") {
+      if (code[start] === "<") {
         if (code[start + 1] === "!") {
           const end = code.indexOf(">", start);
-          mark("meta", start, end < 0 ? code.length : end + 1);
-        } else {
-          inTag = firstWordInTag = true;
-        }
-      } else if (ch === ">") {
-        inTag = false;
-      } else if (inTag && /[A-Za-z_#$]/.test(ch)) {
-        if (firstWordInTag) {
-          mark("tag", start);
-          firstWordInTag = false;
-        } else if (follows(property)) mark("type", start);
-      }
+          offset = end < 0 ? code.length : end + 1;
+          type = "meta";
+        } else inTag = firstWordInTag = true;
+      } else if (code[start] === ">") inTag = false;
     } else if (template.isCss) {
-      if (ch === "{") braceDepth++;
-      else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
-      else if (ch !== "/") {
-        if (follows(property)) mark("function", start);
-        else if (!braceDepth) mark("type", start);
-      }
-    } else if (ch === "-" && (normalized === "sh" || normalized === "ps")) {
+      if (code[start] === "{") braceDepth++;
+      else if (code[start] === "}") braceDepth = Math.max(0, braceDepth - 1);
+    } else if (kind & STRUCTURE) {
       const flag = /^-{1,2}[A-Za-z][\w-]*/.exec(code.slice(start));
-      if (flag) mark("meta", start, start + flag[0].length);
-    } else if (/[A-Za-z_#$]/.test(ch)) {
-      const probe = template.caseInsensitive ? word.toLowerCase() : word;
-      if (template.keywordSet.has(probe)) mark("keyword", start);
-      else if (template.builtinSet.has(probe) || follows(call)) mark("function", start);
-      else if (ch === "$") mark("keyword", start);
-      else if (ch >= "A" && ch <= "Z") mark(/^[A-Z][A-Z0-9_]{2,}$/.test(word) ? "number" : "type", start);
+      if (flag) {
+        offset = start + flag[0].length;
+        type = "meta";
+      }
     }
+
+    if (!type) continue;
+    const text = word ?? code.slice(start, offset);
+    if (plain < start) row.push({ type: "plain", text: code.slice(plain, start) });
+    const adjacent = plain === start && row.length && row[row.length - 1].type === type;
+    if (kind & MULTILINE && text.includes("\n")) {
+      const parts = text.split("\n");
+      if (adjacent) row[row.length - 1].text += parts[0];
+      else row.push({ type, text: parts[0] });
+      lines.push(row);
+      for (let i = 1; i < parts.length - 1; i++) {
+        lines.push(parts[i] ? [{ type, text: parts[i] }] : []);
+      }
+      const last = parts[parts.length - 1];
+      row = last ? [{ type, text: last }] : [];
+    } else if (adjacent) {
+      row[row.length - 1].text += text;
+    } else {
+      row.push({ type, text });
+    }
+    plain = offset;
   }
-  push("plain", plainStart, code.length);
-  lines.push(current);
+  if (plain < code.length) row.push({ type: "plain", text: code.slice(plain) });
+  lines.push(row);
   return lines;
 }

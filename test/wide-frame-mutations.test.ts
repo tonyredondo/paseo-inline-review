@@ -90,12 +90,16 @@ test("a style rewrite inside a message repairs only that message subtree", () =>
   assert.deepEqual(result.scopes, [message]);
 });
 
-test("streaming styles inside plugin-rendered agent rows do not wake DOM card repair", () => {
+test("streaming styles inside plugin-rendered agent rows do not wake DOM card repair", t => {
   const agentCard = element("none", [], true);
   const child = element();
   child.parentElement = agentCard;
 
-  const result = classify([{ target: child, attributeName: "style", addedNodes: [] }]);
+  const addedNodes: FakeNode[] = [];
+  const from = t.mock.method(Array, "from");
+  const result = classify([{ target: child, attributeName: "style", addedNodes }]);
+  from.mock.restore();
+  assert.ok(!from.mock.calls.some(call => call.arguments[0] === addedNodes));
   assert.equal(result.repairWidenedStyles, false);
   assert.deepEqual(result.scopes, []);
 });

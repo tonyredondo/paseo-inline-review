@@ -1,4 +1,5 @@
 import { appendReviewParagraph, isImageParagraph, locateReviewComment, type CommentAnchor } from "../shared/review.ts";
+import { detachSnapshotRange } from "./stream-text.ts";
 import { createStableReferenceDefinitions } from "./markdown-stream.ts";
 import { createBlockScanner, reviewParagraphSource } from "../shared/markdown-parse.ts";
 
@@ -39,12 +40,10 @@ export function createStableParagraphs() {
   const definitions = createStableReferenceDefinitions();
   const imageRefs = new Map<number, Set<string>>();
   const images = new Set<number>();
-  let refs = new Map<string, string>();
-  let previousText = "";
   let processedOffset = 0;
   let committed: string[] = [];
   let grouped: string[] = [];
-  let currentLines: string[] = [];
+  let currentStart = -1;
   let scope = createBlockScanner();
   let lastResult: string[] = [];
   let wasStreaming: boolean | undefined;
@@ -61,13 +60,13 @@ export function createStableParagraphs() {
     processedOffset = 0;
     committed = [];
     grouped = [];
-    currentLines = [];
+    currentStart = -1;
     scope = createBlockScanner();
   }
 
   function classify(index: number, labels: Map<string, string>): void {
     const chunk = committed[index];
-    if (!chunk.includes("![")) return;
+    if (!chunk.startsWith("![") && !chunk.startsWith("[![")) return;
     const keys = new Set<string>();
     if (isImageParagraph(chunk, labels, keys)) images.add(index);
     else images.delete(index);
@@ -78,43 +77,32 @@ export function createStableParagraphs() {
     appendReviewParagraph(grouped, committed[index], images.has(index - 1), images.has(index));
   }
 
-  function commitCurrent(): void {
-    if (currentLines.length === 0) return;
-    const chunk = reviewParagraphSource(currentLines.join("\n"));
+  function commit(source: string): void {
+    const chunk = reviewParagraphSource(source);
     if (chunk.length > 0) {
       const index = committed.length;
       committed.push(chunk);
-      classify(index, refs);
+      classify(index, stream.refs);
       appendCommitted(index);
     }
-    currentLines = [];
-  }
-
-  function processCompleteLine(line: string): void {
-    scope.read(line);
-    if (!scope.inside && line.trim().length === 0) {
-      commitCurrent();
-      return;
-    }
-    currentLines.push(line);
   }
 
   function update(text: string, streaming = false): string[] {
     diagnostics.updates += 1;
-    if (wasStreaming === streaming && text === previousText) return lastResult;
+    if (wasStreaming === streaming && text === stream.text) return lastResult;
     const next = definitions.update(text, streaming);
     // Both scanners consume the same snapshots. Reuse the exact prefix check.
     const { appendStart } = definitions;
     if (appendStart === null) {
       reset();
       diagnostics.fullRebuilds += 1;
-    } else if (next !== refs) {
+    } else if (next !== stream.refs) {
       // Changing a URL does not split a gallery. Only the presence of
       // a referenced label changes whether its paragraph contains text.
       let regroup = false;
       for (const [index, keys] of imageRefs) {
         for (const key of keys) {
-          if (refs.has(key) === next.has(key)) continue;
+          if (stream.refs.has(key) === next.has(key)) continue;
           const wasImage = images.has(index);
           classify(index, next);
           if (images.has(index) !== wasImage) regroup = true;
@@ -126,35 +114,55 @@ export function createStableParagraphs() {
         for (let i = 0; i < committed.length; i++) appendCommitted(i);
       }
     }
-    refs = next;
+    stream.refs = next;
     wasStreaming = streaming;
 
+    let batch: string | undefined;
+    // A snapshot can finish many paragraphs. Detach their shared range
+    // once, only when we have something to keep across updates.
+    const base = currentStart < 0 ? processedOffset : currentStart;
     let cursor = processedOffset;
     for (let newline = text.indexOf("\n", appendStart ?? 0); newline !== -1; newline = text.indexOf("\n", cursor)) {
       const line = text.slice(cursor, newline);
       diagnostics.inspectedCharacters += line.length + 1;
-      processCompleteLine(line);
+      if (line) scope.read(line);
+      if ((!line || !line.trim()) && !scope.inside) {
+        if (currentStart >= 0) {
+          batch ??= base ? detachSnapshotRange(text.slice(base)) : text;
+          // Exclude the newline immediately before the blank separator.
+          commit(batch.slice(currentStart - base, cursor - base - 1));
+        }
+        currentStart = -1;
+      } else if (currentStart < 0) {
+        currentStart = cursor;
+      }
       cursor = newline + 1;
     }
     processedOffset = cursor;
 
-    const suffix = text.slice(processedOffset);
-    const pendingLines = suffix.length > 0 ? [...currentLines, suffix] : currentLines;
-    const source = pendingLines.join("\n");
+    // As with joining complete lines, omit the last line break until
+    // more text arrives. Keep internal blank lines in fences and details.
+    const source = currentStart < 0 ? text.slice(processedOffset)
+      : text.slice(currentStart, processedOffset === text.length ? -1 : text.length);
     diagnostics.materializedCharacters += source.length;
     const pending = reviewParagraphSource(source);
-    lastResult = [...grouped];
-    if (pending.length > 0) appendReviewParagraph(lastResult, pending, images.has(committed.length - 1), isImageParagraph(pending, refs));
-    previousText = text;
+    if (pending && !images.has(committed.length - 1)) {
+      lastResult = grouped.concat([pending]);
+    } else {
+      lastResult = grouped.slice();
+      if (pending) appendReviewParagraph(lastResult, pending, true, isImageParagraph(pending, stream.refs));
+    }
+    stream.text = text;
     return lastResult;
   }
 
-  return {
+  const stream = {
     update,
-    get text() { return previousText; },
-    get refs() { return refs; },
+    text: "",
+    refs: new Map<string, string>(),
     diagnostics(): StableParagraphDiagnostics {
       return { ...diagnostics };
     },
   };
+  return stream as Readonly<typeof stream>;
 }

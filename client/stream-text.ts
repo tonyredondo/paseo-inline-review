@@ -6,6 +6,15 @@ export function hasTextPrefix(text: string, previous: string): boolean {
   return text.slice(0, previous.length) === previous;
 }
 
+/**
+ * Keep a small, long-lived part of an incoming snapshot. A slice can pin
+ * the entire original string in V8. Adding a disposable delimiter before
+ * slicing again lets the engine back this range with its own short string.
+ */
+export function detachSnapshotRange(value: string): string {
+  return (value + "\n").slice(0, -1);
+}
+
 export function createStreamingTextCoalescer({
   publish,
   delayMs = 50,

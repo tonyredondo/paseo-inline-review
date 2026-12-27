@@ -22,9 +22,10 @@ const bridge = {
   agents: [] as { id: string; hostId: string; title: string; status?: string; cwd?: string; workspaceId?: string }[],
   send: undefined as ((message: string, options: { activeTurnBehavior: string }) => Promise<void>) | undefined,
   loadImages: async (_input: unknown) => ({ status: "ready", images: [{ path: "/daemon/photo.png", alt: "Image" }] }),
+  history: undefined as ((input: unknown) => Promise<unknown>) | undefined,
 };
 const hostModules: Record<string, string> = {
-  react: `export const Fragment='Fragment', memo=fn=>fn, useMemo=(fn,deps)=>__bridge.current.memo(fn,deps), useCallback=fn=>fn;
+  react: `export const Fragment='Fragment', memo=fn=>fn, useMemo=(fn,deps)=>__bridge.current.memo(fn,deps), useCallback=(fn,deps)=>useMemo(()=>fn,deps);
     export const useState=value=>__bridge.current.state(value), useRef=value=>__bridge.current.ref(value);
     export const useEffect=(effect,deps)=>__bridge.current.effect(effect,deps), useLayoutEffect=useEffect;
     export const useSyncExternalStore=(_subscribe,snapshot)=>snapshot();`,
@@ -35,7 +36,12 @@ const hostModules: Record<string, string> = {
   "@getpaseo/plugin/client": `export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null,
       useTabState=(tab,schema,fallback)=>__bridge.current.state(fallback), defineTranslations=v=>v,
       useTranslation=({resources})=>__bridge.current.memo(()=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources.en[key]??resources.en[key+(args.count===1?'_one':'_other')])}),[resources]);
-    export const useRpc=contract=>contract.name==='review.user-images'?__bridge.loadImages:()=>{}, usePaseo=()=>__bridge.paseo??({agents:{ref:()=>({send:__bridge.send,timeline:{subscribe:()=>Object.assign(()=>{},{ready:new Promise(()=>{})})}})}});
+    const unavailable=async()=>{throw new Error('Unknown RPC method: review.history-page')};
+    const noBatch=async()=>{throw new Error('Unknown RPC method: review.user-image-lookups')};
+    export const useRpc=contract=>contract.name==='review.history-page'?__bridge.history??unavailable:
+      contract.name==='review.user-image-lookups'?noBatch:contract.name==='review.user-images'?__bridge.loadImages:()=>{};
+    const installation={agents:{ref:()=>({send:__bridge.send,timeline:{subscribe:()=>Object.assign(()=>{},{ready:new Promise(()=>{})})}})}};
+    export const usePaseo=()=>__bridge.paseo??installation;
     export const useSettings=contract=>__bridge.settings===undefined ? {status:'loading'} : {status:'ready',values:contract.schema.parse(__bridge.settings)};
     export const useHosts=()=>[{serverId:"remote",label:"Build Mac"}],
       useAgents=({hosts,where})=>__bridge.agents.filter(a=>hosts.includes(a.hostId)&&where(a)),
@@ -210,7 +216,7 @@ test("pressing quick send on a running agent queues one review without opening a
 test("the reader keeps a stable snapshot until refresh and invalidates on rewind or reconnect", async () => {
   const scope = new HookScope();
   let send!: (event: object) => void;
-  let subscriptions = 0, reads = 0;
+  let subscriptions = 0, reads = 0, compactReads = 0;
   let prompt = "First";
   const timeline = {
     subscribe(onEvent: (event: object) => void) {
@@ -229,6 +235,14 @@ test("the reader keeps a stable snapshot until refresh and invalidates on rewind
     },
   };
   bridge.paseo = { agents: { ref: (id: string) => { assert.equal(id, "a"); return { timeline }; } } };
+  bridge.history = async input => {
+    compactReads++;
+    assert.deepEqual(JSON.parse(JSON.stringify(input)), { agentId: "a", view: "reader", direction: "tail", limit: 200 });
+    if (prompt === "First") throw new Error("Request failed: Plugin inline-review does not contribute RPC review.history-page");
+    if (prompt === "offline") throw new Error("gone");
+    return { epoch: "e", agentId: "a", hasOlder: false, startCursor: null,
+      entries: prompt ? [{ seqEnd: 1, item: { type: "user_message", text: prompt } }] : [] };
+  };
   const panel = module.exports.ResumePanel({ host: { id: "host" }, params: { agentId: "a" }, workspaceId: "w",
     layout: { platform: "ios", compact: true }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } });
   const render = () => descendants(scope.run(() => (panel.type as Card)(panel.props)));
@@ -246,6 +260,7 @@ test("the reader keeps a stable snapshot until refresh and invalidates on rewind
     assert.ok(render().some(el => el.type === "Loading"));
     await settle();
     assert.equal(current(), "First");
+    assert.equal(compactReads, 1);
     const { renderItem, data } = list()!.props;
     const row = (renderItem as Card)({ item: (data as object[])[1] });
     const rowScope = new HookScope();
@@ -259,6 +274,8 @@ test("the reader keeps a stable snapshot until refresh and invalidates on rewind
     assert.equal(reads, 1);
     refresh("Read updates"); await settle();
     assert.equal(current(), "New");
+    assert.equal(compactReads, 2);
+    assert.equal(reads, 1);
     assert.equal(subscriptions, 1);
     for (const type of ["rewind", "replacement", "subscription_restored"]) {
       send({ agentId: "a", event: { type } });
@@ -275,7 +292,7 @@ test("the reader keeps a stable snapshot until refresh and invalidates on rewind
     refresh("Retry"); await settle();
     assert.ok(render().some(el => el.props.children === "You haven’t sent a message in this chat yet."));
     assert.equal(subscriptions, 1);
-  } finally { scope.dispose(); bridge.paseo = undefined; }
+  } finally { scope.dispose(); bridge.paseo = undefined; bridge.history = undefined; }
   assert.equal(subscriptions, 0);
 });
 

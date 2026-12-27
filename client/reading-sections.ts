@@ -50,8 +50,12 @@ export function buildReadingPlan(
   if (!/^(?: {0,3}#{1,6}\s|(?:=+|-+)[ \t]*$)/m.test(source) ||
       /^(?:[ \t]*<(?:pre|code)\b|(?: {4}|\t)[ \t]*#{1,6}\s)/im.test(source)) return null;
 
-  const docs = paragraphs.map((text, i) => compileMarkdown(text, refs, `${identity}:${i}`));
-  const headings = docs.flatMap(doc => doc.blocks.filter(b => b.kind === "heading"));
+  const headings: Extract<Block, { kind: "heading" }>[] = [];
+  const docs = paragraphs.map((text, i) => {
+    const doc = compileMarkdown(text, refs, `${identity}:${i}`);
+    for (const block of doc.blocks) if (block.kind === "heading") headings.push(block);
+    return doc;
+  });
   if (headings.length < 2) return null;
   // A single H1 is the title, not a sibling of the sections below it.
   if (headings[0].level === 1 && headings.slice(1).every(b => b.level > 1)) headings.shift();
@@ -62,9 +66,11 @@ export function buildReadingPlan(
   const rows: Row[] = [];
   const titles = new Set<string>();
   let hasBody = false;
-  for (const [paragraph, doc] of docs.entries()) {
+  for (let paragraph = 0; paragraph < docs.length; paragraph++) {
+    const doc = docs[paragraph];
     const owners: number[] = [];
-    for (const [block, b] of doc.blocks.entries()) {
+    for (let block = 0; block < doc.blocks.length; block++) {
+      const b = doc.blocks[block];
       if (b.kind === "heading" && b.level === level) {
         const title = plainLabel(doc.inline(b.text), true)?.trim().replace(/\s+/g, " ");
         if (!title) return null;

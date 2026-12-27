@@ -12,7 +12,7 @@ type Entry = {
     messageId?: string;
     images?: readonly { path: string; fileName: string }[];
     status?: string;
-    agentMessage?: { event: string; sender: Sender; text: string };
+    agentMessage?: { event: string; sender?: Sender; text?: string };
   };
 };
 export type HistorySource = {
@@ -43,7 +43,7 @@ function message({ seqEnd: seq, timestamp, item }: Entry): ReaderRow | null {
   if (item.type === "assistant_message" && item.text?.trim()) return { seq, timestamp, kind: "reply", text: item.text };
   if (item.type === "tool_call" && item.status === "completed" && item.agentMessage?.event === "message") {
     const { sender, text } = item.agentMessage;
-    return { seq, timestamp, kind: "peer", text, sender };
+    if (sender && text !== undefined) return { seq, timestamp, kind: "peer", text, sender };
   }
   if (item.type === "error" && item.message) return { seq, timestamp, kind: "error", text: item.message };
   return null;

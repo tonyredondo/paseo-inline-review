@@ -280,19 +280,21 @@ export function createImagePreviewService({
       const quality = viewer ? 88 : Math.min(95, Math.max(35, input.quality ?? 78));
       const maxBytes = viewer ? Math.min(FILE_TRANSFER_CHUNK_BYTES, Math.max(1, input.maxBytes ?? FILE_TRANSFER_CHUNK_BYTES)) : IMAGE_THUMBNAIL_MAX_BYTES;
       const key = `${fileVersion}:${maxEdge}:${quality}:${maxBytes}`;
+      // The client may still hold the image after a daemon restart or
+      // eviction. Always cache/share the full result, then filter per caller.
+      const response = (result: ImagePreviewResult) => result.ok && input.knownFileVersion === fileVersion
+        ? { ...result, base64: undefined, unchanged: true } : result;
       const cached = cache.get(key);
       if (cached) {
         hits += 1;
         cache.delete(key);
         cache.set(key, cached);
-        return input.knownFileVersion === fileVersion
-          ? { ...cached, base64: undefined, unchanged: true }
-          : cached;
+        return response(cached);
       }
       const current = inFlight.get(key);
       if (current) {
         hits += 1;
-        return current;
+        return response(await current);
       }
       misses += 1;
       const operation = new Promise<ImagePreviewResult>((resolve) => {
@@ -313,7 +315,7 @@ export function createImagePreviewService({
         drain();
       }).finally(() => inFlight.delete(key));
       inFlight.set(key, operation);
-      return operation;
+      return response(await operation);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }

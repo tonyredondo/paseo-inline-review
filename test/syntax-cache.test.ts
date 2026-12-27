@@ -61,6 +61,47 @@ test("highlighting does not split every character of an indented line into rows"
   ]]);
 });
 
+test("ordinary identifiers and numbers do not allocate a regex match per token", t => {
+  const source = "const value23 = render(1234); ".repeat(120);
+  const exec = t.mock.method(RegExp.prototype, "exec");
+  const [row] = highlightCode(source, "ts");
+  exec.mock.restore();
+  assert.equal(row.map(token => token.text).join(""), source);
+  const scans = exec.mock.calls.filter(call => call.arguments[0] === source);
+  assert.ok(scans.length <= 1, `matched the source ${scans.length} times`);
+});
+
+test("the dictionary checks whole identifiers without slicing every unknown word", t => {
+  const source = "true type txpe trueish " + "localName ".repeat(120);
+  const slice = t.mock.method(String.prototype, "slice");
+  const [row] = highlightCode(source, "ts");
+  slice.mock.restore();
+  assert.deepEqual(row, [
+    { type: "keyword", text: "true" }, { type: "plain", text: " " },
+    { type: "keyword", text: "type" }, { type: "plain", text: source.slice(9) },
+  ]);
+  assert.ok(slice.mock.calls.length < 10, `sliced ${slice.mock.calls.length} times`);
+  assert.deepEqual(highlightCode("sEleCt sxxxxt", "sql"), [[
+    { type: "keyword", text: "sEleCt" }, { type: "plain", text: " sxxxxt" },
+  ]]);
+});
+
+test("string scanning skips long bodies but respects escaped and overlapping delimiters", t => {
+  const body = "block ".repeat(200);
+  const literal = '"""' + body + '\\' + '""""';
+  const start = t.mock.method(String.prototype, "startsWith");
+  const rows = highlightCode(literal + " + 3", "python");
+  start.mock.restore();
+  assert.ok(start.mock.callCount() < 20, "checked each character of the literal");
+  assert.deepEqual(rows, [[
+    { type: "string", text: literal }, { type: "plain", text: " + " }, { type: "number", text: "3" },
+  ]]);
+  const even = '"' + "\\".repeat(4) + '"';
+  assert.deepEqual(highlightCode(even + ' "open\\"', "js"), [[
+    { type: "string", text: even }, { type: "plain", text: " " }, { type: "string", text: '"open\\"' },
+  ]]);
+});
+
 test("token runs retain exact boundaries across comments, empty rows and adjacent strings", () => {
   const rows = (code: string, language: string) =>
     highlightCode(code, language).map(row => row.map(({ type, text }) => [type, text]));
@@ -75,5 +116,17 @@ test("token runs retain exact boundaries across comments, empty rows and adjacen
   ]);
   assert.deepEqual(rows('x = """a\n\nb""" # end', "python"), [
     [["plain", "x = "], ["string", '"""a']], [], [["string", 'b"""'], ["plain", " "], ["comment", "# end"]],
+  ]);
+  assert.deepEqual(rows("call\u00a0\n (0x8 9.5_ms $v) foo#tag # tail", "py"), [
+    [["function", "call"], ["plain", "\u00a0"]],
+    [["plain", " ("], ["number", "0x8"], ["plain", " "], ["number", "9.5_ms"], ["plain", " "],
+      ["keyword", "$v"], ["plain", ") foo#tag "], ["comment", "# tail"]],
+  ]);
+  assert.deepEqual(rows(".box-2 { --ink: 1.5rem; }", "css"), [
+    [["plain", "."], ["type", "box-2"], ["plain", " { "], ["function", "--ink"],
+      ["plain", ": "], ["number", "1.5rem"], ["plain", "; }"]],
+  ]);
+  assert.deepEqual(rows('{"sí"\u3000: "b"}', "json"), [
+    [["plain", "{"], ["type", '"sí"'], ["plain", "\u3000: "], ["string", '"b"'], ["plain", "}"]],
   ]);
 });

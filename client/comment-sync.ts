@@ -1,3 +1,5 @@
+import type { CommentPatch } from "../shared/review.ts";
+
 export type CommentSyncInput = {
   epoch?: string;
   agents: Array<{ agentId: string; revision?: number }>;
@@ -6,6 +8,7 @@ export type CommentSyncInput = {
 export type CommentSyncBucket<Comment> = {
   agentId: string;
   revision: number;
+  patch?: CommentPatch;
   comments: Comment[];
   deleted: string[];
 };
@@ -45,7 +48,10 @@ export function createCommentSyncController<Comment>({
 }) {
   // Only one batch can be in flight. A remount, a newer save or a pause
   // withdraws that batch's right to update the affected conversations.
-  const agents = new Map<string, { revision?: number; reading: boolean }>();
+  // Keep the accepted server array, separate from local drafts and edits.
+  // Its lifetime ends with the visible agent or the current daemon epoch.
+  type Snapshot = { revision: number; comments: Comment[] };
+  const agents = new Map<string, { snapshot?: Snapshot; reading: boolean }>();
   let epoch: string | undefined;
   let timer: Timer | null = null;
   let inFlight: Promise<void> | null = null;
@@ -90,7 +96,7 @@ export function createCommentSyncController<Comment>({
     const requested = [...agents.keys()].sort().map(agentId => {
       const state = agents.get(agentId)!;
       state.reading = true;
-      return { agentId, revision: state.revision };
+      return { agentId, revision: state.snapshot?.revision };
     });
     let result: CommentSyncResult<Comment>;
     try {
@@ -102,7 +108,7 @@ export function createCommentSyncController<Comment>({
     if (stopped || !active) return false;
     if (result.epoch !== epoch) {
       epoch = result.epoch;
-      for (const state of agents.values()) state.revision = undefined;
+      for (const state of agents.values()) state.snapshot = undefined;
     }
     for (const bucket of result.buckets) {
       const state = agents.get(bucket.agentId);
@@ -111,8 +117,27 @@ export function createCommentSyncController<Comment>({
         state.reading = false;
         continue;
       }
-      hydrate(bucket.agentId, bucket.comments, bucket.deleted);
-      state.revision = bucket.revision;
+      let comments = bucket.comments;
+      if (bucket.patch) {
+        const { length, prefix, suffix } = bucket.patch;
+        const previous = state.snapshot;
+        if (!previous || previous.revision + 1 !== bucket.revision ||
+            previous.comments.length !== length || prefix + suffix > length || bucket.deleted.length) {
+          state.snapshot = undefined;
+          state.reading = false;
+          onRead?.(bucket.agentId, false);
+          // Ask once without a revision. A second invalid response must
+          // use the ordinary retry delay instead of spinning in this flight.
+          if (!requested.some(row => row.agentId === bucket.agentId && row.revision !== undefined)) {
+            throw new Error("Missing comment snapshot");
+          }
+          queued = true;
+          continue;
+        }
+        comments = previous.comments.slice(0, prefix).concat(comments, previous.comments.slice(length - suffix));
+      }
+      hydrate(bucket.agentId, comments, bucket.deleted);
+      state.snapshot = { revision: bucket.revision, comments };
     }
     // Even an unchanged revision proves that the daemon could read the store.
     for (const { agentId } of requested) if (agents.get(agentId)?.reading) onRead?.(agentId, true);
@@ -162,7 +187,7 @@ export function createCommentSyncController<Comment>({
     },
     refresh,
     snapshot(agentId: string) {
-      const revision = agents.get(agentId)?.revision;
+      const revision = agents.get(agentId)?.snapshot?.revision;
       return epoch !== undefined && revision !== undefined ? { epoch, revision } : undefined;
     },
     get live() { return live; },

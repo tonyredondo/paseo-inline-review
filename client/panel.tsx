@@ -3,7 +3,7 @@ import type { PluginAgentPanelProps, PluginComposer } from "@getpaseo/plugin/cli
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { ReactNode } from "react";
 import {
-  useActionHandler, useActionScope, useComposers, useRpc, useSettings, useTabState,
+  useActionHandler, useActionScope, useComposers, usePaseo, useRpc, useSettings, useTabState,
   useWorkspace, useWorkspaceLayout,
 } from "@getpaseo/plugin/client";
 import { Loading, Modal, ScrollView, Shortcut, TextInput, useToast } from "@getpaseo/plugin/client/ui";
@@ -11,11 +11,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import {
   isMarkdownPath,
-  openLocalFileRpc,
   previewLanguage,
   shortenQuote,
   type ReviewComment,
 } from "../shared/review";
+import { openLocalFileRpc } from "./image-rpc";
+import type { OpenText } from "./bytes";
 import { classifyLocalFileLink, type LocalFileResolver, type LocalFileTarget } from "../shared/markdown-parse";
 import {
   clearAgent,
@@ -131,6 +132,7 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
   const [attempt, setAttempt] = useState(0);
   const [linked, setLinked] = useState<LocalFileTarget | null>(null);
   const [resolvedPath, setResolvedPath] = useState<string>();
+  const host = usePaseo();
   const openFile = useRpc(openLocalFileRpc);
   const [textView, setTextView] = useState<"source" | "preview">("source");
   const [state, setState] = useState<
@@ -140,7 +142,7 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
     | { kind: "binary"; size?: number; type?: string }
     | { kind: "pdf"; path: string; size: number; fileVersion: string }
     | { kind: "media"; size: number; type: string; fileVersion: string; attempt: number }
-    | { kind: "text"; size?: number; content: string; truncated: boolean }
+    | ({ kind: "text"; size?: number; truncated: boolean } & OpenText)
     | { kind: "image"; type: string; size?: number }
   >({ kind: "loading" });
   const canPreviewMarkdown = state.kind === "text" && isMarkdownPath(target.path);
@@ -182,7 +184,8 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
         } else if (result.ok && result.binary) {
           setState({ kind: "binary", type: result.previewType, size: result.size });
         } else if (result.ok) {
-          setState({ kind: "text", size: result.size, content: result.content ?? "", truncated: result.truncated ?? false });
+          setState({ kind: "text", size: result.size, content: result.content ?? "", truncated: result.truncated ?? false,
+            host, path: result.resolvedPath ?? target.path, fileVersion: result.fileVersion });
         } else {
           setState({ kind: "error", message: result.error });
         }
@@ -193,7 +196,7 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
     return () => {
       cancelled = true;
     };
-  }, [target.requestId, target.path, target.lineStart, target.lineEnd, openFile, attempt]);
+  }, [target.requestId, target.path, target.lineStart, target.lineEnd, openFile, host, attempt]);
 
   const styles = useMemo(
     () => ({
@@ -222,6 +225,7 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
     <View style={styles.root}>
       {linked && <FileRequest target={linked} {...{ workspaceId, agentId, theme, layout }} close={() => setLinked(null)} />}
       <FileToolbar path={resolvedPath ?? target.path} theme={theme} layout={layout} workspaceId={workspaceId}
+        text={state.kind === "text" && !state.truncated ? state : undefined}
         unavailable={state.kind === "error" || state.kind === "loading"}
         type={"type" in state ? state.type : undefined} size={"size" in state ? state.size : undefined}
         truncated={state.kind === "text" && state.truncated}

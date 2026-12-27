@@ -4,7 +4,8 @@ import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState } from "react";
 import { Image, Pressable, ScrollView, View } from "react-native";
-import { localImagePreviewRpc, type UserImageResult } from "../shared/review";
+import type { UserImageResult } from "../shared/review";
+import { localImagePreviewRpc } from "./image-rpc";
 import { retainImagePreview } from "./image-preview-store";
 import { ImageGallery } from "./image-gallery";
 

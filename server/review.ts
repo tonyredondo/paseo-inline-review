@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { open, readFile, mkdir, rename, unlink, writeFile } from "node:fs/promises";
@@ -20,6 +21,7 @@ import {
   saveCommentDeltaRpc,
   syncCommentsRpc,
   type CommentChange,
+  type CommentPatch,
   type ReviewComment,
 } from "../shared/review.ts";
 import { imageMimeType, imagePreviewService, readFileHeader, versionOf as fileVersion } from "./image-preview.ts";
@@ -43,7 +45,7 @@ let cache: Store | null = null;
 let loadPromise: Promise<Store> | null = null;
 let writeChain: Promise<unknown> = Promise.resolve();
 const syncEpoch = randomUUID();
-const agentRevisions = new Map<string, number>();
+const agentRevisions = new Map<string, { revision: number; patch?: CommentPatch }>();
 const pendingCounts = new Map<string, number>();
 let nextExpiry = Infinity;
 let expiryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -276,6 +278,17 @@ async function merge(store: Store, input: Mutation, now: number) {
   return next;
 }
 
+// Merge and expiry replace records immutably. Remember only offsets for
+// the last commit, never a copy of deleted or expired comment text.
+function changedRange(previous: ReviewComment[] = [], next: ReviewComment[] = []): CommentPatch | undefined {
+  const length = previous.length;
+  const common = Math.min(length, next.length);
+  let prefix = 0, suffix = 0;
+  while (prefix < common && previous[prefix] === next[prefix]) prefix++;
+  while (suffix < common - prefix && previous[length - 1 - suffix] === next[next.length - 1 - suffix]) suffix++;
+  return prefix || suffix ? { length, prefix, suffix } : undefined;
+}
+
 // Expiry shares the read/merge/rename transaction with saves. Never publish or
 // advance the visible revision until the replacement succeeds.
 async function commit(input?: Mutation) {
@@ -300,7 +313,10 @@ async function commit(input?: Mutation) {
     await persist(store);
     cache = store;
     for (const agentId of changed) {
-      agentRevisions.set(agentId, agentRevision(agentId, current) + 1);
+      agentRevisions.set(agentId, {
+        revision: agentRevision(agentId, current) + 1,
+        patch: changedRange(current.agents[agentId], store.agents[agentId]),
+      });
       updateCount(agentId, store.agents[agentId] ?? []);
     }
     for (const agentId of changed) publishChange(agentId);
@@ -387,7 +403,7 @@ export async function saveCommentDelta(
 
 function agentRevision(agentId: string, store: Store): number {
   const existing = agentRevisions.get(agentId);
-  if (existing !== undefined) return existing;
+  if (existing !== undefined) return existing.revision;
   return store.agents[agentId]?.length || store.deleted[agentId]?.length || store.expired[agentId] ? 1 : 0;
 }
 
@@ -402,10 +418,14 @@ export async function syncComments(
   const buckets = input.agents.flatMap(({ agentId, revision: knownRevision }) => {
     const revision = agentRevision(agentId, store);
     if (!epochChanged && knownRevision === revision) return [];
+    const comments = store.agents[agentId] ?? [];
+    const patch = input.acceptPatches && input.omitDeleted && !epochChanged && knownRevision === revision - 1
+      ? agentRevisions.get(agentId)?.patch : undefined;
     return [{
       agentId,
       revision,
-      comments: store.agents[agentId] ?? [],
+      ...(patch && { patch }),
+      comments: patch ? comments.slice(patch.prefix, comments.length - patch.suffix) : comments,
       deleted: input.omitDeleted ? [] : store.deleted[agentId] ?? [],
     }];
   });
@@ -452,7 +472,7 @@ export async function openLocalFile(
       ? { ...result, resolvedPath: absolutePath } : result;
   }
   if (input.mode === "image") {
-    return readLocalImage(absolutePath, input.optimizeImage, input.imageMaxBytes, input.fileVersion);
+    return readLocalImage(absolutePath, input);
   }
   if (input.mode !== "open") return { ok: false, error: "Unknown file action" };
   const command =
@@ -481,8 +501,11 @@ async function viewerPreview(path: string, maxBytes: number, stats: Stats) {
 }
 
 /** Returns one complete image, or confirms that its cached version is unchanged. */
-async function readLocalImage(absolutePath: string, optimizeImage = false, imageMaxBytes = MAX_READ_BYTES, knownFileVersion?: string): Promise<{
+async function readLocalImage(absolutePath: string, {
+  optimizeImage = false, imageMaxBytes = MAX_READ_BYTES, fileVersion: knownFileVersion, binaryImage,
+}: RpcInput<typeof openLocalFileRpc>): Promise<{
   ok: boolean;
+  original?: true;
   error?: string;
   size?: number;
   base64?: string;
@@ -524,7 +547,8 @@ async function readLocalImage(absolutePath: string, optimizeImage = false, image
     if (optimizeImage && process.platform === "darwin" && /^image\/(?:bmp|tiff|heic|avif)$/.test(mimeType)) {
       return await viewerPreview(absolutePath, maxBytes, stats);
     }
-    return { ok: true, size: stats.size, base64: content.toString("base64"), mimeType, fileVersion: finalVersion };
+    return { ok: true, ...(binaryImage && { original: true }), size: stats.size,
+      base64: content.toString("base64"), mimeType, fileVersion: finalVersion };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   } finally {
@@ -588,6 +612,9 @@ async function readLocalFile(
     return {
       ok: true,
       content: content.toString("utf8"),
+      // Only offer the open text as a download source if encoding it again
+      // reproduces every byte. Tiny files cost less than the metadata exchange.
+      ...(previewMetadata && size >= 1024 && size === bytesRead && isUtf8(content) && { fileVersion: fileVersion(stats) }),
       truncated,
       size,
     };

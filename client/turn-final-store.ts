@@ -52,9 +52,9 @@ type TimelineSubscriptionEvent = {
 
 interface TimelineHandle {
   subscribe(handler: (message: unknown) => void): (() => void) & { ready?: Promise<void> };
-  refetch(options?: {
-    direction?: string;
-    limit?: number;
+  refetch(options: {
+    direction: "tail" | "before";
+    limit: number;
     wholeTurns?: boolean;
     cursor?: TimelineCursor;
   }): Promise<TimelinePage>;
@@ -67,7 +67,7 @@ const INCREMENTAL_PUBLISH_MS = 50;
 type Entry = {
   kind: "user" | "assistant" | "tool" | "notice" | "reasoning";
   user?: TimelineUser;
-  cardKey?: string;
+  promptKey?: string;
   work?: "tool" | "trigger" | "progress";
   timestamp?: number;
   id: string | null;
@@ -76,7 +76,7 @@ type Entry = {
   seqStart: number;
   seq: number;
   previousSeq: number | null;
-  text: string | null;
+  readonly text: string | null;
 };
 
 type Activity = "above" | "below" | "both" | null;
@@ -125,7 +125,9 @@ function cardActivity(entries: Entry[], selection: Entry[]) {
   }
   for (let i = 0; i < entries.length; i++) {
     const row = entries[i];
-    const key = row.cardKey;
+    // Coalesced deltas need one key for the visible reply.
+    const answer = row.kind === "assistant";
+    const key = answer ? timelineCardKey("reply", row.id, row.timestamp ?? NaN) : row.promptKey;
     if (!key) continue;
     // Providers may reuse IDs or timestamps. Never move an ambiguous card.
     if (seen.has(key)) {
@@ -134,13 +136,12 @@ function cardActivity(entries: Entry[], selection: Entry[]) {
     }
     seen.add(key);
     if (!row.turnId) continue;
-    const answer = row.kind === "assistant";
     const previous = neighbor(i, -1);
     const next = neighbor(i, 1);
     // Paseo starts a visual turn at each user or peer prompt, even when
     // steered into the same run. A badge alone has no footer of its own.
     const footerBelow = next?.turnId && (
-      (next.cardKey && next.kind !== "assistant") ||
+      next.promptKey ||
       (next.work === "trigger" && next.turnId !== row.turnId)
     );
     // A trailing stream has no footer. Avoid publishing every delta's time.
@@ -180,6 +181,7 @@ const MEMORY_CITATION_END = "</oai-mem-citation>";
 
 /** Mirrors Paseo hiding from the first memory marker through a valid trailing close. */
 function stripTrailingHiddenAssistantMetadata(text: string): string {
+  if (!text.includes(MEMORY_CITATION_END)) return text;
   const normalized = text.replace(/\r\n/g, "\n");
   const closing = normalized.lastIndexOf(MEMORY_CITATION_END);
   if (closing < 0 || normalized.slice(closing + MEMORY_CITATION_END.length).trim().length > 0) {
@@ -202,7 +204,12 @@ function stripTrailingHiddenAssistantMetadata(text: string): string {
  * Markdown and whitespace stay significant.
  */
 function canonicalAssistantText(text: string): string {
-  const lines = stripTrailingHiddenAssistantMetadata(text).replace(/\r\n/g, "\n").split("\n");
+  return canonicalVisibleText(stripTrailingHiddenAssistantMetadata(text));
+}
+
+function canonicalVisibleText(text: string): string {
+  const normalized = text.includes("\r") ? text.replace(/\r\n/g, "\n") : text;
+  const lines = normalized.split("\n");
   let start = 0;
   let end = lines.length;
   const discardEdge = (line: string): boolean => {
@@ -211,6 +218,7 @@ function canonicalAssistantText(text: string): string {
   };
   while (start < end && discardEdge(lines[start])) start += 1;
   while (end > start && discardEdge(lines[end - 1])) end -= 1;
+  if (!start && end === lines.length) return normalized;
   return lines.slice(start, end).join("\n");
 }
 
@@ -266,19 +274,61 @@ interface AgentTurnIndex {
   diagnostics(): { tailEntries: number; liveEntries: number };
 }
 
+// The last minimum remains a lower bound after a deletion. For consecutive
+// integer sequences we can check its successor directly. Gaps and fractional
+// sequences fall back to the minimum over the bounded window.
+class TimelineWindow<T> extends Map<number, T> {
+  private low = Number.POSITIVE_INFINITY;
+  private integral = true;
+
+  override set(seq: number, entry: T): this {
+    if (!Number.isSafeInteger(seq)) this.integral = false;
+    if (seq < this.low) this.low = seq || 0; // Map normalizes -0.
+    return super.set(seq, entry);
+  }
+
+  override clear(): void {
+    this.low = Number.POSITIVE_INFINITY;
+    this.integral = true;
+    super.clear();
+  }
+
+  oldest(): number {
+    if (this.integral) {
+      if (this.has(this.low)) return this.low;
+      const next = this.low + 1;
+      if (this.has(next)) {
+        this.low = next;
+        return next;
+      }
+    }
+    let low = Number.POSITIVE_INFINITY;
+    this.integral = true;
+    for (const seq of this.keys()) {
+      if (!Number.isSafeInteger(seq)) this.integral = false;
+      low = Math.min(low, seq);
+    }
+    this.low = low;
+    return low;
+  }
+}
+
 function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTurnIndex {
   let activity: Map<string, Activity> | undefined;
   let finalTexts = new Set<string>();
   let finalTextById = new Map<string, string>();
   let finalTextByReusedId = new Map<string, Map<string, string>>();
   let finalTextByCanonicalText = new Map<string, string>();
+  // Parsing or merging an update produces a new entry. Unchanged rows
+  // keep their display text only as long as the index keeps the row.
+  const finalAnswers = new WeakMap<Entry, { visible: string; canonical: string }>();
   const olderEntries = new Map<number, Entry>();
-  const tailEntries = new Map<number, Entry>();
+  const tailEntries = new TimelineWindow<Entry>();
   const galleries = createTimelineGalleries(seq => tailEntries.get(seq) ?? olderEntries.get(seq));
-  const liveEntries = new Map<number, Entry | null>();
+  const liveEntries = new TimelineWindow<Entry | null>();
   let orderedEntries: Entry[] | null = null;
   let knownAssistantIds = new Set<string>();
-  let knownAssistantTexts = new Set<string>();
+  let knownAssistantTexts: string[] | Set<string> = [];
   let olderComplete = false;
   let olderCursor: TimelineCursor | null = null;
   let timelineEpoch: string | null = null;
@@ -342,8 +392,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     const delivery = type === "tool_call" && item.agentMessage?.event === "message" && item.status === "completed";
     return {
       kind: notice ? "notice" : type === "assistant_message" ? "assistant" : type === "user_message" ? "user" : "tool",
-      cardKey: type === "assistant_message" ? timelineCardKey("reply", id, time)
-        : type === "user_message" ? timelineCardKey("user", id ?? item.clientMessageId, time)
+      promptKey: type === "user_message" ? timelineCardKey("user", id ?? item.clientMessageId, time)
         : delivery ? timelineCardKey("peer", item.callId, time) : undefined,
       work: workRow(item),
       id,
@@ -378,8 +427,6 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     return {
       ...next,
       id: previous.id,
-      // The display keeps the message ID but takes the latest chunk's time.
-      cardKey: previous.id ? previous.cardKey : next.cardKey,
       // A raw provider ID may also identify another rendered sibling.
       idSafe: false,
       seqStart: previous.seqStart,
@@ -395,8 +442,9 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     if (entry.kind === "assistant" || entry.kind === "reasoning") {
       let prior = entry.seqStart - 1;
       // Only a named message can resume across plugin or notification rows.
-      while (entry.id !== null && tailEntries.get(prior)?.kind === "notice") prior--;
-      const merged = mergeDeltas(tailEntries.get(prior), entry);
+      let previous = tailEntries.get(prior);
+      while (entry.id !== null && previous?.kind === "notice") previous = tailEntries.get(--prior);
+      const merged = mergeDeltas(previous, entry);
       if (merged) {
         tailEntries.delete(prior);
         entry = merged;
@@ -484,11 +532,14 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
   function invalidateEntries(): void {
     orderedEntries = null;
     knownAssistantIds = new Set();
-    knownAssistantTexts = new Set();
+    // Keep the exact snapshot, including shadowed rows from older pages.
+    // Hash long replies only when an anonymous row actually asks for one.
+    const texts: string[] = [];
+    knownAssistantTexts = texts;
     const indexAssistant = (entry: Entry): void => {
       if (entry.kind !== "assistant") return;
       if (entry.id !== null) knownAssistantIds.add(entry.id);
-      if (entry.text !== null) knownAssistantTexts.add(entry.text);
+      if (entry.text !== null) texts.push(entry.text);
     };
     for (const entry of olderEntries.values()) indexAssistant(entry);
     for (const entry of tailEntries.values()) indexAssistant(entry);
@@ -496,15 +547,20 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
 
   function allEntries(): Entry[] {
     if (orderedEntries) return orderedEntries;
-    const merged = new Map(olderEntries);
-    for (const [seq, entry] of tailEntries) merged.set(seq, entry);
+    // The tail already has all entries until an older page is requested.
+    const merged = olderEntries.size ? new Map(olderEntries) : tailEntries;
+    if (olderEntries.size) {
+      for (const [seq, entry] of tailEntries) merged.set(seq, entry);
+    }
     orderedEntries = [...merged.values()].sort((a, b) => a.seq - b.seq);
     return orderedEntries;
   }
 
   function isKnown(request: { id: string | null; text: string | null }): boolean {
     if (request.id !== null) return knownAssistantIds.has(request.id);
-    return request.text !== null && knownAssistantTexts.has(request.text);
+    if (request.text === null) return false;
+    if (Array.isArray(knownAssistantTexts)) knownAssistantTexts = new Set(knownAssistantTexts);
+    return knownAssistantTexts.has(request.text);
   }
 
   function effectiveAgentStatus(): string | undefined {
@@ -544,8 +600,13 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     for (const entry of selection) {
       if (!entry.text) continue;
       nextTexts.add(entry.text);
-      const canonical = canonicalAssistantText(entry.text);
-      const visible = stripTrailingHiddenAssistantMetadata(entry.text);
+      let answer = finalAnswers.get(entry);
+      if (!answer) {
+        const visible = stripTrailingHiddenAssistantMetadata(entry.text);
+        answer = { visible, canonical: canonicalVisibleText(visible) };
+        finalAnswers.set(entry, answer);
+      }
+      const { visible, canonical } = answer;
       if (canonical) nextTextByCanonicalText.set(canonical, visible);
       if (!entry.id) continue;
       if (entry.idSafe && messages.get(entry.id) === entry) {
@@ -840,22 +901,14 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
 
   function trimIncrementalTail(): void {
     let tailTrimmed = false;
-    let firstRetained: number | undefined;
     while (tailEntries.size > INITIAL_TAIL_ENTRIES) {
-      let oldest = Number.POSITIVE_INFINITY;
-      for (const seq of tailEntries.keys()) oldest = Math.min(oldest, seq);
+      const oldest = tailEntries.oldest();
       if (!Number.isFinite(oldest)) break;
       tailEntries.delete(oldest);
       tailTrimmed = true;
     }
-    if (tailTrimmed) {
-      for (const seq of tailEntries.keys()) {
-        firstRetained = firstRetained === undefined ? seq : Math.min(firstRetained, seq);
-      }
-    }
     while (liveEntries.size > INITIAL_TAIL_ENTRIES) {
-      let oldest = Number.POSITIVE_INFINITY;
-      for (const seq of liveEntries.keys()) oldest = Math.min(oldest, seq);
+      const oldest = liveEntries.oldest();
       if (!Number.isFinite(oldest)) break;
       // Preserve the prefix of a long stream when the raw replay buffer
       // fills up. Later snapshots can still absorb individual recent deltas.
@@ -863,8 +916,8 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       if (merged) liveEntries.set(oldest + 1, merged);
       liveEntries.delete(oldest);
     }
-    if (tailTrimmed && timelineEpoch && firstRetained !== undefined) {
-      olderCursor = { epoch: timelineEpoch, seq: firstRetained };
+    if (tailTrimmed && timelineEpoch) {
+      olderCursor = { epoch: timelineEpoch, seq: tailEntries.oldest() };
       olderComplete = false;
     }
   }
@@ -1230,16 +1283,16 @@ function hasRenderableText(text: string, previous?: TurnFinalFragment): boolean 
 function affectedFragmentSources(
   agentId: string,
   sourceKey: string,
-  ...messageIds: Array<string | null>
-): Set<string> {
-  const affected = new Set<string>([sourceKey]);
-  const sourcesByMessage = finalFragmentSourcesByMessage.get(agentId);
-  for (const messageId of messageIds) {
-    if (messageId === null) continue;
-    for (const siblingSource of sourcesByMessage?.get(messageId) ?? []) {
-      affected.add(siblingSource);
-    }
-  }
+  previous: string | null,
+  next: string | null = null,
+): Iterable<string> {
+  const sources = finalFragmentSourcesByMessage.get(agentId);
+  const old = previous === null ? undefined : sources?.get(previous);
+  const added = next === null || next === previous ? undefined : sources?.get(next);
+  if (!added && (!old || (old.size === 1 && old.has(sourceKey)))) return [sourceKey];
+  const affected = new Set([sourceKey]);
+  if (old) for (const sibling of old) affected.add(sibling);
+  if (added) for (const sibling of added) affected.add(sibling);
   return affected;
 }
 
@@ -1306,14 +1359,15 @@ export function mountTurnFinalFragment(input: TurnFinalFragmentInput): {
   update(next: Omit<TurnFinalFragmentInput, "agentId" | "sourceKey">): void;
   release(): void;
 } {
-  const fragments = finalFragments.get(input.agentId) ?? new Map<string, TurnFinalFragment>();
-  const token = Symbol(input.sourceKey);
-  finalFragments.set(input.agentId, fragments);
+  const { agentId, sourceKey } = input;
+  const fragments = finalFragments.get(agentId) ?? new Map<string, TurnFinalFragment>();
+  const token = Symbol(sourceKey);
+  finalFragments.set(agentId, fragments);
 
   function update(next: Omit<TurnFinalFragmentInput, "agentId" | "sourceKey">): void {
-    const existing = fragments.get(input.sourceKey);
+    const existing = fragments.get(sourceKey);
     if (existing && existing.token !== token) return;
-    const index = stores.get(input.agentId)?.index;
+    const index = stores.get(agentId)?.index;
     const visible = hasRenderableText(next.text, existing);
     // Keep ordinary streaming appends local. Completion or a rewritten
     // completed row can change which sibling owns the full response.
@@ -1324,40 +1378,42 @@ export function mountTurnFinalFragment(input: TurnFinalFragmentInput): {
       existing.visible !== visible ||
       existing.phase !== next.phase ||
       (next.phase === "complete" && existing.text !== next.text);
-    const affected = topologyChanged
-      ? affectedFragmentSources(input.agentId, input.sourceKey, previousMessageId, next.messageId)
-      : null;
-    fragments.set(input.sourceKey, {
-      sourceKey: input.sourceKey,
-      messageId: next.messageId,
-      text: next.text,
-      timestamp: next.timestamp,
-      phase: next.phase,
-      order: existing?.order ?? nextFinalFragmentOrder++,
-      visible,
-      token,
-    });
-    updateFragmentMessageIndex(input.agentId, input.sourceKey, previousMessageId, next.messageId);
-    if (next.phase === "streaming") index?.trackLiveCandidate(input.sourceKey, next.messageId, next.text);
-    else index?.ensureKnown(input.sourceKey, next.messageId, next.text);
-    if (topologyChanged) {
-      notifyFinalFragments(input.agentId, affected!);
+    let affected: Iterable<string> | undefined;
+    if (existing && !topologyChanged) {
+      // Only the text changes while the same visible fragment grows.
+      existing.text = next.text;
+    } else {
+      affected = affectedFragmentSources(agentId, sourceKey, previousMessageId, next.messageId);
+      fragments.set(sourceKey, {
+        sourceKey,
+        messageId: next.messageId,
+        text: next.text,
+        timestamp: next.timestamp,
+        phase: next.phase,
+        order: existing?.order ?? nextFinalFragmentOrder++,
+        visible,
+        token,
+      });
+      updateFragmentMessageIndex(agentId, sourceKey, previousMessageId, next.messageId);
     }
+    if (next.phase === "streaming") index?.trackLiveCandidate(sourceKey, next.messageId, next.text);
+    else index?.ensureKnown(sourceKey, next.messageId, next.text);
+    if (affected) notifyFinalFragments(agentId, affected);
   }
 
   update(input);
   return {
     update,
     release(): void {
-      const current = finalFragments.get(input.agentId)?.get(input.sourceKey);
+      const current = finalFragments.get(agentId)?.get(sourceKey);
       if (!current || current.token !== token) return;
-      const affected = affectedFragmentSources(input.agentId, input.sourceKey, current.messageId);
-      updateFragmentMessageIndex(input.agentId, input.sourceKey, current.messageId, null);
-      fragments.delete(input.sourceKey);
-      stores.get(input.agentId)?.index.forgetKnown(input.sourceKey);
-      if (fragments.size === 0) finalFragments.delete(input.agentId);
-      notifyFinalFragments(input.agentId, affected);
-      pruneFinalFragmentSource(input.agentId, input.sourceKey);
+      const affected = affectedFragmentSources(agentId, sourceKey, current.messageId);
+      updateFragmentMessageIndex(agentId, sourceKey, current.messageId, null);
+      fragments.delete(sourceKey);
+      stores.get(agentId)?.index.forgetKnown(sourceKey);
+      if (fragments.size === 0) finalFragments.delete(agentId);
+      notifyFinalFragments(agentId, affected);
+      pruneFinalFragmentSource(agentId, sourceKey);
     },
   };
 }

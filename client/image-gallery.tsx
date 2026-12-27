@@ -10,7 +10,8 @@ import {
 } from "react-native";
 import { decodeMarkdownPath, type InlineToken, type LocalFileResolver, type LocalFileTarget } from "../shared/markdown-parse";
 import { descriptiveImageAlt } from "../shared/review-target";
-import { COMPACT_IMAGE_VIEWER_MAX_BYTES, FILE_TRANSFER_CHUNK_BYTES, downloadInfoRpc, localImagePreviewRpc, openLocalFileRpc } from "../shared/review";
+import { COMPACT_IMAGE_VIEWER_MAX_BYTES, FILE_TRANSFER_CHUNK_BYTES, downloadInfoRpc } from "../shared/review";
+import { localImagePreviewRpc, openLocalFileRpc } from "./image-rpc";
 import { retainFullImage, retainImagePreview, retryFullImage, retryImagePreview, type FullImageLoader, type ThumbnailState } from "./image-preview-store";
 import { listenImageViewerKeys, useStepFocus } from "./web";
 import { useDownload } from "./use-download";
@@ -204,7 +205,7 @@ export function FullImage({ image, target, theme, compact, openFile, onOpenFile,
           retryImagePreview(target.path, { ...previewProfile(compact), scope, onlyIfFailed: true });
         } else if (next.status === "error") setState({ error: next.message });
         else setState({});
-      }, imageMaxBytes);
+      }, imageMaxBytes, scope);
     }
   }, [attempt, compact, image.url, imageMaxBytes, openFile, scope, target?.path, target?.literalPath, target?.checkLiteral]);
   if (state.uri) {
@@ -224,7 +225,7 @@ export function FullImage({ image, target, theme, compact, openFile, onOpenFile,
         : <ActivityIndicator color={theme.colors.foregroundMuted} />}
       <Text accessibilityRole={state.error ? "alert" : undefined} style={{ color: readableInk(state.error ? theme.colors.statusDanger : theme.colors.foregroundMuted, theme.colors.surface0), textAlign: "center" }}>{detail}</Text>
       {state.error ? <Pressable accessibilityRole="button" accessibilityLabel={t("retryFull")} style={action} onPress={() => {
-        if (target) retryFullImage(target.path, openFile, imageMaxBytes);
+        if (target) retryFullImage(target.path, openFile, imageMaxBytes, scope);
         setAttempt((value) => value + 1);
       }}><Text style={link}>{t("retry")}</Text></Pressable> : null}
       {state.error && onOpenFile ? <Pressable accessibilityRole="button" accessibilityLabel={t("openImageFile")} style={action} onPress={onOpenFile}><Text style={link}>{t("inPreview")}</Text></Pressable> : null}

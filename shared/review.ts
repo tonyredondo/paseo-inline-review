@@ -317,9 +317,18 @@ export const commentChanges = defineSubscription({
 
 export type CommentChange = SubscriptionEvent<typeof commentChanges>;
 
+const commentPatch = z.object({
+  length: z.number().int().nonnegative(),
+  prefix: z.number().int().nonnegative(),
+  suffix: z.number().int().nonnegative(),
+});
+export type CommentPatch = z.infer<typeof commentPatch>;
+
 const commentSyncBucketSchema = z.object({
   agentId: z.string(),
   revision: z.number().int().nonnegative(),
+  /** Reuse these edges of the previous revision around the replacement comments. */
+  patch: commentPatch.optional(),
   comments: z.array(reviewCommentSchema),
   deleted: z.array(z.string()),
 });
@@ -333,6 +342,8 @@ export const syncCommentsRpc = defineRpc({
     includePending: z.boolean().optional(),
     /** A clean client can reconcile against the complete live list without old deletion IDs. */
     omitDeleted: z.boolean().optional(),
+    /** Only clients holding the exact previous bucket can apply a range replacement. */
+    acceptPatches: z.boolean().optional(),
     agents: z.array(z.object({
       agentId: z.string(),
       revision: z.number().int().nonnegative().optional(),
@@ -387,6 +398,7 @@ export const localImagePreviewRpc = defineRpc({
     maxEdge: z.number().int().min(64).max(1280).optional(),
     quality: z.number().int().min(35).max(95).optional(),
     knownFileVersion: z.string().optional(),
+    binaryImage: z.boolean().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
@@ -440,6 +452,7 @@ export const openLocalFileRpc = defineRpc({
     previewMetadata: z.boolean().optional(),
     /** For mode image, derive a detailed preview when the original exceeds imageMaxBytes. */
     optimizeImage: z.boolean().optional(),
+    binaryImage: z.boolean().optional(),
     /** Maximum image file bytes before Base64; defaults to 5 MiB independently of download chunks. */
     imageMaxBytes: z.number().int().positive().max(FILE_TRANSFER_CHUNK_BYTES).optional(),
     /** A cached image version to revalidate. */
@@ -464,6 +477,8 @@ export const openLocalFileRpc = defineRpc({
     reveal: z.string().optional(),
     /** Base64 for the complete image preview data URI. */
     base64: z.string().optional(),
+    /** Only an unmodified source can back a download of the original. */
+    original: z.literal(true).optional(),
     /** Validated image media type for mode "image". */
     mimeType: z.string().optional(),
     /** Stable source-file identity for previews. */
@@ -501,6 +516,20 @@ export const userImagesRpc = defineRpc({
   }),
 });
 export type UserImageResult = z.output<typeof userImagesRpc.output>;
+export const MAX_IMAGE_LOOKUPS = 16;
+export const MAX_LOOKUP_TEXT = 255;
+const identity = userImagesRpc.input.omit({ agentId: true, text: true });
+export const userImageLookupsRpc = defineRpc({
+  name: "review.user-image-lookups",
+  input: z.object({
+    agentId: z.string(),
+    messages: z.array(z.union([
+      identity.extend({ text: z.string().max(MAX_LOOKUP_TEXT) }),
+      identity.extend({ textHash: z.string().regex(/^[0-9a-f]{64}$/) }),
+    ])).min(1).max(MAX_IMAGE_LOOKUPS),
+  }),
+  output: z.array(userImagesRpc.output).max(MAX_IMAGE_LOOKUPS),
+});
 
 /**
  * The timeline projection can omit attachments. When it includes them,

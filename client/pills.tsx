@@ -3,7 +3,6 @@ import type { PluginCleanup } from "@getpaseo/plugin";
 import {
   useAgent,
   useAgents,
-  usePaseo,
   useWorkspaceLayout,
   type PluginChatFooterItemProps,
   type PluginClientContext,
@@ -21,6 +20,7 @@ import { messages, useReviewTranslation } from "./translations";
 import { openReview, usePendingCount, useReviewSender } from "./use-review";
 import { usePreferences } from "./preferences";
 import { openReader } from "./resume";
+import { useHistorySource } from "./use-history-source";
 
 function useOpenReview(workspaceId: string, agentId: string) {
   const layout = useWorkspaceLayout(workspaceId);
@@ -58,11 +58,11 @@ function Footer({ agentId, theme, layout, host, hostCardLease }: PluginChatFoote
   // chat even when the pending-review action is hidden. Reply rows share
   // the same timeline index and owner registry as the footer.
   const anchor = useRef<View>(null);
-  const paseo = usePaseo();
+  const getTimeline = useHistorySource(agentId);
   useLayoutEffect(() => {
     if (layout.platform !== "web") return;
-    return retainTurnIndex(turnFinalScopeKey(host.id, agentId), paseo.agents.ref(agentId).timeline);
-  }, [paseo, host.id, agentId, layout.platform]);
+    return retainTurnIndex(turnFinalScopeKey(host.id, agentId), getTimeline());
+  }, [getTimeline, host.id, agentId, layout.platform]);
   return <>
     {layout.platform === "web" && <>
       <View ref={anchor} style={{ display: "none" }} />

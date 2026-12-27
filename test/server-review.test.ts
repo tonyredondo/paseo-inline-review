@@ -240,6 +240,25 @@ test("preview and download never read more than a 5 MB chunk", async () => {
 
 });
 
+test("only complete UTF-8 previews can supply original text for a versioned download", async () => {
+  const root = tempRoot();
+  const server = await importServer("text-original");
+  const path = join(root, "preview.md");
+  const request = { path, mode: "read" as const, imageMetadataOnly: true, previewMetadata: true };
+  const text = "\ufeff# Versión\r\n" + "Repasar 📌 y 中文.\n".repeat(200);
+  writeFileSync(path, text);
+  const preview = await server.openLocalFile(request);
+  assert.equal(preview.content, text);
+  assert.equal(preview.fileVersion, (await server.downloadInfo({ path })).fileVersion);
+  assert.equal((await server.openLocalFile({ path, mode: "read" })).fileVersion, undefined);
+  for (const data of [Buffer.concat([Buffer.from(text), Buffer.from([0xff])]), Buffer.alloc(FILE_TRANSFER_CHUNK_BYTES + 1, 65)]) {
+    writeFileSync(path, data);
+    const invalid = await server.openLocalFile(request);
+    assert.ok(invalid.content);
+    assert.equal(invalid.fileVersion, undefined);
+  }
+});
+
 test("media previews identify the original by signature and version without sending its contents", async () => {
   const root = tempRoot();
   const server = await importServer("media-probe");
@@ -534,9 +553,11 @@ test("images between 3 and 5 MiB stay original on desktop and are compressed on 
   const original = noisyPng(1400, 800, false), input = join(root, "medium.png");
   assert.ok(original.length > COMPACT_IMAGE_VIEWER_MAX_BYTES && original.length < FILE_TRANSFER_CHUNK_BYTES);
   writeFileSync(input, original);
-  const desktop = await server.openLocalFile({ path: input, mode: "image", optimizeImage: true });
+  const desktop = await server.openLocalFile({ path: input, mode: "image", optimizeImage: true, binaryImage: true });
+  assert.equal(desktop.original, true);
   assert.deepEqual(Buffer.from(desktop.base64 ?? "", "base64"), original);
-  const mobile = await server.openLocalFile({ path: input, mode: "image", optimizeImage: true, imageMaxBytes: COMPACT_IMAGE_VIEWER_MAX_BYTES });
+  const mobile = await server.openLocalFile({ path: input, mode: "image", optimizeImage: true, binaryImage: true, imageMaxBytes: COMPACT_IMAGE_VIEWER_MAX_BYTES });
+  assert.equal(mobile.original, undefined);
   if (process.platform === "darwin") {
     assert.equal(mobile.ok, true, mobile.error);
     assert.ok(Buffer.from(mobile.base64 ?? "", "base64").length <= COMPACT_IMAGE_VIEWER_MAX_BYTES);
@@ -652,6 +673,7 @@ test("macOS previews convert small provider attachments even under a generated .
     const request = { path, mode: "image", optimizeImage: true, imageMaxBytes: COMPACT_IMAGE_VIEWER_MAX_BYTES } as const;
     const viewer = await server.openLocalFile(request);
     assert.ok(viewer.ok, format + " " + viewer.error);
+    assert.equal(viewer.original, undefined);
     assert.match(viewer.mimeType!, /^image\/(png|jpeg)$/);
     const output = Buffer.from(viewer.base64!, "base64");
     assert.ok(output.length > 0 && output.length <= request.imageMaxBytes);
@@ -1216,6 +1238,44 @@ test("clearing a large review prevents a stale device from restoring the oldest 
   await server.saveCommentDelta({ agentId: "a", deleted, upserts: [] });
   await server.saveCommentDelta({ agentId: "a", deleted: [], upserts: [comment] });
   assert.deepEqual(await server.getAgentComments("a"), []);
+});
+
+test("one comment change only transfers the changed range to an up-to-date client", async () => {
+  process.env.PASEO_HOME = tempRoot();
+  const server = await importServer("sync-patches");
+  const agentId = "review";
+  const rows = Array.from({ length: 240 }, (_, index) => reviewCommentSchema.parse({
+    agentId, id: String(index), messageId: "m", paragraphIndex: index, paragraphText: "quote ".repeat(100),
+    text: "original", createdAt: new Date(index * 1000).toISOString(), status: "pending",
+  }));
+  await server.saveCommentDelta({ agentId, upserts: rows, deleted: [] });
+  const first = await server.syncComments({ agents: [{ agentId }], omitDeleted: true, acceptPatches: true });
+  assert.deepEqual(first.buckets[0].comments, rows);
+  const request = { epoch: first.epoch, agents: [{ agentId, revision: first.buckets[0].revision }],
+    omitDeleted: true, acceptPatches: true };
+  const edited = { ...rows[123], text: "replacement", revision: 1 };
+  await server.saveCommentDelta({ agentId, upserts: [edited], deleted: [] });
+  const [edit] = (await server.syncComments(request)).buckets;
+  assert.deepEqual(edit.patch, { length: 240, prefix: 123, suffix: 116 });
+  assert.deepEqual(edit.comments, [edited]);
+  assert.ok(JSON.stringify(edit).length < 1500);
+  rows[123] = edited;
+  for (const change of [{ epoch: "other" }, { acceptPatches: undefined }, { omitDeleted: false }]) {
+    const [full] = (await server.syncComments({ ...request, ...change })).buckets;
+    assert.equal(full.patch, undefined);
+    assert.deepEqual(full.comments, rows);
+  }
+  await server.saveCommentDelta({ agentId, upserts: [], deleted: ["123"] });
+  const next = { ...request, agents: [{ agentId, revision: edit.revision }] };
+  const [deletion] = (await server.syncComments(next)).buckets;
+  assert.deepEqual(deletion.patch, { length: 240, prefix: 123, suffix: 116 });
+  assert.deepEqual(deletion.comments, []);
+  rows.splice(123, 1);
+  const [missed] = (await server.syncComments(request)).buckets;
+  assert.equal(missed.patch, undefined);
+  assert.deepEqual(missed.comments, rows);
+  const restarted = await importServer("sync-patches-restart");
+  assert.deepEqual((await restarted.syncComments(next)).buckets[0].comments, rows);
 });
 
 test("subscriptions send counts on connect, then publish only committed changes", async () => {

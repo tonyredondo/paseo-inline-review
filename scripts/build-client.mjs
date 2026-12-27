@@ -3,7 +3,7 @@ import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { build, context } from "esbuild";
+import { build, context, transform } from "esbuild";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const entryPoint = resolve(root, "client/plugin-entry.tsx");
@@ -16,6 +16,23 @@ const external = [
   "react-native",
   "zod",
 ];
+
+// The outer minifier treats the player's static HTML as opaque text.
+// Only process this authored script, never user-provided HTML.
+const compactPlayer = {
+  name: "inline-review-player",
+  setup(builder) {
+    builder.onLoad({ filter: /[/\\]player-document\.ts$/ }, async ({ path }) => {
+      if (path !== resolve(root, "client/player-document.ts")) return;
+      const source = await readFile(path, "utf8");
+      const script = /<script>([\s\S]+?)<\/script>/.exec(source);
+      if (!script) throw new Error("Missing inline player script");
+      const { code } = await transform(script[1], { minify: true, target: buildOptions.target, legalComments: "none" });
+      if (/`|\$\{|<\/script/i.test(code)) throw new Error("Invalid player template delimiter");
+      return { loader: "ts", contents: source.replace(script[0], () => "<script>" + code + "</script>") };
+    });
+  },
+};
 
 const buildOptions = {
   absWorkingDir: root,
@@ -33,6 +50,7 @@ const buildOptions = {
   metafile: true,
   minify: true,
   platform: "neutral",
+  plugins: [compactPlayer],
   target: "es2020",
   treeShaking: true,
 };
@@ -124,7 +142,7 @@ async function watchClientBundle() {
   const buildContext = await context({
     ...buildOptions,
     outfile: outputPath,
-    plugins: [rebuild],
+    plugins: [...buildOptions.plugins, rebuild],
     write: false,
   });
   await buildContext.watch();

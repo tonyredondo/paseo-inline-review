@@ -5,6 +5,8 @@ import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createUserImageService } from "../server/user-images.ts";
+import { createUserImageLoader } from "../client/user-image-store.ts";
+import { userImageLookupsRpc } from "../shared/review.ts";
 
 const sessionId = "01a0f6b5-3b31-7703-a23f-71a383ef9cc9";
 const time = Date.parse("2026-10-13T14:16:16Z");
@@ -27,6 +29,84 @@ function row(id = "provider-id", text = "Photo", timestamp = time + 602, imagePa
     ...(imagePath ? [{ type: "input_text", text: "</image>" }] : []),
   ] } });
 }
+
+test("long attachment lookups send only the existing index key and preserve text, time and ID matching", async () => {
+  const f = await fixture();
+  const text = "línea 📸\r\n".repeat(900);
+  const request = { ...f.request, agentId: "a", text };
+  await writeFile(f.file, row("one", text) + "\n");
+  const seen: string[] = [];
+  const load = createUserImageLoader(async () => { throw new Error("unexpected legacy lookup"); }, async input => {
+    const body = JSON.stringify(input);
+    seen.push(body);
+    assert.ok(body.length < 200);
+    assert.ok(!body.includes("línea"));
+    const { messages: [wire] } = userImageLookupsRpc.input.parse(JSON.parse(body));
+    assert.ok("textHash" in wire);
+    assert.equal(wire.textHash, createHash("sha256").update(text).digest("hex"));
+    return [await f.service.resolve(sessionId, wire)];
+  });
+  try {
+    const result = await load(request);
+    assert.equal(result.images.length, 1);
+    assert.deepEqual(result, await f.service.resolve(sessionId, request));
+    await appendFile(f.file, row("two", text) + "\n");
+    assert.equal((await load(request)).status, "ambiguous");
+    assert.deepEqual(await load({ ...request, messageId: "msg_one" }), result);
+    assert.equal((await load({ ...request, timestamp: time + 120_000 })).status, "unavailable");
+    assert.equal(seen.length, 4);
+    assert.equal(userImageLookupsRpc.input.safeParse({ agentId: "a", messages: [{ ...request, textHash: "bad" }] }).success, false);
+  } finally { await f.service.dispose(); }
+});
+
+test("short messages, missing Web Crypto and older daemons use the original attachment request", async () => {
+  const seen: string[] = [];
+  const text = "photo".repeat(400);
+  const request = { agentId: "a", messageId: null, timestamp: time, text };
+  let attempts = 0;
+  const legacy = async (input: { text: string }) => {
+    seen.push(input.text);
+    return { status: "ready" as const, images: [] };
+  };
+  const compact = async () => { attempts++; throw new Error("Unknown RPC method: review.user-image-lookups"); };
+  const load = createUserImageLoader(legacy, compact);
+  await load({ ...request, text: "short" });
+  await createUserImageLoader(legacy, compact, null)(request);
+  await load(request);
+  assert.deepEqual(seen, ["short", text, text]);
+  assert.equal(attempts, 1);
+  await assert.rejects(createUserImageLoader(legacy, async () => { throw new Error("offline"); })(request), /offline/);
+  assert.equal(seen.length, 3);
+});
+
+test("simultaneous attachment requests share one bounded batch per installation and agent, in row order", async () => {
+  const calls: string[] = [];
+  function loader(host: object, label: string) {
+    return createUserImageLoader(async input => {
+      calls.push(label + " legacy " + input.agentId);
+      return { status: "ready", images: [] };
+    }, async input => {
+      const { agentId, messages } = userImageLookupsRpc.input.parse(input);
+      calls.push(label + " " + agentId + " " + messages.length);
+      return messages.map(row => ({ status: "ready" as const, images: [{ path: label + row.messageId, alt: "Image" }] }));
+    }, undefined, host);
+  }
+  const host = {}, first = loader(host, "a"), second = loader(host, "a"), other = loader({}, "b");
+  const results = await Promise.all(Array.from({ length: 23 }, (_, i) =>
+    (i < 21 ? i % 2 ? first : second : other)({
+      messageId: String(i), agentId: i === 20 ? "y" : "x", timestamp: time + i, text: i === 4 ? "A".repeat(600) : "OK",
+    })));
+  assert.deepEqual(calls.sort(), ["a legacy y", "a x 16", "a x 4", "b x 2"]);
+  assert.deepEqual(results.map(r => r.images[0]?.path), Array.from({ length: 23 }, (_, i) =>
+    i === 20 ? undefined : (i < 21 ? "a" : "b") + i));
+  const one = { agentId: "x", timestamp: time, text: "short", messageId: null };
+  const missing = createUserImageLoader(async () => ({ status: "unavailable", images: [] }), async () => []);
+  await assert.rejects(Promise.all([missing(one), missing(one)]), /Incomplete/);
+  const legacy = createUserImageLoader(async input => ({ status: "ready", images: [{ path: input.text, alt: "" }] }),
+    async () => { throw new Error("Request failed: Plugin inline-review does not contribute RPC review.user-image-lookups"); });
+  const old = await Promise.all([legacy(one), legacy({ ...one, text: "Second" })]);
+  assert.deepEqual(old.map(r => r.images[0].path), ["short", "Second"]);
+});
 
 test("a uniquely matched iPhone attachment uses the original daemon file without decoding a backup", async () => {
   const f = await fixture(); const directory = await mkdtemp(join(tmpdir(), "paseo-attachments-")); roots.push(directory);

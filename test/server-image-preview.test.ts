@@ -5,9 +5,34 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createImagePreviewService, type ImageProcessor } from "../server/image-preview.ts";
+import { imageResponse, localImageWire, openFileWire } from "../server/image-wire.ts";
+import { localImagePreviewRpc, openLocalFileRpc } from "../client/image-rpc.ts";
 import { COMPACT_IMAGE_VIEWER_MAX_BYTES, FILE_TRANSFER_CHUNK_BYTES, IMAGE_THUMBNAIL_MAX_BYTES } from "../shared/review.ts";
 
 const roots: string[] = [];
+
+test("binary and legacy image RPCs reconstruct identical previews, versions and original bytes", async () => {
+  for (const [wire, rpc] of [[localImageWire, localImagePreviewRpc], [openFileWire, openLocalFileRpc]] as const) {
+    assert.equal(wire.name, rpc.name);
+    for (const size of [3071, 3072, 3073, IMAGE_THUMBNAIL_MAX_BYTES]) {
+      const bytes = Buffer.from(Array.from({ length: size }, (_, i) => (i * 13) & 255));
+      const preview = { ok: true, mimeType: "image/png", fileVersion: "1:123:5:123.9:456", base64: bytes.toString("base64"),
+        ...(wire === localImageWire ? { thumbnailSize: size, originalSize: 400_000, width: 123, height: 456 } : { size, original: true }) };
+      assert.deepEqual(imageResponse(preview, false), preview);
+      assert.deepEqual(await rpc.output.parseAsync(preview), preview);
+      const output = await wire.output.parseAsync(imageResponse(preview, true));
+      assert.ok(output instanceof Uint8Array);
+      assert.ok(output.length < bytes.length + 256);
+      assert.deepEqual(await rpc.output.parseAsync(new Uint8Array(output)), preview);
+    }
+    for (const result of [{ ok: false, error: "unavailable" }, { ok: true, fileVersion: "v", unchanged: true }]) {
+      assert.deepEqual(await rpc.output.parseAsync(imageResponse(result, true)), result);
+    }
+    for (const bytes of [[], [0, 0], [1, 0, 2], [0, 2, 123, 125, 9]]) {
+      await assert.rejects(rpc.output.parseAsync(new Uint8Array(bytes)));
+    }
+  }
+});
 function imageFile(name: string): string {
   const root = mkdtempSync(join(tmpdir(), "inline-review-image-"));
   roots.push(root);
@@ -61,6 +86,26 @@ test("thumbnail requests are singleflight, cached, and bounded", { timeout: 10_0
   assert.ok((cached.thumbnailSize ?? Infinity) <= IMAGE_THUMBNAIL_MAX_BYTES);
   assert.ok(service.diagnostics().cachedBytes >= (cached.base64?.length ?? 0));
   service.dispose();
+});
+
+test("thumbnail revalidation survives daemon cache eviction and only suppresses bytes for the matching caller", async () => {
+  const path = imageFile("evicted.png");
+  const service = createImagePreviewService({ processor: fakeProcessor(), cacheBytes: 0 });
+  try {
+    const first = await service.request({ path });
+    assert.ok(first.ok && first.fileVersion && first.base64);
+    assert.equal(service.diagnostics().cacheEntries, 0);
+    const known = { path, knownFileVersion: first.fileVersion };
+    const cold = await service.request(known);
+    assert.deepEqual(cold, { ...first, unchanged: true, base64: undefined });
+    const [normal, cached] = await Promise.all([service.request({ path }), service.request(known)]);
+    assert.deepEqual(normal, first);
+    assert.deepEqual(cached, cold);
+    utimesSync(path, 1, 1);
+    const changed = await service.request(known);
+    assert.notEqual(changed.fileVersion, first.fileVersion);
+    assert.ok(changed.base64 && !changed.unchanged);
+  } finally { service.dispose(); }
 });
 
 test("server thumbnail processing concurrency never exceeds two", { timeout: 10_000 }, async () => {

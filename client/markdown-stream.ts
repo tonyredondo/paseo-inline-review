@@ -1,5 +1,5 @@
 import { collectReference } from "../shared/markdown-parse.ts";
-import { hasTextPrefix } from "./stream-text.ts";
+import { detachSnapshotRange, hasTextPrefix } from "./stream-text.ts";
 
 // Published maps are snapshots. Mutable maps supplied by other callers
 // must still be inspected if the same instance is reused after an edit.
@@ -37,10 +37,14 @@ export function createStableReferenceDefinitions() {
 
   function scanCompleteLines(text: string, start: number): void {
     for (let newline = text.indexOf("\n", start); newline >= 0; newline = text.indexOf("\n", committedEnd)) {
-      const line = text.slice(committedEnd, newline);
+      let line = text.slice(committedEnd, newline);
       inspectedCharacters += newline - committedEnd + 1;
       // Fences still need to advance. Only a definition can change the map.
-      if (line.includes("]:")) dirty = true;
+      if (line.includes("]:")) {
+        dirty = true;
+        // Published labels and destinations can outlive the snapshot.
+        if (start) line = detachSnapshotRange(line);
+      }
       committedFence = collectReference(line, committed, committedFence);
       committedEnd = newline + 1;
     }

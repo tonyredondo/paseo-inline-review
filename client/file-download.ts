@@ -9,6 +9,7 @@ import {
 import type { ProgressiveDownload } from "./web.ts";
 
 type OpenDestination = (fileName: string) => Promise<ProgressiveDownload>;
+type LocalSource = (offset: number, length: number) => Uint8Array | undefined;
 
 export class DownloadCancelledError extends Error {
   constructor() {
@@ -34,6 +35,7 @@ export async function downloadLocalFileProgressively({
   path,
   info,
   readChunk,
+  original,
   onProgress,
   cancelled,
   chunkBytes = DESKTOP_FILE_TRANSFER_CHUNK_BYTES,
@@ -42,6 +44,7 @@ export async function downloadLocalFileProgressively({
   path: string;
   info(input: RpcInput<typeof downloadInfoRpc>): Promise<RpcOutput<typeof downloadInfoRpc>>;
   readChunk(input: RpcInput<typeof downloadChunkRpc>): Promise<Uint8Array>;
+  original?(path: string, version: string, size: number): LocalSource | undefined;
   onProgress?(progress: number | null): void;
   cancelled?(): boolean;
   chunkBytes?: number;
@@ -64,9 +67,23 @@ export async function downloadLocalFileProgressively({
     if (destination.maxBytes !== undefined && size > destination.maxBytes) {
       throw new DownloadLimitError(destination.maxBytes);
     }
+    let local: LocalSource | undefined;
     for (let offset = 0; offset < size;) {
       const length = Math.min(chunkBytes, size - offset);
-      const bytes = await readChunk({ path, fileVersion, offset, length });
+      let cached: Uint8Array | undefined;
+      try {
+        if (!offset) local = original?.(path, fileVersion, size);
+        cached = local?.(offset, length);
+      } catch {
+        // A missing or partially implemented device codec is recoverable.
+        // Version checks and destination failures must still abort the save.
+        local = undefined;
+      }
+      if (cached) {
+        const current = await info({ path });
+        if (current.fileVersion !== fileVersion || current.size !== size) throw new Error("The file changed during download");
+      }
+      const bytes = cached ?? await readChunk({ path, fileVersion, offset, length });
       checkActive();
       if (bytes.byteLength !== length) throw new Error("Unexpected download chunk size");
       await destination.write(bytes);

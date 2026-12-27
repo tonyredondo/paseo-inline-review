@@ -66,14 +66,15 @@ export function classifyWideFrameMutations<T extends MutationNode>({
   isScanCandidate?: (node: T) => boolean;
 }): { repairWidenedStyles: boolean; scopes: T[] } {
   let repairWidenedStyles = false;
-  const scopes = new Set<T>();
+  // Most streamed style updates have no repair scope or inserted nodes.
+  let scopes: Set<T> | undefined;
 
   for (const mutation of mutations) {
     if (
       mutation.attributeName === "data-testid" &&
       mutation.target.matches?.(markerSelector)
     ) {
-      scopes.add(mutation.target as T);
+      (scopes ??= new Set<T>()).add(mutation.target as T);
     }
     if (
       mutation.attributeName === "style" &&
@@ -88,13 +89,15 @@ export function classifyWideFrameMutations<T extends MutationNode>({
           styled.dataset?.inlineReviewUser === "1" ||
           styled.dataset?.inlineReviewTight === "1"
         ) {
-          if (styled.style && styled.dataset) scopes.add(styled as T);
+          if (styled.style && styled.dataset) (scopes ??= new Set<T>()).add(styled as T);
           break;
         }
         styled = styled.parentElement;
       }
     }
-    for (const node of Array.from(mutation.addedNodes)) {
+    const added = mutation.addedNodes;
+    if (!added.length) continue;
+    for (const node of Array.from(added)) {
       const element = node.style && node.dataset ? node : node.parentElement;
       if (!element?.style || !element.dataset) continue;
       const typed = element as T;
@@ -104,10 +107,10 @@ export function classifyWideFrameMutations<T extends MutationNode>({
         (typed.querySelectorAll?.(markerSelector).length ?? 0) > 0 ||
         isScanCandidate?.(typed)
       ) {
-        scopes.add(typed);
+        (scopes ??= new Set<T>()).add(typed);
       }
     }
   }
 
-  return { repairWidenedStyles, scopes: [...scopes] };
+  return { repairWidenedStyles, scopes: scopes ? [...scopes] : [] };
 }

@@ -1,5 +1,7 @@
 import { useReviewTranslation } from "./translations";
-import { useRpc } from "@getpaseo/plugin/client";
+import { usePaseo, useRpc } from "@getpaseo/plugin/client";
+import { openOriginalImage } from "./image-preview-store";
+import { imageByteSource, textByteSource, type OpenText } from "./bytes";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -11,9 +13,10 @@ import {
 import { DownloadCancelledError, DownloadLimitError, downloadLocalFileProgressively, formatFileSize } from "./file-download";
 import { downloadLimit, downloadMethod, openProgressiveDownload, saveDocument } from "./web";
 
-export function useDownload(compact: boolean) {
+export function useDownload(compact: boolean, text?: OpenText) {
   const t = useReviewTranslation();
   const toast = useToast();
+  const host = usePaseo();
   const info = useRpc(downloadInfoRpc);
   const readChunk = useRpc(downloadChunkRpc);
   const [progress, setProgress] = useState<number | null>(null);
@@ -39,6 +42,9 @@ export function useDownload(compact: boolean) {
       }
       const size = await downloadLocalFileProgressively({
         path, info, readChunk,
+        original: (path, version, size) => text
+          ? textByteSource(text, host, path, version)
+          : imageByteSource(openOriginalImage(host, path, version), size),
         cancelled: () => !mounted.current,
         openDestination: name => openProgressiveDownload(name, type, anchor),
         chunkBytes: compact ? COMPACT_FILE_TRANSFER_CHUNK_BYTES : DESKTOP_FILE_TRANSFER_CHUNK_BYTES,

@@ -9,7 +9,9 @@ import {
   Shortcut,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useAgent, usePaseo, useRpc } from "@getpaseo/plugin/client";
+import { useAgent } from "@getpaseo/plugin/client";
+import { useUserImageLoader } from "./use-user-images";
+import { useHistorySource } from "./use-history-source";
 import { classifyLocalFileLink, compactQuotedImages, type LocalFileTarget } from "../shared/markdown-parse";
 import { CommentInput } from "./comment-input";
 import { useActivityMargins } from "./card-spacing";
@@ -43,7 +45,6 @@ import {
   reviewItemSchema,
   sentReviewSchema,
   userMessageCardSchema,
-  userImagesRpc,
   type UserImageResult,
   userMessageHasHostAttachments,
   locateReviewComment,
@@ -706,16 +707,15 @@ function UserMessageCard({
   agentId,
 }: PluginTimelineItemProps<UserMessageCardData>) {
   const t = useReviewTranslation();
-  const loadImages = useRpc(userImagesRpc);
+  const loadImages = useUserImageLoader();
   const provider = useAgent(agentId, agent => agent.provider);
-  const paseo = usePaseo();
+  const getTimeline = useHistorySource(agentId);
   const scope = turnFinalScopeKey(host.id, agentId);
   const { messageId, clientMessageId, text } = item.data;
   const time = timestamp.getTime();
   useLayoutEffect(() => {
-    const timeline = paseo.agents.ref(agentId).timeline;
-    return retainTurnIndex(scope, timeline);
-  }, [paseo, scope, agentId]);
+    return retainTurnIndex(scope, getTimeline());
+  }, [getTimeline, scope]);
   useLayoutEffect(() => retainTimelineUser(scope, clientMessageId ?? messageId, time),
     [scope, clientMessageId, messageId, time]);
   const subscribe = useCallback((listener: () => void) => subscribeTimelineUsers(scope, listener), [scope]);
@@ -933,7 +933,7 @@ function ReviewAssistantMessage({
   if (sourceKeyRef.current === null) sourceKeyRef.current = `stream-${timestamp.getTime()}-${nextMessageSourceKey++}`;
   const sourceKey = sourceKeyRef.current;
   useReviewAgent(agentId);
-  const paseo = usePaseo();
+  const getTimeline = useHistorySource(agentId);
   const subscribeToTurnIndex = useCallback(
     (listener: () => void) => subscribeTurnIndex(turnScopeId, listener),
     [turnScopeId],
@@ -973,13 +973,11 @@ function ReviewAssistantMessage({
     : `${turnScopeId}:${data.messageId ?? sourceKey}`;
   useLayoutEffect(() => {
     try {
-      const handle = paseo?.agents?.ref(agentId);
-      if (!handle?.timeline) return;
-      return retainTurnIndex(turnScopeId, handle.timeline);
+      return retainTurnIndex(turnScopeId, getTimeline());
     } catch {
       return;
     }
-  }, [paseo, agentId, turnScopeId]);
+  }, [getTimeline, turnScopeId]);
   const [filePreview, setFilePreview] = useState<LocalFileTarget | null>(null);
   const hostCardAnchorRef = useRef<LiveHostCardAnchorRef | null>(null);
   if (!hostCardAnchorRef.current) {

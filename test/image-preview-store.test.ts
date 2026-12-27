@@ -282,6 +282,65 @@ test("full image cache separates RPC owners and mobile/desktop transfer profiles
   store.dispose();
 });
 
+test("reopening a viewer on the same host reuses only a validated payload and charges it once", async () => {
+  const store = createFullImagePreviewStore();
+  const host = {}, other = {};
+  const versions: (string | undefined)[] = [];
+  async function visit(scope: object, version: string, limit = MOBILE_LIMIT) {
+    const states: ThumbnailState[] = [];
+    const release = store.retain("same-path", async ({ fileVersion }) => {
+      versions.push(fileVersion);
+      return fileVersion === version ? { ok: true, fileVersion, unchanged: true } : { ...ready(version), base64: version };
+    }, state => states.push(state), limit, scope);
+    assert.ok(!states.some(state => state.status === "ready"), "a new viewer cannot show stale content");
+    await settle();
+    const result = states.at(-1);
+    assert.equal(result?.status === "ready" && result.dataUri, "data:image/webp;base64," + version);
+    release();
+  }
+  await visit(host, "AAAA");
+  const size = store.diagnostics().cachedBytes;
+  await visit(host, "AAAA");
+  await visit(host, "BBBB");
+  assert.equal(store.diagnostics().cachedBytes, size);
+  assert.equal(store.diagnostics().entries, 1);
+  await visit(other, "CCCC");
+  await visit(host, "DDDD", 5 * 1024 * 1024);
+  await visit(host, "BBBB");
+  assert.deepEqual(versions, [undefined, "AAAA", "AAAA", undefined, undefined, "BBBB"]);
+  store.dispose();
+});
+
+test("a second viewer never takes a live payload away from an open viewer", async () => {
+  const store = createFullImagePreviewStore();
+  const host = {};
+  const first: ThumbnailState[] = [], second: ThumbnailState[] = [];
+  const release = store.retain("path", async () => ready("v1"), state => first.push(state), MOBILE_LIMIT, host);
+  await settle();
+  const count = first.length;
+  const close = store.retain("path", async () => ready("v2"), state => second.push(state), MOBILE_LIMIT, host);
+  await settle();
+  assert.equal(first.length, count);
+  const state = second.at(-1);
+  assert.equal(state?.status === "ready" && state.fileVersion, "v2");
+  close(); release(); store.dispose();
+});
+
+test("only an open original of the exact host, path and version can supply a download", async () => {
+  const store = createFullImagePreviewStore();
+  const host = {};
+  const release = store.retain("a", async () => ({ ...ready("v1"), original: true }), () => {}, MOBILE_LIMIT, host);
+  const scaled = store.retain("b", async () => ready("v1"), () => {}, MOBILE_LIMIT, host);
+  await settle();
+  assert.equal(store.original(host, "a", "v1"), "data:image/webp;base64,AAAA");
+  assert.equal(store.original(host, "a", "v2"), undefined);
+  assert.equal(store.original({}, "a", "v1"), undefined);
+  assert.equal(store.original(host, "b", "v1"), undefined);
+  release(); scaled();
+  assert.equal(store.original(host, "a", "v1"), undefined);
+  store.dispose();
+});
+
 test("expired full images stay visible and revalidate without a repeated payload", async () => {
   let now = 0;
   const store = createFullImagePreviewStore({ cacheTtlMs: 10, now: () => now });

@@ -20,7 +20,8 @@ function controllerUiFixture(source: string): string {
     .replace('"./colors"', JSON.stringify(pathToFileURL(resolve(testDirectory, "../client/colors.ts")).href))
     .replace(/import \{ useReviewTranslation \}[^;]+;/, "const t = key => key, useReviewTranslation = () => t;")
     .replace(/import \{ useAgent, useRpc \}[^;]+;/, 'const useAgent = () => "codex"; const useRpc = () => () => {};')
-    .replace(/import \{ localImagePreviewRpc,[^;]+;/, 'const localImagePreviewRpc = {}, userImagesRpc = {};')
+    .replace(/import \{ localImagePreviewRpc \}[^;]+;/, 'const localImagePreviewRpc = {};')
+    .replace(/import \{ useUserImageLoader \}[^;]+;/, 'const useUserImageLoader = () => () => {};')
     .replace(/import \{ createDesktopUserImages \}[^;]+;/, 'const createDesktopUserImages = () => ({ setRoot() {}, dispose() {} });')
     .replace(/import \{ ImageGallery \}[^;]+;/, 'const ImageGallery = () => null; const React = { createElement: () => null }; const useState = () => [null, () => {}];')
     .replace('import { useLayoutEffect, useRef, useState } from "react";', 'import { useLayoutEffect, useRef } from "react";');

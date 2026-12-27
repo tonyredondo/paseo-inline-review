@@ -2,7 +2,9 @@ import { useReviewTranslation } from "./translations";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { useAgent, useRpc } from "@getpaseo/plugin/client";
 import { useLayoutEffect, useRef, useState } from "react";
-import { localImagePreviewRpc, userImagesRpc, type UserImageResult } from "../shared/review";
+import type { UserImageResult } from "../shared/review";
+import { localImagePreviewRpc } from "./image-rpc";
+import { useUserImageLoader } from "./use-user-images";
 import { createDesktopUserImages } from "./desktop-user-images";
 import { outgoingColors } from "./colors";
 import { ImageGallery } from "./image-gallery";
@@ -45,7 +47,7 @@ export function HostCardController({
   agentId: string;
 }) {
   const t = useReviewTranslation();
-  const load = useRpc(userImagesRpc);
+  const load = useUserImageLoader();
   const loadPreview = useRpc(localImagePreviewRpc);
   const provider = useAgent(agentId, agent => agent?.provider ?? null);
   const [opened, setOpened] = useState<{ images: UserImageResult["images"]; index: number } | null>(null);

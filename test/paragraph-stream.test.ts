@@ -244,6 +244,46 @@ test("append-only paragraphs inspect new lines instead of the full message", () 
   assert.ok(diagnostics.materializedCharacters < cumulativeCharacters / 20);
 });
 
+test("streaming a long fence does not rejoin all its lines on each edit", () => {
+  const paragraphs = createStableParagraphs();
+  let text = "Before\r\n\r\n~~~ts\r\n";
+  const join = Array.prototype.join;
+  let rebuilds = 0;
+  try {
+    Array.prototype.join = function (separator) {
+      if (separator === "\n" && this[0] === "~~~ts\r") rebuilds++;
+      return join.call(this, separator);
+    };
+    for (let i = 0; i < 80; i++) {
+      text += `const line${i} = '🌊';\r\n`;
+      paragraphs.update(text, true);
+    }
+  } finally {
+    Array.prototype.join = join;
+  }
+  assert.equal(rebuilds, 0);
+  const open = paragraphs.update(text, true);
+  const finished = text + "~~~\r\n\r\nAfter\r\n\r\nOne more.\r\n";
+  assert.deepEqual(paragraphs.update(finished), splitParagraphs(finished));
+  assert.deepEqual(open, splitParagraphs(text));
+  assert.equal(paragraphs.text, finished);
+});
+
+test("published paragraphs and reference destinations survive later batches and rewrites", () => {
+  const stream = createStableParagraphs();
+  const first = "Intro\n\nA complete paragraph that spans\ntwo lines.\n\n[photo";
+  const second = first + "]: <docs/Día 2 📷.jpg>\n\n![A][photo]\n\n![B](/b.jpg)\n\nEnd";
+  const before = stream.update(first, true);
+  const after = stream.update(second, true);
+  const refs = stream.refs;
+  const corrected = second.replace("Día 2", "Día 3").replace("End", "End\n\nMore");
+  assert.deepEqual(stream.update(corrected), splitParagraphs(corrected));
+  assert.equal(stream.refs.get("photo"), "docs/Día 3 📷.jpg");
+  assert.equal(refs.get("photo"), "docs/Día 2 📷.jpg");
+  assert.deepEqual(after, splitParagraphs(second));
+  assert.deepEqual(before, splitParagraphs(first));
+});
+
 test("an unchanged snapshot reuses its paragraph array", () => {
   const paragraphs = createStableParagraphs();
   const first = paragraphs.update("one\n\ntwo");

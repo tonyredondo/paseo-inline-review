@@ -5,6 +5,7 @@ import { useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import { openLocalFileRpc } from "../shared/review";
 import { readableInk } from "./colors";
+import type { OpenText } from "./bytes";
 import { formatFileSize } from "./file-download";
 import { useReviewTranslation } from "./translations";
 import { useCopy } from "./use-copy";
@@ -17,6 +18,7 @@ type Props = Pick<PluginHostProps, "theme" | "layout"> & {
   unavailable: boolean;
   fileTab?: "sheet" | "tab";
   documentUrl?: string;
+  text?: OpenText;
   type?: string;
   size?: number;
   truncated?: boolean;
@@ -63,12 +65,12 @@ function PaseoDownload({ path, workspaceId, theme, touch, showLabel, hint, discl
 /** Keep all actions in the same order when the pane gets narrower. The full
  * daemon path and host-side open only appear on explicit disclosure. */
 export function FileToolbar({ path, type, size, truncated, toggle, theme, layout, workspaceId, unavailable,
-  documentUrl, fileTab }: Props) {
+  documentUrl, fileTab, text }: Props) {
   const t = useReviewTranslation();
   const toast = useToast();
   const { colors, fontSize } = theme;
   const open = useRpc(openLocalFileRpc);
-  const { progress, download, supported: canDownload, limit } = useDownload(layout.compact);
+  const { progress, download, supported: canDownload, limit } = useDownload(layout.compact, text);
   const { copied, copy } = useCopy(path);
   const [section, setSection] = useState<"actions" | "download" | null>(null);
   const expanded = section === "actions";

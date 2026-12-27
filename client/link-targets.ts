@@ -13,20 +13,25 @@ function bareDomain(value: string) {
   return domain.test(value) && !/^Dockerfile\.dev(?:[#:?]|$)/.test(value);
 }
 
+function httpTarget(url: string): string | null {
+  const encoded = url.includes(" ") ? url.replace(/ /g, "%20") : url;
+  return !/[\s\\]/.test(encoded) && !/^https?:\/\/\//i.test(encoded) && isValidHttpUrl(encoded) ? encoded : null;
+}
+
 /** URL actions always go through Paseo. Files stay on the originating daemon. */
 export function linkTarget(href: string, resolveFile?: LocalFileResolver): string | LocalFileTarget | null {
   const trimmed = href.trim();
   const value = trimmed.startsWith("`") ? trimmed.replace(/^`([^`]+)`$/, "$1") : trimmed;
   if (!value || /[\u0000-\u001f\u007f]/.test(value)) return null;
-  if (internal.test(value) && !/\s|%(?![\da-f]{2})/i.test(value)) return value;
-  if (/^mailto:[^\s?]+@[^\s?]+(?:\?\S*)?$/i.test(value) || /^tel:\+?[\d(). -]+$/i.test(value)) return value;
-  if (mail.test(value)) return "mailto:" + value;
-  const url = loopback.test(value) ? "http://" + value : value.startsWith("//") ? "https:" + value
-    : bareDomain(value) || /^(?:www\.[^/\s]+\.\w+|paseo\.sh(?:[/?#]|$))/i.test(value) ? "https://" + value : value;
-  if (/^https?:\/\//i.test(url)) {
-    const encoded = url.includes(" ") ? url.replace(/ /g, "%20") : url;
-    return !/[\s\\]/.test(encoded) && !/^https?:\/\/\//i.test(encoded) && isValidHttpUrl(encoded) ? encoded : null;
+  if (/^https?:\/\//i.test(value)) return httpTarget(value);
+  if (value.includes(":")) {
+    if (internal.test(value) && !/\s|%(?![\da-f]{2})/i.test(value)) return value;
+    if (/^mailto:[^\s?]+@[^\s?]+(?:\?\S*)?$/i.test(value) || /^tel:\+?[\d(). -]+$/i.test(value)) return value;
+    if (loopback.test(value)) return httpTarget("http://" + value);
   }
+  if (value.includes("@") && mail.test(value)) return "mailto:" + value;
+  if (value.startsWith("//")) return httpTarget("https:" + value);
+  if (bareDomain(value) || /^(?:www\.[^/\s]+\.\w+|paseo\.sh(?:[/?#]|$))/i.test(value)) return httpTarget("https://" + value);
   // A Markdown query string is not part of the filename. A literal '?' is %3F.
   const file = value.includes("?") ? value.replace(/\?[^#]*/, "") : value;
   return resolveFile?.(file.includes("\\ ") && file.includes("/") ? file.replace(/\\ /g, " ") : file) ?? null;
@@ -36,7 +41,7 @@ function automatic(text: string, resolveFile?: LocalFileResolver, code = false) 
   if (text.length > 8192 || !/[./\\@:]/.test(text) && !/^(?:Makefile|Dockerfile|README|LICENSE)$/.test(text)) return null;
   // Only an explicit Markdown link can opt into a protocol-relative URL.
   if (/^[\\/]{2}/.test(text)) return null;
-  if (/^(?:https?:\/\/|paseo:\/\/|mailto:|www\.)/i.test(text) || loopback.test(text) || bareDomain(text) || mail.test(text)) {
+  if (/^(?:https?:\/\/|paseo:\/\/|mailto:|www\.)/i.test(text) || loopback.test(text) || bareDomain(text) || (text.includes("@") && mail.test(text))) {
     return /\s/.test(text) ? null : linkTarget(text);
   }
   // Do not turn commands, expressions, slash commands or arbitrary code into paths.
@@ -45,7 +50,7 @@ function automatic(text: string, resolveFile?: LocalFileResolver, code = false) 
   const path = end < 0 ? text : text.slice(0, end);
   if (/[=*|<>`"{};$]|&&/.test(path) || !code && /[&']/.test(path)) return null;
   if (path.includes("+") && path.replace(/\bC\+\+(?=[./\\])/gi, "").includes("+")) return null;
-  if (code && /\s(?:-[-\w]|\.{0,2}\/|~\/)|\.[a-z]{1,8}\s+[^/\\]*[\\/]/i.test(path)) return null;
+  if (code && /\s/.test(path) && /\s(?:-[-\w]|\.{0,2}\/|~\/)|\.[a-z]{1,8}\s+[^/\\]*[\\/]/i.test(path)) return null;
   if (/^\/[^/.]*$/.test(path) && !(code && /^\/(?:tmp|var|etc|usr|opt|home|Users|Volumes)$/.test(path))) return null;
   if (!pathStart.test(path)) {
     // Keep compiler locations and spaces in a path segment but reject command

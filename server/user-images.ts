@@ -5,7 +5,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RpcInput } from "@getpaseo/plugin";
-import { userImagesRpc, type UserImageResult } from "../shared/review.ts";
+import type { userImageLookupsRpc, UserImageResult } from "../shared/review.ts";
+
+type Lookup = RpcInput<typeof userImageLookupsRpc>["messages"][number];
 
 type ImageRef = { path: string | null; mime: string; index: number; hash: string };
 type Row = { id: string; textHash: string; timestamp: number; offset: number; bytes: number; images: ImageRef[] };
@@ -193,14 +195,14 @@ export function createUserImageService({ codexHome = process.env.CODEX_HOME ?? p
     await writeFile(target, buffer, { mode: 0o600 }); ref.bytes = buffer.length; cachedBytes += buffer.length;
   }
 
-  async function resolve(sessionId: string, input: Omit<RpcInput<typeof userImagesRpc>, "agentId">): Promise<UserImageResult> {
+  async function resolve(sessionId: string, input: Lookup): Promise<UserImageResult> {
     try {
       const source = await index(sessionId);
       const id = input.messageId?.replace(/^msg_/, "");
       const exact = id ? source.rows.filter(row => row.id.replace(/^msg_/, "") === id) : [];
       // Near a clipped start, an omitted earlier message could make a text/time match ambiguous.
       if (!exact.length && source.partialStart && source.rows[0] && input.timestamp - 2_000 < source.rows[0].timestamp) return { status: "unavailable", images: [] };
-      const textHash = hash(input.text);
+      const textHash = "textHash" in input ? input.textHash : hash(input.text);
       const candidates = exact.length ? exact : source.rows.filter(row => row.textHash === textHash && row.timestamp >= input.timestamp - 2_000 && row.timestamp <= input.timestamp + 60_000);
       if (candidates.length > 1) return { status: "ambiguous", images: [] };
       const row = candidates[0];
@@ -224,7 +226,7 @@ export function createUserImageService({ codexHome = process.env.CODEX_HOME ?? p
 export const userImageService = createUserImageService();
 const snapshots = new Map<string, { expires: number; sessionId: string | null }>();
 const snapshotRequests = new Map<string, Promise<string | null>>();
-export async function userImages(input: RpcInput<typeof userImagesRpc>, { paseo }: PluginHandlerContext): Promise<UserImageResult> {
+export async function userImages(input: Lookup & { agentId: string }, { paseo }: PluginHandlerContext): Promise<UserImageResult> {
   let request = snapshotRequests.get(input.agentId);
   if (!request) {
     const cached = snapshots.get(input.agentId);
