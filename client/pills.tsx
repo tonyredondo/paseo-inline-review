@@ -20,6 +20,7 @@ import { pendingCount, registerReviewSync, subscribeReviewSync } from "./review-
 import { messages, useReviewTranslation } from "./translations";
 import { openReview, usePendingCount, useReviewSender } from "./use-review";
 import { usePreferences } from "./preferences";
+import { openReader } from "./resume";
 
 function useOpenReview(workspaceId: string, agentId: string) {
   const layout = useWorkspaceLayout(workspaceId);
@@ -67,10 +68,27 @@ function Footer({ agentId, theme, layout, host, hostCardLease }: PluginChatFoote
       <View ref={anchor} style={{ display: "none" }} />
       <HostCardController {...{ agentId, theme, layout, host, hostCardLease }} anchorRef={anchor} />
     </>}
-    {showFooter && workspaceId && count > 0
-      ? <FooterButton {...{ workspaceId, agentId, theme, count }} />
-      : null}
+    {workspaceId && <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", columnGap: 16 }}>
+      {showFooter && count > 0 && <FooterButton {...{ workspaceId, agentId, theme, count }} />}
+      <ResumeButton {...{ workspaceId, agentId, theme, layout }} />
+    </View>}
   </>;
+}
+
+function ResumeButton({ workspaceId, agentId, theme, layout }: Pick<PluginComposerPillItemProps, "workspaceId" | "agentId" | "theme" | "layout">) {
+  const workspace = useWorkspaceLayout(workspaceId);
+  const toast = useToast();
+  const t = useReviewTranslation();
+  const ink = readableInk(theme.colors.foregroundMuted, theme.colors.surface0);
+  return (
+    <Pressable accessibilityRole="button" accessibilityLabel={t("resumeReading")} onPress={() => {
+      try { openReader(workspace, agentId); }
+      catch { toast.error(t("historyError")); }
+    }} style={{ minHeight: layout.compact ? 40 : 32, paddingHorizontal: 8, flexDirection: "row", gap: 6, alignItems: "center" }}>
+      <Icon name="BookOpen" size={15} color={ink} />
+      <Text style={{ color: ink, fontSize: theme.fontSize?.sm ?? 12 }}>{t("resume")}</Text>
+    </Pressable>
+  );
 }
 
 function FooterButton({ workspaceId, agentId, theme, count }: Pick<PluginComposerPillItemProps, "workspaceId" | "agentId" | "theme"> & { count: number }) {

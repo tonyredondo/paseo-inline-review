@@ -1,5 +1,20 @@
-import { Text } from "react-native";
+import { Platform, Text } from "react-native";
 import type { StyleProp, TextProps, TextStyle } from "react-native";
+
+// RN Web uses a focusable span for inline links, so Enter has no default click.
+function activateLink(event: {
+  key: string;
+  repeat: boolean;
+  defaultPrevented: boolean;
+  currentTarget: { click(): void };
+  preventDefault(): void;
+  stopPropagation(): void;
+}) {
+  if (event.key !== "Enter" || event.repeat || event.defaultPrevented) return;
+  event.preventDefault();
+  event.stopPropagation();
+  event.currentTarget.click();
+}
 
 /**
  * Markdown span primitive. Every platform ends up as a Text:
@@ -31,6 +46,7 @@ export function MarkdownSpan({
       style={style}
       onPress={onPress}
       accessibilityRole={accessibilityRole}
+      {...(Platform.OS === "web" && accessibilityRole === "link" && onPress && { onKeyDown: activateLink })}
     >
       {children}
     </Text>

@@ -1,6 +1,6 @@
 import { readableInk, withAlpha } from "./colors";
 import { useReviewTranslation } from "./translations";
-import { extractRefDefs, type Block, type InlineToken, type LocalFileResolver, type LocalFileTarget } from "../shared/markdown-parse";
+import { createBlockScanner, extractRefDefs, parseInline, type Block, type InlineToken, type LocalFileResolver, type LocalFileTarget } from "../shared/markdown-parse";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Fragment, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
@@ -12,7 +12,6 @@ import {
   tableCellReviewTarget,
   imageReviewTarget,
   type ReviewTarget,
-  isValidHttpUrl,
   type CodeLineAnchor,
 } from "../shared/review";
 import { highlightCode, type CodeToken } from "../shared/syntax";
@@ -20,6 +19,8 @@ import { FlatList, Icon } from "@getpaseo/plugin/client/ui";
 import { useDisclosureHeader } from "./web";
 import { useCopy } from "./use-copy";
 import { openExternalUrl } from "@getpaseo/plugin/client";
+import { linkRuns, linkTarget } from "./link-targets";
+import { HtmlPreviewButton, isHtmlDocument } from "./html-preview";
 import { compileMarkdown } from "./markdown-compile";
 import { ReadingHeading } from "./reading";
 import type { ReadingRow } from "./reading-sections";
@@ -28,6 +29,7 @@ import { ImageGallery, type GalleryImage } from "./image-gallery";
 import { isReviewTargetAtPath } from "../shared/review-target";
 
 type MarkdownReviewProps = {
+  streaming?: boolean;
   onTargetPress?: (target: ReviewTarget, event?: unknown, explicit?: boolean) => void;
   targetExtras?: (path: number[]) => ReactNode;
   blockPath?: number[];
@@ -77,12 +79,16 @@ function breakLongWords(text: string): string {
 }
 
 async function openLink(url: string): Promise<void> {
-  if (!url.startsWith("mailto:") && !isValidHttpUrl(url)) return;
   try {
     await openExternalUrl(url);
-  } catch (error) {
-    console.error("inline-review: could not open external link", error);
+  } catch {
+    console.warn("inline-review: could not open external link");
   }
+}
+
+function linkAction(target: string | LocalFileTarget | null, onFile?: (file: LocalFileTarget) => void) {
+  if (typeof target === "string") return () => void openLink(target);
+  return target && onFile ? () => onFile(target) : undefined;
 }
 
 function monospaceFont(): { fontFamily?: string } {
@@ -90,6 +96,25 @@ function monospaceFont(): { fontFamily?: string } {
   if (Platform.OS === "android") return { fontFamily: "monospace" };
   // Web (desktop + browser): pass a CSS stack through react-native-web.
   return { fontFamily: "ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" };
+}
+
+/** Keep peer reports inline. Never lift images, mount HTML or linkify code blocks here. */
+export function InlineReport({ children, theme, compact, localFileResolver, onLocalFilePress }: {
+  children: string;
+  theme: PluginTheme;
+  compact: boolean;
+  localFileResolver?: LocalFileResolver;
+  onLocalFilePress?: (file: LocalFileTarget) => void;
+}) {
+  const styles = useStyles(theme, compact);
+  const scanner = createBlockScanner();
+  return <>{children.split("\n").map((line, index) => {
+    const literal = scanner.inside;
+    scanner.read(line);
+    return <Fragment key={index}>{index > 0 && "\n"}{literal || scanner.inside ? line :
+      <InlineRun tokens={parseInline(line)} theme={theme} styles={styles}
+        localFileResolver={localFileResolver} onLocalFilePress={onLocalFilePress} />}</Fragment>;
+  })}</>;
 }
 
 function InlineRun({
@@ -100,8 +125,10 @@ function InlineRun({
   selectable,
   localFileResolver,
   onLocalFilePress,
+  label = false,
 }: {
   tokens: InlineToken[];
+  label?: boolean;
   theme: PluginTheme;
   styles: ReturnType<typeof useStyles>;
   refs?: Map<string, string>;
@@ -111,20 +138,21 @@ function InlineRun({
   /** Pressed a local file link: (path, lineStart?, lineEnd?). */
   onLocalFilePress?: (target: LocalFileTarget) => void;
 }): ReactNode {
+  const runs = label ? tokens : linkRuns(tokens, onLocalFilePress && localFileResolver);
   return (
     <>
-      {tokens.map((token, index) => {
+      {runs.map((token, index) => {
         switch (token.type) {
           case "bold":
             return (
               <MarkdownSpan key={index} style={{ color: theme.colors.foreground, fontWeight: "700" }} selectable={selectable}>
-                {token.tokens ? <InlineRun tokens={token.tokens} theme={theme} styles={styles} refs={refs} selectable={selectable} localFileResolver={localFileResolver} onLocalFilePress={onLocalFilePress} /> : breakLongWords(token.text)}
+                {token.tokens ? <InlineRun tokens={token.tokens} label={label} theme={theme} styles={styles} refs={refs} selectable={selectable} localFileResolver={localFileResolver} onLocalFilePress={onLocalFilePress} /> : breakLongWords(token.text)}
               </MarkdownSpan>
             );
           case "italic":
             return (
               <MarkdownSpan key={index} style={{ color: theme.colors.foreground, fontStyle: "italic" }} selectable={selectable}>
-                {token.tokens ? <InlineRun tokens={token.tokens} theme={theme} styles={styles} refs={refs} selectable={selectable} localFileResolver={localFileResolver} onLocalFilePress={onLocalFilePress} /> : breakLongWords(token.text)}
+                {token.tokens ? <InlineRun tokens={token.tokens} label={label} theme={theme} styles={styles} refs={refs} selectable={selectable} localFileResolver={localFileResolver} onLocalFilePress={onLocalFilePress} /> : breakLongWords(token.text)}
               </MarkdownSpan>
             );
           case "strike":
@@ -134,7 +162,7 @@ function InlineRun({
                 style={{ color: theme.colors.foreground, textDecorationLine: "line-through" }}
                 selectable={selectable}
               >
-                {token.tokens ? <InlineRun tokens={token.tokens} theme={theme} styles={styles} refs={refs} selectable={selectable} localFileResolver={localFileResolver} onLocalFilePress={onLocalFilePress} /> : breakLongWords(token.text)}
+                {token.tokens ? <InlineRun tokens={token.tokens} label={label} theme={theme} styles={styles} refs={refs} selectable={selectable} localFileResolver={localFileResolver} onLocalFilePress={onLocalFilePress} /> : breakLongWords(token.text)}
               </MarkdownSpan>
             );
           case "code":
@@ -163,17 +191,15 @@ function InlineRun({
                 {`[${token.alt}]`}
               </MarkdownSpan>
             );
-            if (!token.linkUrl) return image;
-            const localTarget = localFileResolver?.(token.linkUrl) ?? null;
+            if (label || !token.linkUrl) return image;
+            const action = linkAction(linkTarget(token.linkUrl, localFileResolver), onLocalFilePress);
+            if (!action) return image;
             return (
               <MarkdownSpan
                 key={index}
                 style={{ color: styles.accentText, textDecorationLine: "underline" }}
                 accessibilityRole="link"
-                onPress={() => {
-                  if (localTarget) onLocalFilePress?.(localTarget);
-                  else void openLink(token.linkUrl ?? "");
-                }}
+                onPress={action}
               >
                 {image}
               </MarkdownSpan>
@@ -192,8 +218,10 @@ function InlineRun({
           case "link": {
             // Link text parses recursively: bold/code inside a link renders
             // styled inside the link instead of showing raw markdown.
+            if (!("destination" in token)) return <Fragment key={index}>{breakLongWords(token.text)}</Fragment>;
             const nested = token.tokens ? (
               <InlineRun
+                label
                 tokens={token.tokens}
                 theme={theme}
                 styles={styles}
@@ -203,21 +231,14 @@ function InlineRun({
                 onLocalFilePress={onLocalFilePress}
               />
             ) : (
-              token.text
+              breakLongWords(token.text)
             );
-            const localTarget = localFileResolver?.(token.url) ?? null;
             return (
               <MarkdownSpan
                 key={index}
                 style={{ color: styles.accentText, textDecorationLine: "underline" }}
                 accessibilityRole="link"
-                onPress={() => {
-                  if (localTarget) {
-                    onLocalFilePress?.(localTarget);
-                    return;
-                  }
-                  void openLink(token.url);
-                }}
+                onPress={linkAction(token.destination, onLocalFilePress)}
               >
                 {nested}
               </MarkdownSpan>
@@ -539,6 +560,7 @@ function VirtualizedFileCodeBlock({
 export function CodeBlockView({
   code,
   language,
+  preview,
   theme,
   styles,
   onComment,
@@ -549,6 +571,7 @@ export function CodeBlockView({
 }: {
   code: string;
   language: string;
+  preview?: ReactNode;
   theme: PluginTheme;
   styles: ReturnType<typeof useStyles>;
   /** Opens the inline review editor for the code block's paragraph. */
@@ -823,6 +846,7 @@ export function CodeBlockView({
           { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 14, paddingTop: 4 },
         ]}
       >
+        {preview}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={wrapMode ? t("scrollLines") : t("wrapLines")}
@@ -964,6 +988,7 @@ function useStyles(theme: PluginTheme, compact: boolean) {
 }
 
 export function MarkdownText({
+  streaming = false,
   gallery,
   reading,
   onToggleSection,
@@ -990,6 +1015,7 @@ export function MarkdownText({
   annotatedTargets,
 }: {
   text: string;
+  streaming?: boolean;
   /** A verified run of adjacent image-only messages. */
   gallery?: { images: GalleryImage[]; comment(index: number): void };
   reading?: ReadingRow;
@@ -1075,7 +1101,7 @@ export function MarkdownText({
           );
         }
         const blockPress = blockTarget ? (event?: unknown) => onTargetPress?.(blockTarget, event) : undefined;
-        const nestedReview = { onTargetPress, targetExtras, annotatedTargets, editingPath, onBlocked, blockPath: path };
+        const nestedReview = { streaming, onTargetPress, targetExtras, annotatedTargets, editingPath, onBlocked, blockPath: path };
         const markedCells = block.kind === "table" ? new Set((annotatedTargets ?? []).flatMap(target =>
           target.kind === "table-cell" && isReviewTargetAtPath(target, path) ? [`${target.row}:${target.column}`] : [],
         )) : null;
@@ -1103,6 +1129,9 @@ export function MarkdownText({
                 <CodeBlockView
                   code={block.text}
                   language={block.language ?? ""}
+                  preview={!streaming && !block.unclosed && block.text.trim() &&
+                    (/^html?$/i.test(block.language ?? "") || (!block.language && isHtmlDocument(block.text)))
+                    ? <HtmlPreviewButton html={block.text} theme={theme} compact={compact} code /> : null}
                   theme={theme}
                   styles={styles}
                   onComment={onCommentRequest}
@@ -1334,11 +1363,7 @@ export function MarkdownText({
                     onLocalFilePress={onLocalFilePress}
                     onImageComment={gallery ? (_, index) => gallery.comment(index)
                       : onTargetPress ? (selectedImage, selectedIndex) => onTargetPress(imageReviewTarget(selectedImage, path, offset + selectedIndex), undefined, true) : undefined}
-                    onLinkPress={(href) => {
-                      const target = localFileResolver?.(href) ?? null;
-                      if (target) onLocalFilePress?.(target);
-                      else void openLink(href);
-                    }}
+                    linkActionFor={href => linkAction(linkTarget(href, localFileResolver), onLocalFilePress)}
                   />,
                 );
                 pendingImages = [];

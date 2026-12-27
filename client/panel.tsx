@@ -37,6 +37,7 @@ import { readStatus, retryRead } from "./review-sync";
 import { insertReview } from "./review-actions";
 import { targetLabel, useReviewTranslation } from "./translations";
 import { FileCodeBlock, MarkdownText } from "./markdown";
+import { HtmlPreview } from "./html-preview";
 import { FullImage } from "./image-gallery";
 import { formatFileSize } from "./file-download";
 import { useDownload } from "./use-download";
@@ -117,6 +118,7 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
     | { kind: "image" }
   >({ kind: "loading" });
   const canPreviewMarkdown = state.kind === "text" && isMarkdownPath(target.path);
+  const canPreviewHtml = state.kind === "text" && !state.truncated && /\.html?$/i.test(target.path);
   const markdownRoot = useMemo(() => {
     const normalized = target.path.replace(/\\/g, "/");
     // Keep the slash in volume roots such as C:/ and let the classifier
@@ -202,10 +204,12 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
           {`${target.path}${state.kind === "text" && state.truncated ? ` (${t("truncated")})` : ""}`}
         </Text>
         <View style={styles.actions}>
-          {canPreviewMarkdown ? (
+          {canPreviewMarkdown || canPreviewHtml ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={textView === "preview" ? t("markdownSource") : t("markdownPreview")}
+              accessibilityLabel={canPreviewHtml
+                ? t(textView === "preview" ? "htmlSource" : "htmlPreview")
+                : t(textView === "preview" ? "markdownSource" : "markdownPreview")}
               style={styles.action} hitSlop={6}
               onPress={() => setTextView((current) => current === "source" ? "preview" : "source")}
             >
@@ -275,6 +279,8 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
             )
           ) : null}
         </View>
+      ) : textView === "preview" && canPreviewHtml ? (
+        <HtmlPreview html={state.content} theme={theme} />
       ) : textView === "preview" && canPreviewMarkdown ? (
         <ScrollView
           key={target.requestId}
@@ -284,6 +290,7 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
         >
           <MarkdownText
             text={state.content}
+            streaming={state.truncated}
             theme={theme}
             compact={layout.compact}
             selectable={layout.platform === "web" ? undefined : layout.platform !== "ios"}

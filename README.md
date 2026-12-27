@@ -57,6 +57,23 @@ a pending count below the chat, or switch between Paseo’s file viewer and
 the plugin preview for workspace files. Each device has its own settings.
 Paseo controls the reading width under **Appearance → Layout → Content width**.
 
+## Pick up where you left off
+
+Choose **Resume** at the bottom of the chat or **Read from my last message**
+in the command center. A reading tab starts at your latest sent message,
+including a review or a photo, and shows the replies that followed. Messages
+from other agents stay collapsed. The reader skips tool output and reasoning.
+
+The reader checks the history when you open it. If your message is more
+than 2,400 events back, choose **Keep looking** to continue. While you read,
+**Read updates** brings in new replies without moving your place as they
+arrive. **Back to chat** returns to the conversation to comment or reply.
+
+To copy a passage, choose **Select text** beside **Copy** on a reply.
+The sheet shows the whole reply, including collapsed sections. Press and
+hold a word, adjust the selection and choose **Copy** from the system menu.
+Double-tapping in the chat still starts a comment.
+
 ## Read a long reply by section
 
 Long, finished replies open in **Sections** by default when they take up
@@ -89,6 +106,20 @@ stay in the editor while you wait.
 
 ## Files, images and storage
 
+- Tap a web address, a Markdown link or a file path in a reply. Examples
+  include `src/main.ts:7`, `docs/report.md#L4-L8`, `~/report.html` and
+  `file:///work/project/main.swift`. Use a Markdown link or wrap a path
+  with spaces in backticks. Commands and fenced examples stay plain.
+- Relative paths use the agent’s working directory. For a message from
+  another agent on the same host, the sender’s directory is used and the
+  file opens in your current workspace. Files from a different host stay
+  unlinked in forwarded messages. Web addresses go through Paseo’s link
+  handler. A `localhost` URL needs a service reachable from your device.
+- **View HTML** opens a complete HTML document or an `html` code block
+  in an isolated frame. Open only content you trust. Inline scripts can
+  run in the frame. The plugin grants no external network origins.
+  The plugin file viewer also offers **Preview HTML** for complete
+  `.html` and `.htm` files. **Show HTML source** returns to the code.
 - Follow a workspace link to open the file at the referenced lines. The
   plugin keeps a separate preview for images, archives and files outside the
   workspace. It supports Markdown previews, syntax highlighting and image

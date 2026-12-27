@@ -1,6 +1,7 @@
-import type { Block, InlineToken } from "../shared/markdown-parse.ts";
+import { classifyLocalFileLink, type Block, type InlineToken } from "../shared/markdown-parse.ts";
 import type { CommentAnchor, ReviewComment } from "../shared/review.ts";
 import { compileMarkdown } from "./markdown-compile.ts";
+import { linkRuns } from "./link-targets.ts";
 
 type Section = { title: string; preview: string; paragraph: number; block: number };
 type Row = { blocks: Block[]; owners: number[] };
@@ -18,7 +19,8 @@ export function needsReadingControl(contentHeight: number, windowHeight: number)
 // words as a claim. A link in a preview still works in the expanded body.
 function plainLabel(tokens: InlineToken[], heading: boolean): string | null {
   let text = "";
-  for (const token of tokens) {
+  const runs = heading ? linkRuns(tokens, href => classifyLocalFileLink(href, { workspaceRoot: "/" })) : tokens;
+  for (const token of runs) {
     if (token.type === "image" || token.type === "footnoteRef" || token.type === "strike" ||
         (heading && token.type === "link")) return null;
     if (token.type === "break") text += " ";

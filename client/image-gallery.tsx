@@ -233,13 +233,13 @@ export function FullImage({ image, target, theme, compact, openFile, onOpenFile,
 }
 
 /** A consecutive image run, with bounded previews and an explicit full viewer. */
-export function ImageGallery({ images, theme, compact, resolveFile, onLocalFilePress, onLinkPress, onImageComment, viewerOnly = false, initialIndex = 0, onViewerClose }: {
+export function ImageGallery({ images, theme, compact, resolveFile, onLocalFilePress, linkActionFor, onImageComment, viewerOnly = false, initialIndex = 0, onViewerClose }: {
   images: GalleryImage[];
   theme: PluginTheme;
   compact: boolean;
   resolveFile?: LocalFileResolver;
   onLocalFilePress?: (target: LocalFileTarget) => void;
-  onLinkPress?: (href: string) => void;
+  linkActionFor?: (href: string) => (() => void) | undefined;
   onImageComment?: (image: GalleryImage, index: number) => void;
   /** Reuse the full viewer for the user message's compact attachment rail. */
   viewerOnly?: boolean;
@@ -391,6 +391,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   // Keep the 44-point navigation targets out of the caption row on narrow screens.
   const navigationRow = (focus: typeof previewFocus) => <View style={{ alignItems: "center" }}>{controls(focus)}</View>;
   const caption = <ImageCaption label={label} theme={theme} fontSize={14} />;
+  const linkAction = image.linkUrl && linkActionFor?.(image.linkUrl);
   return (
     <View ref={previewFocus.group} accessibilityLabel={t("gallery")}
       onLayout={viewerOnly ? undefined : event => setNarrowPane(event.nativeEvent.layout.width < 352)}
@@ -406,7 +407,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
         <Pressable ref={enlargeRef} accessibilityRole="button" accessibilityLabel={t("enlarge")} onPress={() => open("controls")} style={{ width: controlSize, height: controlSize, borderRadius: 8, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.surface2 }}><Icon name="Maximize2" size={17} color={theme.colors.foreground} /></Pressable>
       </View>
       {stackPreview && images.length > 1 ? <View style={{ paddingBottom: 8 }}>{navigationRow(previewFocus)}</View> : null}
-      {image.linkUrl && onLinkPress ? <Pressable accessibilityRole="link" accessibilityLabel={t("imageLink")} onPress={() => onLinkPress(image.linkUrl!)} style={{ minHeight: compact ? 44 : 32, justifyContent: "center", paddingHorizontal: 12 }}><Text style={{ color: readableInk(theme.colors.accent, theme.colors.surface1), fontSize: 12 }}>{t("openLink")}</Text></Pressable> : null}
+      {linkAction ? <Pressable accessibilityRole="link" accessibilityLabel={t("imageLink")} onPress={linkAction} style={{ minHeight: compact ? 44 : 32, justifyContent: "center", paddingHorizontal: 12 }}><Text style={{ color: readableInk(theme.colors.accent, theme.colors.surface1), fontSize: 12 }}>{t("openLink")}</Text></Pressable> : null}
       {!expanded && strip ? <View style={{ paddingBottom: 12 }}>{strip}</View> : null}
       </> : null}
       {expanded ? (

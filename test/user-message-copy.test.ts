@@ -12,13 +12,14 @@ const device: { maxTouchPoints?: number } = {};
 let nextTimer = 0;
 const bridge = {
   current: null as HookScope | null,
+  paseo: undefined as object | undefined,
   platform: { OS: "ios" },
   errors: [] as string[],
   notices: [] as string[],
   copy: (_text: string): Promise<void> => Promise.reject(new Error("Missing fixture")),
   provider: "claude",
   settings: undefined as { readInParts?: boolean } | undefined,
-  agents: [] as { id: string; hostId: string; title: string; status?: string }[],
+  agents: [] as { id: string; hostId: string; title: string; status?: string; cwd?: string; workspaceId?: string }[],
   send: undefined as ((message: string, options: { activeTurnBehavior: string }) => Promise<void>) | undefined,
   loadImages: async (_input: unknown) => ({ status: "ready", images: [{ path: "/daemon/photo.png", alt: "Image" }] }),
 };
@@ -34,7 +35,7 @@ const hostModules: Record<string, string> = {
   "@getpaseo/plugin/client": `export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null,
       useTabState=(tab,schema,fallback)=>__bridge.current.state(fallback), defineTranslations=v=>v,
       useTranslation=({resources})=>__bridge.current.memo(()=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources.en[key]??resources.en[key+(args.count===1?'_one':'_other')])}),[resources]);
-    export const useRpc=contract=>contract.name==='review.user-images'?__bridge.loadImages:()=>{}, usePaseo=()=>({agents:{ref:()=>({send:__bridge.send,timeline:{subscribe:()=>Object.assign(()=>{},{ready:new Promise(()=>{})})}})}});
+    export const useRpc=contract=>contract.name==='review.user-images'?__bridge.loadImages:()=>{}, usePaseo=()=>__bridge.paseo??({agents:{ref:()=>({send:__bridge.send,timeline:{subscribe:()=>Object.assign(()=>{},{ready:new Promise(()=>{})})}})}});
     export const useSettings=contract=>__bridge.settings===undefined ? {status:'loading'} : {status:'ready',values:contract.schema.parse(__bridge.settings)};
     export const useHosts=()=>[{serverId:"remote",label:"Build Mac"}],
       useAgents=({hosts,where})=>__bridge.agents.filter(a=>hosts.includes(a.hostId)&&where(a)),
@@ -42,16 +43,17 @@ const hostModules: Record<string, string> = {
         ?__bridge.agents.find(a=>a.hostId==="host"&&a.id===ref):ref)});`,
   "@getpaseo/plugin/client/ui": `export const WorkspaceRowBadge='WorkspaceRowBadge', ComposerPill='ComposerPill', ScrollView='ScrollView', Loading='Loading', SettingsRow='SettingsRow', SettingsSection='SettingsSection', SettingsSwitch='SettingsSwitch', Shortcut='Shortcut', Markdown='Markdown';
     export const copyText=text=>__bridge.copy(text), useToast=()=>__bridge.current.memo(()=>({error:message=>__bridge.errors.push(message),show:message=>__bridge.notices.push(message)}),[]);
-    export const Icon='Icon', Modal='Modal', TextInput='TextInput', FlatList='FlatList';`,
+    export const Icon='Icon', Modal='Modal', HtmlFrame='HtmlFrame', TextInput='TextInput', FlatList='FlatList';`,
 };
 const bundle = await build({
   stdin: { contents: `
     export { AgentMessageCard } from "./client/agent-message";
     export { ReviewPanel } from "./client/panel";
+    export { ResumePanel } from "./client/resume";
     export { SendPill } from "./client/pills";
     export { registerReviewSync } from "./client/review-sync";
     export { hydrate } from "./client/review-store";
-    export { UserMessageCard, SentReviewCard, registerTimeline } from "./client/timeline";
+    export { UserMessageCard, SentReviewCard, FinalCardControls, registerTimeline } from "./client/timeline";
     export { publishTimelineUsers } from "./client/timeline-users";
     export { disposeTurnIndexes, retainTurnIndex } from "./client/turn-final-store";
     export { revealExpandedHeader } from "./client/web";
@@ -63,7 +65,7 @@ const bundle = await build({
       contents: readFileSync(args.path, "utf8").replace("function SendPill(", "export function SendPill("), loader: "tsx",
     }));
     builder.onLoad({ filter: /client\/timeline\.tsx$/ }, args => ({
-      contents: readFileSync(args.path, "utf8").replace(/function (UserMessageCard|SentReviewCard)\(/g, "export function $1("), loader: "tsx",
+      contents: readFileSync(args.path, "utf8").replace("function UserMessageCard(", "export function UserMessageCard("), loader: "tsx",
     }));
     builder.onResolve({ filter: /^(react|react-native|@getpaseo\/plugin)(\/.*)?$/ }, args => ({ path: args.path, namespace: "host" }));
     builder.onLoad({ filter: /.*/, namespace: "host" }, args => ({ contents: hostModules[args.path], loader: "js" }));
@@ -72,7 +74,9 @@ const bundle = await build({
 type Card = (props: Record<string, unknown>) => Element;
 const module = { exports: {} as {
   AgentMessageCard: Card;
+  FinalCardControls: Card;
   ReviewPanel: Card;
+  ResumePanel: Card;
   SendPill: Card;
   registerReviewSync: typeof import("../client/review-sync.ts").registerReviewSync;
   hydrate: typeof import("../client/review-store.ts").hydrate;
@@ -201,6 +205,122 @@ test("pressing quick send on a running agent queues one review without opening a
     bridge.agents.pop();
     bridge.notices.length = 0;
   }
+});
+
+test("the reader keeps a stable snapshot until refresh and invalidates on rewind or reconnect", async () => {
+  const scope = new HookScope();
+  let send!: (event: object) => void;
+  let subscriptions = 0, reads = 0;
+  let prompt = "First";
+  const timeline = {
+    subscribe(onEvent: (event: object) => void) {
+      subscriptions++;
+      send = onEvent;
+      return Object.assign(() => { subscriptions--; }, { ready: Promise.resolve() });
+    },
+    async refetch() {
+      reads++;
+      if (prompt === "offline") throw new Error("gone");
+      return { epoch: "e", agentId: "a", hasOlder: false, startCursor: null,
+        entries: !prompt ? [] : [
+          { seqEnd: 1, item: { type: "user_message", text: prompt } },
+          { seqEnd: 2, item: { type: "assistant_message", text: "Reply" } },
+        ] };
+    },
+  };
+  bridge.paseo = { agents: { ref: (id: string) => { assert.equal(id, "a"); return { timeline }; } } };
+  const panel = module.exports.ResumePanel({ host: { id: "host" }, params: { agentId: "a" }, workspaceId: "w",
+    layout: { platform: "ios", compact: true }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } });
+  const render = () => descendants(scope.run(() => (panel.type as Card)(panel.props)));
+  const refresh = (label: string) => {
+    const btn = render().find(node => node.type === "Pressable" && descendants(node).some(el => el.props.children === label));
+    assert.ok(btn, label);
+    (btn.props.onPress as () => void)();
+    render();
+  };
+  const list = () => render().find(el => el.type === "FlatList");
+  const current = () => (list()?.props.data as { text: string }[] | undefined)?.[0].text;
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  try {
+    assert.equal(reads, 0);
+    assert.ok(render().some(el => el.type === "Loading"));
+    await settle();
+    assert.equal(current(), "First");
+    const { renderItem, data } = list()!.props;
+    const row = (renderItem as Card)({ item: (data as object[])[1] });
+    const rowScope = new HookScope();
+    try {
+      const reply = rowScope.run(() => (row.type as Card)(row.props));
+      assert.ok(descendants(reply).some(el => el.type === module.exports.FinalCardControls && el.props.text === "Reply"));
+    } finally { rowScope.dispose(); }
+    prompt = "New";
+    send({ agentId: "a", event: { type: "timeline", item: { type: "user_message" } } });
+    assert.equal(current(), "First");
+    assert.equal(reads, 1);
+    refresh("Read updates"); await settle();
+    assert.equal(current(), "New");
+    assert.equal(subscriptions, 1);
+    for (const type of ["rewind", "replacement", "subscription_restored"]) {
+      send({ agentId: "a", event: { type } });
+      assert.equal(current(), undefined);
+      assert.equal(subscriptions, 0);
+      refresh("Retry"); await settle();
+      assert.equal(current(), "New");
+    }
+    prompt = "offline";
+    refresh("Refresh"); await settle();
+    assert.equal(current(), undefined);
+    assert.equal(subscriptions, 0);
+    prompt = "";
+    refresh("Retry"); await settle();
+    assert.ok(render().some(el => el.props.children === "You haven’t sent a message in this chat yet."));
+    assert.equal(subscriptions, 1);
+  } finally { scope.dispose(); bridge.paseo = undefined; }
+  assert.equal(subscriptions, 0);
+});
+
+test("phone and tablet selection opens the whole reply without changing copy or the selected text", () => {
+  for (const compact of [true, false]) {
+    const scope = new HookScope();
+    const original = "**First**\n\nlongIdentifierWithoutSpaces 🖐🏾\n\nLast paragraph";
+    const copied: string[] = [];
+    bridge.copy = async text => { copied.push(text); };
+    const render = (text = original) => descendants(scope.run(() => module.exports.FinalCardControls({
+      platform: "ios", compact, hoverKey: "card", text, timestamp: new Date(0),
+      theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) },
+    })));
+    try {
+      const buttons = render();
+      assert.ok(!buttons.some(node => node.type === "Modal"));
+      const select = buttons.find(node => node.props.accessibilityLabel === "Select text");
+      assert.ok(select);
+      (select.props.onPress as () => void)();
+      assert.deepEqual(copied, []);
+      const open = render(original + " updated");
+      const sheet = open.find(node => node.type === "Modal");
+      assert.equal(sheet?.props.open, true);
+      assert.equal(open.find(node => node.type === "Markdown")?.props.children, original);
+      (sheet.props.onOpenChange as (open: boolean) => void)(false);
+      const closed = render();
+      assert.ok(!closed.some(node => node.type === "Markdown"));
+      const copy = closed.find(node => node.props.accessibilityLabel === "Copy agent response")!;
+      (copy.props.onPress as () => void)();
+      assert.deepEqual(copied, [original]);
+    } finally { scope.dispose(); }
+  }
+});
+
+test("a wide touch browser exposes text actions without a mouse hover", () => {
+  const scope = new HookScope();
+  device.maxTouchPoints = 5;
+  const props = { platform: "web", compact: false, hoverKey: "card", text: "A test response",
+    timestamp: new Date(0), theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } };
+  const opacity = () => (scope.run(() => module.exports.FinalCardControls(props)).props.style as { opacity: number }).opacity;
+  try {
+    assert.equal(opacity(), 1);
+    device.maxTouchPoints = 0;
+    assert.equal(opacity(), 0);
+  } finally { delete device.maxTouchPoints; scope.dispose(); }
 });
 
 test("phone and tablet user cards copy the original Markdown and confirm only clipboard success", async () => {
@@ -1210,6 +1330,56 @@ test("incoming messages default to a labeled disclosure and copy the full origin
       assert.equal(body(), undefined);
     } finally { fixture.dispose(); }
   }
+});
+
+test("review links use this workspace, peer links use their source directory and remote files stay inert", () => {
+  const text = "`src/other.ts:7`, ~/report.html, [docs](https://example.org) and ![a](image.png)\n```\n/example/file.md\n```";
+  const saved = bridge.agents;
+  bridge.agents = [
+    { hostId: "host", id: "agent", title: "Recipient", cwd: "/recipient", workspaceId: "here" },
+    { hostId: "host", id: "peer", title: "Other", cwd: "/sender", workspaceId: "there" },
+  ];
+  try {
+    for (const serverId of ["host", "remote", "review"]) {
+      const review = serverId === "review";
+      const fixture = review
+        ? new Fixture(`Review:\n\n[1] On: "Please check"\nComment: ${JSON.stringify(text)}`, true, "review")
+        : new Fixture(text, true, { id: "peer", title: "Other", serverId });
+      const scope = new HookScope();
+      const render = () => {
+        const body = descendants(fixture.tree).find(n => n.props.children === text)!;
+        const all: Element[] = [];
+        function visit(item: unknown) {
+          if (Array.isArray(item)) return item.forEach(visit);
+          if (!item || typeof item !== "object") return;
+          const element = item as Element;
+          if (typeof element.type === "function" && element.type.name !== "FileRequest") visit(element.type(element.props));
+          else { all.push(element); visit(element.props.children); }
+        }
+        scope.run(() => { visit(body); return body; });
+        return all;
+      };
+      try {
+        fixture.press(); fixture.render();
+        const elements = render();
+        assert.ok(elements.some(el => el.type === "Text" && el.props.selectable));
+        assert.ok(!elements.some(el => el.type === "Image"));
+        const links = elements.filter(el => el.props.accessibilityRole === "link");
+        assert.equal(links.length, serverId === "remote" ? 1 : 3);
+        if (serverId === "remote") {
+          assert.ok(!elements.some(el => el.props.target));
+          continue;
+        }
+        (links[0].props.onPress as () => void)();
+        const file = render().find(el => el.props.target)!;
+        // The sender can have a separate, inactive workspace even for the
+        // same working directory. Opening a tab there is invisible here.
+        assert.equal(file.props.agentId, "agent");
+        assert.equal(file.props.workspaceId, "here");
+        assert.equal((file.props.target as {path: string}).path, (review ? "/recipient" : "/sender") + "/src/other.ts");
+      } finally { scope.dispose(); fixture.dispose(); }
+    }
+  } finally { bridge.agents = saved; }
 });
 
 test("expanding a sent review reveals its header once and collapsing stops following it", () => {

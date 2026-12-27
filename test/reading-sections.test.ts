@@ -24,6 +24,8 @@ test("only distinct peer headings with content make a sectioned answer", () => {
     "## A\n\n> \n\n## B\nBody.",
     "### Out of order\nText\n## A\nBody\n## B\nBody",
     "## [Open](file:///a)\nBody.\n## B\nText.",
+    "## Read `docs/mi informe.html`\nBody.\n## B\nText.",
+    "## See example.org/docs\nBody.\n## B\nText.",
     "## Image ![One](file:///a.jpg)\nBody.\n## B\nText.",
     "    ## First\n    Example\n\n    ## Second\n    Example",
     "<pre>\n## A\nBody.\n## B\nMore text\n</pre>",

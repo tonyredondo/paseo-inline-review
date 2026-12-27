@@ -32,7 +32,7 @@ export type TableCell = { text: string; spans: InlineToken[]; align: "left" | "c
 
 export type Block =
   | { kind: "p"; lines: string[] }
-  | { kind: "code"; text: string; language: string | null }
+  | { kind: "code"; text: string; language: string | null; unclosed?: true }
   | { kind: "heading"; level: number; text: string }
   | { kind: "bullet"; items: ListItem[] }
   | { kind: "ordered"; items: { marker: string; level: number; spans: InlineToken[] }[] }
@@ -188,8 +188,8 @@ export function parseBlocks(text: string): Block[] {
         code.push(lines[index]);
         index += 1;
       }
-      index += 1; // consume the closing fence, or run past the end while streaming
-      blocks.push({ kind: "code", text: code.join("\n"), language });
+      blocks.push({ kind: "code", text: code.join("\n"), language, ...(index >= lines.length && { unclosed: true }) });
+      index += 1;
       continue;
     }
     const table = tableHeader(line, lines[index + 1]);
@@ -396,13 +396,13 @@ const inlinePattern = new RegExp([
   /\[!/.source + linkLabel + imageDestination + "?" + /\]/.source + imageDestination,
   /(!?)/.source + linkLabel + destination,
   "!" + linkLabel + "(?:" + reference + "|" + providerImagePath + ")?",
-  /\[[^\]]+\]\[[^\]]*\]|\[\^[^\]\s]+\]|\[[^\]]+\]|<https?:\/\/[^>\s]+>|https?:\/\/[^\s]+/.source,
-  /www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:\/(?:[^\s()]|\((?:[^\s()]|\([^\s()]*\))*\))*)?/.source,
-].join("|"), "g");
+  /\[[^\]]+\]\[[^\]]*\]|\[\^[^\]\s]+\]|\[[^\]]+\]|<(?:https?:\/\/|mailto:|paseo:\/\/)[^>\s]+>|(?:https?:\/\/|mailto:|paseo:\/\/)[^\s<>"“”«»‘’]+/.source,
+  /www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d+)?(?:[/?#](?:[^\s()<>"“”«»‘’]|\((?:[^\s()]|\([^\s()]*\))*\))*)?/.source,
+].join("|"), "gi");
 // An unbounded local part retries every suffix of a log token or a partial
 // base64 image. Only scan for mail when needed, with the ASCII limit from RFC 5321.
 const inlineWithEmail = new RegExp(inlinePattern.source + "|" +
-  /([A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/.source, "g");
+  /([A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/.source, "gi");
 
 /**
  * Consumes wrapped and indented continuation lines of a list item:
@@ -548,6 +548,8 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
     const start = match.index ?? 0;
     // Never link just the tail of an overlong identifier.
     if (email && start > lastIndex && /[A-Za-z0-9._%+-]/.test(masked[start - 1])) continue;
+    // Keep an identifier (including a file path) in a single text run.
+    if (!email && token.startsWith("_") && isIntrawordUnderscore(masked, start, token.length)) continue;
     if (start > lastIndex) {
       tokens.push({ type: "text", text: masked.slice(lastIndex, start) });
     }
@@ -576,12 +578,7 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
     } else if (token.startsWith("**") && token.endsWith("**")) {
       tokens.push({ type: "bold", text: token.slice(2, -2), tokens: nested(token.slice(2, -2)) });
     } else if (token.startsWith("__") && token.endsWith("__")) {
-      if (isIntrawordUnderscore(masked, start, token.length)) {
-        // CommonMark: __ inside a word (snake__case) does not emphasize.
-        tokens.push({ type: "text", text: token });
-      } else {
-        tokens.push({ type: "bold", text: token.slice(2, -2), tokens: nested(token.slice(2, -2)) });
-      }
+      tokens.push({ type: "bold", text: token.slice(2, -2), tokens: nested(token.slice(2, -2)) });
     } else if (token.startsWith("~~") && token.endsWith("~~")) {
       tokens.push({ type: "strike", text: token.slice(2, -2), tokens: nested(token.slice(2, -2)) });
     } else if (token.startsWith("`") && token.endsWith("`")) {
@@ -590,12 +587,8 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
     } else if (token.startsWith("*") && token.endsWith("*")) {
       tokens.push({ type: "italic", text: token.slice(1, -1), tokens: nested(token.slice(1, -1)) });
     } else if (token.startsWith("_") && token.endsWith("_")) {
-      if (isIntrawordUnderscore(masked, start, token.length)) {
-        tokens.push({ type: "text", text: token });
-      } else {
-        tokens.push({ type: "italic", text: token.slice(1, -1), tokens: nested(token.slice(1, -1)) });
-      }
-    } else if (token.startsWith("<br") && /^<br\s*\/?>$/i.test(token)) {
+      tokens.push({ type: "italic", text: token.slice(1, -1), tokens: nested(token.slice(1, -1)) });
+    } else if (/^<br\s*\/?>$/i.test(token)) {
       tokens.push({ type: "break" });
     } else if (/^\[\^[^\]\s]+\]$/.test(token)) {
       tokens.push({ type: "footnoteRef", label: token.slice(2, -1) });
@@ -615,7 +608,7 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
       // Bare autolinks: strip trailing punctuation the sentence added
       // (markdown-it linkify behavior) so "https://x.com." does not link the
       // dot; unbalanced closing parens also fall off.
-      const prefix = token.startsWith("www.") ? "https://" : "";
+      const prefix = /^www\./i.test(token) ? "https://" : "";
       const full = prefix + token;
       let end = full.length;
       if (/[).,;:!?]$/.test(full)) {
@@ -690,7 +683,8 @@ const LOCAL_FILE_EXTENSIONS = new Set([
   "gql", "gradle", "graphql", "h", "hpp", "htm", "html", "ini", "java", "js", "json", "jsonc",
   "jsx", "kt", "kts", "less", "lock", "lua", "md", "mdx", "mjs", "mts", "php", "proto", "py",
   "rb", "rs", "sass", "scss", "sh", "sql", "svelte", "swift", "toml", "ts", "tsx", "txt",
-  "svg", "vue", "xml", "yaml", "yml", "zsh", "log", "conf",
+  "svg", "vue", "xml", "yaml", "yml", "zsh", "log", "conf", "csv", "tsv", "diff", "patch",
+  "markdown", "mdown", "mkd", "mkdn", "ipynb", "plist", "xcconfig", "properties", "csproj", "sln",
 ]);
 
 const LINE_FRAGMENT_PATTERNS = [
@@ -746,7 +740,7 @@ function isHomeRelative(value: string): boolean {
 function hasKnownFileExtension(path: string): boolean {
   const base = path.replace(/\\/g, "/").split("/").pop() ?? "";
   const lower = base.toLowerCase();
-  if (lower === "dockerfile" || lower === "makefile") return true;
+  if (/^(?:dockerfile|makefile|readme|license|\.gitignore|\.editorconfig|\.env)$/.test(lower)) return true;
   const dot = base.lastIndexOf(".");
   if (dot <= 0) return false;
   return LOCAL_FILE_EXTENSIONS.has(lower.slice(dot + 1)) || needsFilePreview(base);
@@ -770,9 +764,10 @@ export function classifyLocalFileLink(
   href: string,
   options: { workspaceRoot?: string | null; image?: boolean } = {},
 ): LocalFileTarget | null {
-  const raw = (href ?? "").trim();
-  if (!raw) return null;
-  if (options.image && raw.startsWith("//")) return null;
+  // Provider sandbox links refer to the agent filesystem. Never turn a
+  // network authority into a path on whatever host happens to be active.
+  const raw = (href ?? "").trim().replace(/^sandbox:(?=\/[^/])/i, "");
+  if (!raw || /^(?:\\|\/[\\/])/.test(raw)) return null;
   if (/^https?:\/\//i.test(raw) || raw.startsWith("#")) return null;
   if (/^[A-Za-z0-9._%+-]+@/.test(raw) && !(options.image && /@\d+x\./i.test(raw) && imageFileSuffix.test(raw))) return null;
 
@@ -792,9 +787,8 @@ export function classifyLocalFileLink(
     } catch {
       return null;
     }
-    if (fileUrl.hostname && fileUrl.hostname !== "localhost") {
-      decodedPath = `//${fileUrl.hostname}${decodedPath}`;
-    } else if (/^\/[A-Za-z]:\//.test(decodedPath)) {
+    if (fileUrl.hostname && fileUrl.hostname !== "localhost") return null;
+    if (/^\/[A-Za-z]:\//.test(decodedPath)) {
       decodedPath = decodedPath.slice(1);
     }
     const suffix = options.image ? null : parseInlineLineSuffix(decodedPath);
@@ -832,7 +826,7 @@ export function classifyLocalFileLink(
     // Split off line fragments before decoding a literal %23 in the filename.
     path = decodeMarkdownPath(path);
   }
-  if (!path) return null;
+  if (!path || /[\u0000-\u001f\u007f]/.test(path) || /^(?:\\|\/[\\/])/.test(path)) return null;
 
   // Home-relative paths resolve on the daemon side (server expands ~).
   if (isHomeRelative(path)) return { path, lineStart, lineEnd };
@@ -845,7 +839,9 @@ export function classifyLocalFileLink(
   // A URL scheme is not a workspace path, even if it ends in a known extension.
   if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(path)) return null;
   const normalizedPath = path.replace(/\\/g, "/");
-  if (!hasKnownFileExtension(path) && !(options.image && workspaceImagePath(normalizedPath))) return null;
+  const explicit = !options.image && /^\.\.?\//.test(normalizedPath) &&
+    /^[^./]+$/.test(normalizedPath.slice(normalizedPath.lastIndexOf("/") + 1));
+  if (!explicit && !hasKnownFileExtension(path) && !(options.image && workspaceImagePath(normalizedPath))) return null;
   const root = options.workspaceRoot?.trim().replace(/\\/g, "/");
   if (!root || (!root.startsWith("/") && !/^[A-Za-z]:\//.test(root) && !isHomeRelative(root))) return null;
   const normalizedRoot = root.replace(/\/+$/, "");

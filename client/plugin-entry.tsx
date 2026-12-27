@@ -1,6 +1,7 @@
 import type { PluginCleanup } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { FilePreviewPanel, ReviewPanel } from "./panel";
+import { openReader, ResumePanel } from "./resume";
 import { fileIdentity, fileParams } from "./file-tabs";
 import { Preferences } from "./preferences";
 import { registerPills } from "./pills";
@@ -53,6 +54,14 @@ export default function contribute(client: PluginClientContext) {
       run: ({ workspaceLayout, agent }) => openReview(workspaceLayout, agent.id),
     }));
     cleanups.push(client.addCommandCenterItem({ id: "open", action: "open", keywords: ["review", "comments", "revisión"] }));
+    cleanups.push(client.addAgentPanel({
+      id: "resume", title: catalog.message("resume"), icon: "BookOpen", Component: ResumePanel,
+    }));
+    cleanups.push(client.addAction({
+      id: "resume", context: "agent", title: catalog.message("resumeReading"), icon: "BookOpen",
+      run: ({ workspaceLayout, agent }) => openReader(workspaceLayout, agent.id),
+    }));
+    cleanups.push(client.addCommandCenterItem({ id: "resume", action: "resume", keywords: ["resume", "retomar", "último mensaje"] }));
     for (const [action, title, combo, scope] of [
       ["send", "sendReview", "Mod+Shift+Enter", "review-panel"],
       ["save-comment", "saveComment", "Mod+Enter", "comment-editor"],

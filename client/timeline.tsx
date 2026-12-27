@@ -1,10 +1,11 @@
 import { outgoingColors, readableInk, withAlpha } from "./colors";
 import { targetLabel, useReviewTranslation } from "./translations";
-import type { PluginClientContext, PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginHostProps, PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import type { PluginCleanup, PluginTheme } from "@getpaseo/plugin";
 import {
   Icon,
   Markdown,
+  Modal,
   Shortcut,
   useToast,
 } from "@getpaseo/plugin/client/ui";
@@ -12,7 +13,7 @@ import { useAgent, usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { classifyLocalFileLink, compactQuotedImages, type LocalFileTarget } from "../shared/markdown-parse";
 import { CommentInput } from "./comment-input";
 import { useActivityMargins } from "./card-spacing";
-import { AgentMessageCard, agentMessageSchema } from "./agent-message";
+import { AgentMessageCard, agentMessageSchema, LocalReport } from "./agent-message";
 import { MessageDisclosure, timestampLabel, useMessageDisclosure } from "./message-disclosure";
 import { FileRequest } from "./panel";
 import { useCopy } from "./use-copy";
@@ -37,7 +38,7 @@ import {
 } from "./turn-final-store";
 import { z } from "zod";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
-import { Platform, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type TextInputProps, type ViewStyle } from "react-native";
+import { Platform, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type TextInputProps, type TextStyle, type ViewStyle } from "react-native";
 import {
   reviewItemSchema,
   sentReviewSchema,
@@ -76,6 +77,7 @@ import { completedSourceKey } from "./markdown-compile";
 import { buildReadingPlan, type ReadingRow } from "./reading-sections";
 import { useReading, type CommentLayouts } from "./reading";
 import { MarkdownText } from "./markdown";
+import { HtmlPreviewButton, isHtmlDocument } from "./html-preview";
 import { retainUserImages } from "./user-image-store";
 import { subscribeTimelineUsers, timelineUser } from "./timeline-users";
 import { UserImageAttachments } from "./user-image-attachments";
@@ -412,6 +414,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
         if (anchor) onSetEditing({ ...anchor, draft: "" });
       } }}
       text={paragraph}
+      streaming={phase !== "complete"}
       reading={reading}
       onToggleSection={onToggleSection}
       cacheKey={phase === "complete" ? `${messageId ?? sourceKey}:${index}` : undefined}
@@ -564,7 +567,7 @@ const FinalCardShell = memo(function FinalCardShell({
   timestamp: Date;
   text: string | null;
   theme: PluginTheme;
-  platform: string;
+  platform: PluginHostProps["layout"]["platform"];
   compact: boolean;
   hoverKey: string | null;
 }) {
@@ -595,7 +598,7 @@ const FinalCardShell = memo(function FinalCardShell({
   );
 });
 
-const FinalCardControls = memo(function FinalCardControls({
+export const FinalCardControls = memo(function FinalCardControls({
   timestamp,
   text,
   theme,
@@ -606,47 +609,61 @@ const FinalCardControls = memo(function FinalCardControls({
   timestamp: Date;
   text: string;
   theme: PluginTheme;
-  platform: string;
+  platform: PluginHostProps["layout"]["platform"];
   compact: boolean;
-  hoverKey: string;
+  /** Only the native chat has shared hover state across multiple slices. */
+  hoverKey?: string;
 }) {
   const t = useReviewTranslation();
   const subscribeHover = useCallback(
-    (listener: () => void) => finalCardHoverStore.subscribe(hoverKey, listener),
+    (listener: () => void) => hoverKey ? finalCardHoverStore.subscribe(hoverKey, listener) : () => {},
     [hoverKey],
   );
   const hovered = useSyncExternalStore(
     subscribeHover,
-    () => finalCardHoverStore.isHovered(hoverKey),
+    () => !!hoverKey && finalCardHoverStore.isHovered(hoverKey),
     () => false,
   );
   const [focused, setFocused] = useState(false);
   const { copied, copy } = useCopy(text);
-  const controlsVisible = platform !== "web" || compact || hovered || focused || copied;
+  const [selection, setSelection] = useState<string | null>(null);
+  const selectButton = useRef<View>(null);
+  const touch = hasTouchInput({ platform, compact });
+  const controlsVisible = !hoverKey || touch || compact || hovered || focused || copied || selection !== null;
+  const action = { minWidth: 28, minHeight: 26, alignItems: "center", justifyContent: "center" } as const;
   return (
     <View
       style={{
-        position: "absolute",
-        right: 12,
-        bottom: 4,
-        zIndex: 3,
+        ...(hoverKey && { position: "absolute" as const, right: 7, bottom: 1, zIndex: 3 }),
         flexDirection: "row",
         alignItems: "center",
-        gap: 8,
+        gap: 6,
         opacity: controlsVisible ? 1 : 0,
       }}
     >
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 11 }}>
-        {timestampLabel(timestamp)}
+        {Number.isFinite(timestamp.getTime()) ? timestampLabel(timestamp) : ""}
       </Text>
+      <Pressable
+        ref={selectButton}
+        accessibilityRole="button"
+        accessibilityLabel={t("selectText")}
+        hitSlop={3}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+        onPress={() => setSelection(text)}
+        style={action}
+      >
+        <Icon name="TextSelect" size={15} color={theme.colors.foregroundMuted} />
+      </Pressable>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={t("copyAgent")}
-        hitSlop={6}
+        hitSlop={3}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
         onPress={() => void copy()}
-        style={{ minWidth: 18, minHeight: 18, alignItems: "center", justifyContent: "center" }}
+        style={action}
       >
         <Icon
           name={copied ? "Check" : "Copy"}
@@ -654,6 +671,23 @@ const FinalCardControls = memo(function FinalCardControls({
           color={copied ? readableInk(theme.colors.accent, theme.colors.surface2) : theme.colors.foregroundMuted}
         />
       </Pressable>
+      {/* Keep the original text stable while the user adjusts the native selection. */}
+      {selection !== null && (
+        <Modal title={t("selectText")} open onOpenChange={open => {
+          if (open) return;
+          setSelection(null);
+          if (platform === "web") selectButton.current?.focus();
+        }}>
+          <Modal.Content contentContainerStyle={{ padding: compact ? 16 : 24, gap: 12 }}>
+            {touch && (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
+                {t("selectionHint")}
+              </Text>
+            )}
+            <Markdown>{selection}</Markdown>
+          </Modal.Content>
+        </Modal>
+      )}
     </View>
   );
 });
@@ -757,7 +791,7 @@ function UserMessageCard({
   );
 }
 
-function SentReviewCard(props: PluginTimelineItemProps<SentReviewData>) {
+export function SentReviewCard(props: PluginTimelineItemProps<SentReviewData>) {
   const { item, theme } = props;
   const t = useReviewTranslation();
   const parsed = useMemo(() => parseReviewMessage(item.data.text), [item.data.text]);
@@ -823,11 +857,17 @@ function SentReviewCard(props: PluginTimelineItemProps<SentReviewData>) {
     [theme, ink, muted, background, border, content, quote, quoteSize],
   );
   const count = parsed.entries.length;
+  // Keep plain review passages cheap and verbatim. Resolve files only in
+  // expanded passages with an address, path or conventional filename.
+  const passage = (text: string, style: StyleProp<TextStyle>) =>
+    /[.]\w|@|(?:^|[\s(`])(?:[~/\\]|Makefile|Dockerfile|README|LICENSE)|:\/\//.test(text)
+      ? <LocalReport selectable style={style} theme={theme} layout={props.layout} agentId={props.agentId}>{text}</LocalReport>
+      : <Text selectable style={style}>{text}</Text>;
   return (
     <MessageDisclosure row={row} title={t("commentCount", { count })}>
       {open || count === 0 ? (
         <>
-          {parsed.note.length > 0 ? <Text selectable style={[styles.comment, { paddingVertical: 11 }]}>{parsed.note}</Text> : null}
+          {parsed.note.length > 0 && passage(parsed.note, [styles.comment, { paddingVertical: 11 }])}
           {parsed.entries.map((entry, index) => {
             const codeQuote = parseCodeReviewQuote(entry.quote);
             return (
@@ -864,10 +904,10 @@ function SentReviewCard(props: PluginTimelineItemProps<SentReviewData>) {
                   </View>
                 ) : (
                   <View style={styles.quoteBar}>
-                    <Text selectable style={styles.quote}>{compactQuotedImages(entry.quote)}</Text>
+                    {passage(compactQuotedImages(entry.quote), styles.quote)}
                   </View>
                 )}
-                <Text selectable style={styles.comment}>{entry.comment}</Text>
+                {passage(entry.comment, styles.comment)}
               </View>
             );
           })}
@@ -1352,6 +1392,9 @@ function ReviewAssistantMessage({
             onRemove={removeComment} />
         ))}
       </View> : null}
+      {data.phase === "complete" && isHtmlDocument(data.text) && (
+        <HtmlPreviewButton html={data.text} theme={theme} compact={layout.compact} />
+      )}
       {paragraphs.map((paragraph, index) => (
         <ReviewParagraph
           key={index}
@@ -1389,7 +1432,7 @@ function ReviewAssistantMessage({
           onRemove={removeComment} />
       ))}
       {reading.footer ? (
-        <View pointerEvents="box-none" style={{ position: "absolute", bottom: 0, left: spacing.padding, right: 92,
+        <View pointerEvents="box-none" style={{ position: "absolute", bottom: 0, left: spacing.padding, right: 136,
           minHeight: 28, alignItems: "flex-start", justifyContent: "center" }}>
           {reading.footer}
         </View>

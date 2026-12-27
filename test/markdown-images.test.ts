@@ -37,7 +37,7 @@ const hostModules: Record<string, string> = {
   `,
   "@getpaseo/plugin": "export const defineRpc = v=>v, defineSettings=v=>v, defineSubscription=v=>v;",
   "@getpaseo/plugin/client": "export const openExternalUrl=url=>globalThis.open(url), useWorkspace=()=>null, useWorkspaceLayout=()=>null, useComposers=()=>[], useActionHandler=()=>{}, useActionScope=()=>null, useTabState=()=>[], defineTranslations=v=>v, useTranslation=({resources})=>({t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replaceAll('{{'+k+'}}',String(v)),resources[__hooks.locale][key]??resources[__hooks.locale][key+(args.count===1?'_one':'_other')])}); export const useRpc = contract => __hooks.rpc(contract.name), usePaseo = () => __hooks.paseo, useAgent=()=>null, useSettings=()=>({status:\"ready\",values:{}});",
-  "@getpaseo/plugin/client/ui": "export const ScrollView='ScrollView', Loading='Loading', SettingsRow='SettingsRow', SettingsSection='SettingsSection', SettingsSwitch='SettingsSwitch', Shortcut='Shortcut', Markdown='Markdown'; export const copyText = () => {}; export const Modal='Modal', Icon = 'Icon', TextInput = 'TextInput', useToast = () => __hooks.toast; export const FlatList = props => props.data.slice(0, props.initialNumToRender).map((item, index) => props.renderItem({ item, index }));",
+  "@getpaseo/plugin/client/ui": "export const ScrollView='ScrollView', Loading='Loading', SettingsRow='SettingsRow', SettingsSection='SettingsSection', SettingsSwitch='SettingsSwitch', Shortcut='Shortcut', Markdown='Markdown'; export const copyText = () => {}; export const Modal='Modal', HtmlFrame='HtmlFrame', Icon = 'Icon', TextInput = 'TextInput', useToast = () => __hooks.toast; export const FlatList = props => props.data.slice(0, props.initialNumToRender).map((item, index) => props.renderItem({ item, index }));",
 };
 
 const bundle = await build({
@@ -125,6 +125,114 @@ function render(text: string, props: Record<string, unknown> = {}) {
 
 const urls = ["one", "two", "three"].map((name) => `https://example.com/${name}.png`);
 const markdown = urls.map((url) => `![Image](${url})`);
+
+function followLinks(source: string, root: string | null = "/work") {
+  const files: LocalFileTarget[] = [];
+  const start = openedUrls.length;
+  const output = render(source, {
+    localFileResolver: (href: string) => classifyLocalFileLink(href, { workspaceRoot: root }),
+    onLocalFilePress: (target: LocalFileTarget) => files.push({ ...target }),
+  });
+  const actions = output.elements.filter(el => (el.type === "Text" || el.type === "Pressable") && el.props.accessibilityRole === "link");
+  assert.equal(openedUrls.length, start, "rendering never opens links");
+  assert.equal(files.length, 0);
+  for (const action of actions) (action.props.onPress as () => void)();
+  return { text: output.text, files, urls: openedUrls.slice(start), n: actions.length };
+}
+
+test("prose and standalone code paths open as files on the agent with original line ranges and spelling", () => {
+  const source = "Read (src/my_long_name.ts:42), `./docs/weekly report.html#L11-L19` and file:///work/a%20b.md. " +
+    "See ~/log.txt, **README.md**, /other/a.htm, sandbox:/work/demo.html or `C:\\dev\\main.cs:8:1`.";
+  const result = followLinks(source);
+  assert.deepEqual(result.files.map(file => [file.path, file.lineStart, file.lineEnd]), [
+    ["/work/src/my_long_name.ts", 42, undefined], ["/work/docs/weekly report.html", 11, 19],
+    ["/work/a b.md", undefined, undefined], ["~/log.txt", undefined, undefined], ["/work/README.md", undefined, undefined],
+    ["/other/a.htm", undefined, undefined], ["/work/demo.html", undefined, undefined], ["C:/dev/main.cs", 8, undefined],
+  ]);
+  assert.equal(result.text, source.replace(/[`*]/g, ""));
+  assert.deepEqual(result.urls, []);
+  assert.equal(result.n, 8);
+});
+
+test("explicit paths and well-known extensionless files resolve without an extension", () => {
+  const result = followLinks("[Report](./report) [Read](README) [Play](sandbox:/work/report) [notes](./c.md?raw=1#L8) [app](`src/file.ts`)");
+  assert.deepEqual(result.files.map(file => file.path), ["/work/report", "/work/README", "/work/report", "/work/c.md", "/work/src/file.ts"]);
+  assert.equal(result.files[3].lineStart, 8);
+  assert.equal(followLinks("src/main.ts [file](README.md) `docs/a.md`", null).n, 0);
+});
+
+test("standalone filenames in code, compiler locations and paths with spaces keep their exact targets", () => {
+  const result = followLinks("See `docs/mi informe.html`, main.ts:7, (main.ts(10,4)), " +
+    "`src/Foo.swift(5,2-8,3)` and [here](example.cs:11:2). Open `src/plan de acción.md#L2-L5`.");
+  assert.deepEqual(result.files.map(file => [file.path, file.lineStart, file.lineEnd]), [
+    ["/work/docs/mi informe.html", undefined, undefined], ["/work/main.ts", 7, undefined],
+    ["/work/main.ts", 10, undefined], ["/work/src/Foo.swift", 5, 8],
+    ["/work/example.cs", 11, undefined], ["/work/src/plan de acción.md", 2, 5],
+  ]);
+});
+
+test("web, mail and Paseo links go through the client, never the file viewer", () => {
+  const result = followLinks("HTTPS://example.org/a?x=3, example.org/docs [web](//example.org/file.html) " +
+    "`https://example.org/a_(1)` [web](example.org) www.example.org/foo, user@example.org " +
+    "paseo://h/srv_a_b/agent/123 [workspace](paseo://h/server/workspace/id) <https://example.org/angle>.");
+  assert.deepEqual(result.urls, [
+    "HTTPS://example.org/a?x=3", "https://example.org/docs", "https://example.org/file.html", "https://example.org/a_(1)",
+    "https://example.org", "https://www.example.org/foo", "mailto:user@example.org", "paseo://h/srv_a_b/agent/123",
+    "paseo://h/server/workspace/id", "https://example.org/angle",
+  ]);
+  assert.deepEqual(result.files, []);
+  assert.equal(result.n, result.urls.length);
+});
+
+test("bare www links keep ports, searches and anchors, while quoted prose keeps its punctuation", () => {
+  const result = followLinks("See www.example.com:8443/search?q=one&lang=en#status, " +
+    "www.example.org#updates and ‘https://example.org/a_(b)’.");
+  assert.deepEqual(result.urls, [
+    "https://www.example.com:8443/search?q=one&lang=en#status", "https://www.example.org#updates",
+    "https://example.org/a_(b)",
+  ]);
+  assert.equal(result.text, "See www.example.com:8443/search?q=one&lang=en#status, " +
+    "www.example.org#updates and ‘https://example.org/a_(b)’.");
+});
+
+test("one tap on a styled link invokes only the explicit destination, even when its label is a URL or path", () => {
+  const result = followLinks("[**`src/a.ts`**](docs/a.md) [https://example.org](https://elsewhere.org)");
+  assert.equal(result.n, 2);
+  assert.deepEqual(result.urls, ["https://elsewhere.org"]);
+  assert.deepEqual(result.files.map(file => file.path), ["/work/docs/a.md"]);
+});
+
+test("Enter activates a focused inline web link once, without hijacking other keys or native selection", () => {
+  const action = () => render("See [the docs](https://example.org)").elements
+    .find(el => el.type === "Text" && el.props.accessibilityRole === "link")!.props;
+  const initial = hooks.platform.OS;
+  try {
+    hooks.platform.OS = "web";
+    const handler = action().onKeyDown as (event: object) => void;
+    let clicks = 0;
+    const event = { key: "Enter", currentTarget: { click: () => clicks++ }, preventDefault() {}, stopPropagation() {} };
+    for (const patch of [{ key: "Tab" }, { key: " " }, { repeat: true }, { defaultPrevented: true }]) handler({ ...event, ...patch });
+    assert.equal(clicks, 0);
+    handler(event);
+    assert.equal(clicks, 1);
+    hooks.platform.OS = "ios";
+    assert.equal(action().onKeyDown, undefined);
+  } finally { hooks.platform.OS = initial; }
+});
+
+test("blocked destinations, unavailable file actions and program snippets stay plain", () => {
+  for (const source of [
+    "[x](#top) [x](data:text/html,test) [x](javascript:alert(1)) [x](blob:local) [x](paseo://pair#offer=x)",
+    "[x](file://other/work/a.md) [x](sandbox://other/doc.md) [x](file:///a%00.md) [x](//) [x](paseo://app/test)",
+    "`curl https://example.org` `cat src/main.ts` `const x = foo.ts` `a/b` `foo(bar.md)`",
+    "`cat test.ts` `cd ../src/main.ts` `print(src/file.ts)` `src/foo.ts && cat bar.txt`",
+    "`//example/comment` `//header` `\\\\server\\share\\input.md`",
+    "[x](///tmp/foo.txt) [x](https:///example.org) [x](https:////evil.org) [x](//\\server/file.ts)",
+    "```sh\ncat /work/src/main.ts && curl https://example.org\n```",
+    "a/b x.y 1.2.3 /help --out=demo.txt process.env if(x) a+b.ts [x](unknown)",
+    "[![photo](/work/photo.png)](javascript:alert(1))",
+  ]) assert.equal(followLinks(source).n, 0, source);
+});
 
 test("adjacent provider image outputs render all images instead of [Image][Image][Image]", () => {
   const output = render(markdown.join(""));
@@ -1263,6 +1371,63 @@ class FilePreviewFixture {
   async settle(): Promise<void> { await new Promise(resolve => setImmediate(resolve)); this.render(); }
   dispose(): void { this.scope.dispose(); this.fullScope?.dispose(); module.exports.disposeImagePreviews(); }
 }
+
+test("only complete HTML offers a preview and the isolated frame lives only while open", () => {
+  const html = "<h1>Report</h1>\n<script>const ok = true;</script>";
+  const source = "```HTML\n" + html + "\n```";
+  const label = "View HTML";
+  for (const [text, props] of [
+    [source.slice(0, -1), {}], [source.replace("HTML", "jsx"), {}], [source, { streaming: true }],
+    ["```html\n\n```", {}], ["````htm\n<div>\n```", {}],
+  ] as const) {
+    assert.ok(!render(text, props).elements.some(node => node.props.accessibilityLabel === label));
+  }
+  for (const text of [source, source.replaceAll("```", "~~~").replace("HTML", "htm")]) {
+    const output = render(text);
+    assert.ok(output.elements.some(node => node.props.accessibilityLabel === label));
+    assert.ok(!output.elements.some(node => node.type === "HtmlFrame"));
+    const action = output.elements.find(node => typeof node.type === "function" && node.type.name === "HtmlPreviewButton")!;
+    const scope = new HookScope();
+    const body = new HookScope();
+    try {
+      const read = () => descendants(scope.render(action.type as Component, action.props));
+      (read().find(node => node.type === "Pressable")!.props.onPress as () => void)();
+      const open = read();
+      const content = open.find(node => typeof node.type === "function" && node.type.name === "HtmlPreview")!;
+      const frame = descendants(body.render(content.type as Component, content.props)).find(node => node.type === "HtmlFrame")!;
+      assert.equal(frame.props.html, html);
+      assert.equal(frame.props.fill, true);
+      assert.equal(frame.props.csp, undefined);
+      assert.equal(frame.props.onMessage, undefined);
+      (open.find(node => node.type === "Modal")!.props.onOpenChange as (open: boolean) => void)(false);
+      assert.ok(!read().some(node => node.type === "Modal"));
+    } finally { scope.dispose(); body.dispose(); }
+  }
+});
+
+test("HTML files switch between preview and original source on demand, never executing a truncated read", async () => {
+  for (const compact of [true, false]) for (const truncated of [true, false]) {
+    const fixture = new FilePreviewFixture(compact, "/project/Report.HTM");
+    try {
+      const content = "<h2>Daily results</h2>";
+      fixture.requests[0].resolve({ ok: true, content, truncated });
+      await fixture.settle();
+      const preview = () => descendants(fixture.tree).find(node => typeof node.type === "function" && node.type.name === "HtmlPreview");
+      const button = (label: string) => descendants(fixture.tree).find(node => node.props.accessibilityLabel === label);
+      assert.equal(preview(), undefined);
+      assert.equal(!!button("Preview HTML"), !truncated);
+      if (truncated) continue;
+      (button("Preview HTML")!.props.onPress as () => void)();
+      fixture.render();
+      assert.equal(preview()?.props.html, content);
+      (button("Show HTML source")!.props.onPress as () => void)();
+      fixture.render();
+      assert.equal(preview(), undefined);
+      assert.equal(fixture.requests.length, 1);
+      assert.equal(fixture.requests[0].input.mode, "read");
+    } finally { fixture.dispose(); }
+  }
+});
 
 test("binary and text previews offer exactly one download action on supported devices", async () => {
   for (const OS of ["web", "ios", "android"]) for (const binary of [true, false]) {
