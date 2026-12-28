@@ -41,6 +41,18 @@ and the 0.22.3 host determine availability.
   when it matches the full answer for that message ID. Split renderers
   defer permanent anchor moves until consolidation. Ambiguous targets
   remain visible for manual review.
+- **Resume.** The daemon can send the first snapshot with the membership
+  acknowledgement. It checks every cursor and counts sparse pages against
+  the same 12-page search limit. It omits a passage only when the agent,
+  epoch, sequence and projected content match a receipt from this
+  installation. Older daemons still support a separate history read.
+  Long replies use paragraph groups in the list. Each group keeps its
+  draft and uses the full reply for references, comment anchors and copy.
+  A reconnect keeps unsaved edits in the panel until the next successful
+  read. Restore them only for the same epoch, prompt, reply and group.
+  Rewinds and replacements discard them.
+  The reader shares the chat’s comment store and leaves permanent anchor
+  moves to the live chat.
 - **Rendering.** Native user cards use `Markdown`. The assistant renderer
   needs paragraph, list item, block, image, cell and code line targets that
   a single read-only view cannot expose. It coalesces streaming updates
@@ -69,8 +81,12 @@ and the 0.22.3 host determine availability.
   revision, then timestamp and finally a stable content comparison.
   A clean client requests complete live lists for changed conversations
   with `omitDeleted`. This lets it drop missing comments without downloading
-  all past deletions. Older clients still receive deletion IDs. Closing the
-  last view releases sent comments once outstanding saves finish.
+  all past deletions. Older clients still receive deletion IDs. Clients
+  that request `columns` can receive multiple comments grouped by field.
+  Exact quotes repeat by index within that batch, so several line comments
+  share one copy of their code block. Check lengths and references before
+  replacing any snapshot. Closing the last view releases sent comments once
+  outstanding saves finish.
 - **Retention.** Expire sent comments 30 days after `sentAtMs`. On the first
   read, persist a full grace period for older sent comments that lack this
   field. Reopening clears the date. An anchor move keeps it. The daemon
@@ -80,7 +96,7 @@ and the 0.22.3 host determine availability.
   in `expired/` and sync those writes before replacing `comments.json`.
   The replacement commits byte lengths. Readers ignore uncommitted tails
   after a failure and retries overwrite them. Keep these files together.
-- **Sending.** The panel, keyboard shortcut and quick action share a guard
+- **Sending.** The panel, reader, keyboard shortcut and quick action share a guard
   with insertion. All sends use the queue, even if the agent looked idle
   when the button appeared. A successful send marks only the versions it
   carried. The receipt preserves their revision and edit time so a newer

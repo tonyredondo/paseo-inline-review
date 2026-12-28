@@ -55,7 +55,7 @@ export function createCommentSyncController<Comment>({
   let epoch: string | undefined;
   let timer: Timer | null = null;
   let inFlight: Promise<void> | null = null;
-  let queued = false;
+  let queued: "all" | "changes" | undefined;
   let started = false;
   let active = true;
   let live = false;
@@ -91,9 +91,14 @@ export function createCommentSyncController<Comment>({
     }, nextDelay());
   }
 
-  async function syncOnce(): Promise<boolean> {
+  async function syncOnce(changesOnly: boolean): Promise<boolean> {
     if (!hasWork()) return false;
-    const requested = [...agents.keys()].sort().map(agentId => {
+    // A live stream invalidates individual agents. Polls, retries and a
+    // replacement connection still reconcile every open conversation.
+    const ids = [...agents.keys()].filter(id => !changesOnly || !agents.get(id)!.reading);
+    if (changesOnly && !ids.length) return false;
+    const subset = ids.length < agents.size ? new Set(ids) : undefined;
+    const requested = ids.sort().map(agentId => {
       const state = agents.get(agentId)!;
       state.reading = true;
       return { agentId, revision: state.snapshot?.revision };
@@ -108,11 +113,18 @@ export function createCommentSyncController<Comment>({
     if (stopped || !active) return false;
     if (result.epoch !== epoch) {
       epoch = result.epoch;
-      for (const state of agents.values()) state.snapshot = undefined;
+      for (const [id, state] of agents) {
+        state.snapshot = undefined;
+        if (subset && !subset.has(id) && state.reading) {
+          state.reading = false;
+          onRead?.(id, false);
+          queued = "all";
+        }
+      }
     }
     for (const bucket of result.buckets) {
       const state = agents.get(bucket.agentId);
-      if (!state?.reading) continue;
+      if (!state?.reading || (subset && !subset.has(bucket.agentId))) continue;
       if (hasPendingSaves(bucket.agentId)) {
         state.reading = false;
         continue;
@@ -131,7 +143,7 @@ export function createCommentSyncController<Comment>({
           if (!requested.some(row => row.agentId === bucket.agentId && row.revision !== undefined)) {
             throw new Error("Missing comment snapshot");
           }
-          queued = true;
+          queued ??= "changes";
           continue;
         }
         comments = previous.comments.slice(0, prefix).concat(comments, previous.comments.slice(length - suffix));
@@ -144,18 +156,19 @@ export function createCommentSyncController<Comment>({
     return result.buckets.length > 0;
   }
 
-  function refresh(): Promise<void> {
+  function refresh(): Promise<void> { return request("all"); }
+
+  function request(mode: "all" | "changes"): Promise<void> {
     if (stopped || !active || !hasWork()) return Promise.resolve();
     clearTimer();
-    if (inFlight) {
-      queued = true;
-      return inFlight;
-    }
+    if (queued !== "all") queued = mode;
+    if (inFlight) return inFlight;
     const run = async (): Promise<void> => {
       do {
-        queued = false;
+        const changesOnly = queued === "changes" && live && failures === 0;
+        queued = undefined;
         try {
-          const changed = await syncOnce();
+          const changed = await syncOnce(changesOnly);
           failures = 0;
           unchangedStreak = changed ? 0 : Math.min(unchangedStreak + 1, 2);
         } catch {
@@ -186,6 +199,7 @@ export function createCommentSyncController<Comment>({
       scheduleNext();
     },
     refresh,
+    refreshChanges: () => request("changes"),
     snapshot(agentId: string) {
       const revision = agents.get(agentId)?.snapshot?.revision;
       return epoch !== undefined && revision !== undefined ? { epoch, revision } : undefined;
@@ -213,7 +227,7 @@ export function createCommentSyncController<Comment>({
     stop(): void {
       if (stopped) return;
       stopped = true;
-      queued = false;
+      queued = undefined;
       clearTimer();
       agents.clear();
     },
@@ -222,7 +236,7 @@ export function createCommentSyncController<Comment>({
       const state = agents.get(agentId);
       if (!state || hasPendingSaves(agentId)) return;
       state.reading = false;
-      void refresh();
+      void request("changes");
     },
     diagnostics(): { agents: number; inFlight: boolean; scheduled: boolean; failures: number; unchangedStreak: number } {
       return { agents: agents.size, inFlight: inFlight !== null, scheduled: timer !== null, failures, unchangedStreak };

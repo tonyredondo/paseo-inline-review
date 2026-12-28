@@ -21,6 +21,7 @@ import {
   saveCommentDeltaRpc,
   syncCommentsRpc,
   type CommentChange,
+  type CommentColumns,
   type CommentPatch,
   type ReviewComment,
 } from "../shared/review.ts";
@@ -407,6 +408,30 @@ function agentRevision(agentId: string, store: Store): number {
   return store.agents[agentId]?.length || store.deleted[agentId]?.length || store.expired[agentId] ? 1 : 0;
 }
 
+function compactComments(comments: ReviewComment[]): CommentColumns {
+  const rows: CommentColumns = {
+    id: [], messageId: [], paragraphIndex: [], paragraphText: [], text: [],
+    createdAt: [], revision: [], status: [], sentAtMs: [], extra: [],
+  };
+  const quotes = new Map<string, number>();
+  for (const { id, messageId, paragraphIndex, paragraphText, text, createdAt, revision, status,
+    sentAtMs, agentId: _agentId, ...extra } of comments) {
+    const first = quotes.get(paragraphText);
+    if (first === undefined) quotes.set(paragraphText, rows.id.length);
+    rows.id.push(id);
+    rows.messageId.push(messageId);
+    rows.paragraphIndex.push(paragraphIndex);
+    rows.paragraphText.push(first ?? paragraphText);
+    rows.text.push(text);
+    rows.createdAt.push(createdAt);
+    rows.revision.push(revision);
+    rows.status.push(status);
+    rows.sentAtMs.push(sentAtMs ?? null);
+    rows.extra.push(extra);
+  }
+  return rows;
+}
+
 /** Returns only buckets whose opaque server revision differs from the client. */
 export async function syncComments(
   input: RpcInput<typeof syncCommentsRpc>,
@@ -421,11 +446,13 @@ export async function syncComments(
     const comments = store.agents[agentId] ?? [];
     const patch = input.acceptPatches && input.omitDeleted && !epochChanged && knownRevision === revision - 1
       ? agentRevisions.get(agentId)?.patch : undefined;
+    const changed = patch ? comments.slice(patch.prefix, comments.length - patch.suffix) : comments;
     return [{
       agentId,
       revision,
       ...(patch && { patch }),
-      comments: patch ? comments.slice(patch.prefix, comments.length - patch.suffix) : comments,
+      ...(input.columns && changed.length > 1
+        ? { columns: compactComments(changed), comments: [] } : { comments: changed }),
       deleted: input.omitDeleted ? [] : store.deleted[agentId] ?? [],
     }];
   });

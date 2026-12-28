@@ -1,5 +1,5 @@
 import type { PluginClientContext, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
-import { commentChanges, saveCommentDeltaRpc, syncCommentsRpc, type CommentChange } from "../shared/review.ts";
+import { commentChanges, saveCommentDeltaRpc, syncCommentsRpc, type CommentChange, type CommentColumns, type ReviewComment } from "../shared/review.ts";
 import { createCommentDeltaAdapter } from "./comment-delta.ts";
 import { createCommentSyncController } from "./comment-sync.ts";
 import { hasPendingSaves, hydrate, registerPersist, releaseSentHistory, subscribePersistence } from "./review-store.ts";
@@ -40,6 +40,23 @@ export function registerReviewSync(client: Transport, active: boolean) {
   return instance;
 }
 
+function expandComments(agentId: string, rows: CommentColumns): ReviewComment[] {
+  if (!rows.id.length || Object.values(rows).some(column => column.length !== rows.id.length)) {
+    throw new Error("Incomplete comment batch");
+  }
+  return rows.id.map((id, i) => {
+    const ref = rows.paragraphText[i];
+    const paragraphText = typeof ref === "string" ? ref : ref < i && rows.paragraphText[ref];
+    if (typeof paragraphText !== "string") throw new Error("Missing comment quote");
+    const sentAtMs = rows.sentAtMs[i];
+    return {
+      ...rows.extra[i], agentId, id, messageId: rows.messageId[i], paragraphIndex: rows.paragraphIndex[i],
+      paragraphText, text: rows.text[i], createdAt: rows.createdAt[i], revision: rows.revision[i],
+      status: rows.status[i], ...(sentAtMs !== null && { sentAtMs }),
+    };
+  });
+}
+
 function createReviewSync(client: Transport, initiallyActive: boolean) {
   const refs = new Map<string, number>();
   const reads = new Map<string, "ready" | "failed">();
@@ -74,7 +91,7 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
     async sync(input) {
       const version = countVersion;
       const result = await client.rpc(syncCommentsRpc, {
-        ...input, ...(input.agents.length ? { omitDeleted: true } : {}),
+        ...input, ...(input.agents.length ? { omitDeleted: true, columns: true } : {}),
         ...(input.agents.some(agent => agent.revision !== undefined) && { acceptPatches: true }),
         ...(failures ? { includePending: true } : {}),
       });
@@ -82,7 +99,11 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
         replaceCounts(result.pending);
         for (const listener of listeners) listener();
       }
-      return result;
+      return { epoch: result.epoch, buckets: result.buckets.map(({ columns, ...bucket }) => {
+        if (!columns) return bucket;
+        if (bucket.comments.length) throw new Error("Ambiguous comment batch");
+        return { ...bucket, comments: expandComments(bucket.agentId, columns) };
+      }) };
     },
     hydrate(agentId, comments, deleted) {
       // The controller only accepts a complete bucket after all local writes
@@ -125,7 +146,7 @@ function createReviewSync(client: Transport, initiallyActive: boolean) {
     scheduled = true;
     void Promise.resolve().then(() => {
       scheduled = false;
-      return sync.refresh();
+      return sync.refreshChanges();
     });
   }
 

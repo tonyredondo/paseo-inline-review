@@ -1,4 +1,6 @@
 import type { UserImageResult } from "../shared/review.ts";
+import { checkHistoryPage, READER_LIMIT, READER_PAGES } from "../shared/history.ts";
+import { visibleReplyText } from "./turn-final-store.ts";
 
 type Cursor = { epoch: string; seq: number };
 type Sender = { id: string; title?: string; serverId?: string };
@@ -18,7 +20,7 @@ type Entry = {
 export type HistorySource = {
   refetch(input: { direction: "tail" | "before"; cursor?: Cursor; projection: "projected"; limit: number }): Promise<{
     agentId: string; epoch: string; hasOlder: boolean; startCursor: Cursor | null;
-    reset?: boolean; gap?: boolean; staleCursor?: boolean; entries: Entry[];
+    reset?: boolean; gap?: boolean; staleCursor?: boolean; entries: Entry[]; pages?: number;
   }>;
 };
 
@@ -40,7 +42,10 @@ function message({ seqEnd: seq, timestamp, item }: Entry): ReaderRow | null {
     seq, timestamp, kind: "user", messageId: item.messageId, text: item.text ?? "",
     images: item.images?.map(image => ({ path: image.path, alt: image.fileName || "Image" })),
   };
-  if (item.type === "assistant_message" && item.text?.trim()) return { seq, timestamp, kind: "reply", text: item.text };
+  if (item.type === "assistant_message") {
+    const text = visibleReplyText(item.text ?? "");
+    return text ? { seq, timestamp, kind: "reply", text, messageId: item.messageId } : null;
+  }
   if (item.type === "tool_call" && item.status === "completed" && item.agentMessage?.event === "message") {
     const { sender, text } = item.agentMessage;
     if (sender && text !== undefined) return { seq, timestamp, kind: "peer", text, sender };
@@ -59,18 +64,16 @@ export function createResumeSearch(timeline: HistorySource, agentId: string) {
   let cursor: Cursor | undefined;
   let cancelled = false;
   async function read(): Promise<SearchResult> {
-    for (let pageNumber = 0; pageNumber < 12; pageNumber++) {
+    let remaining = READER_PAGES;
+    while (remaining > 0) {
       if (cancelled) return { kind: "cancelled" };
       const page = await timeline.refetch({
-        direction: cursor ? "before" : "tail", cursor, limit: 200, projection: "projected",
+        direction: cursor ? "before" : "tail", cursor, limit: READER_LIMIT, projection: "projected",
       });
       if (cancelled) return { kind: "cancelled" };
+      checkHistoryPage(page, agentId, cursor);
+      remaining -= page.pages ?? 1;
       const next = page.startCursor;
-      if (page.agentId !== agentId || page.gap || page.staleCursor ||
-          (cursor && (page.reset || page.epoch !== cursor.epoch)) ||
-          (next && (next.epoch !== page.epoch || (cursor && next.seq >= cursor.seq)))) {
-        throw new Error("Timeline changed during reading");
-      }
       for (let i = page.entries.length - 1; i >= 0; i--) {
         const entry = page.entries[i];
         if (cursor && entry.seqEnd >= cursor.seq) continue;

@@ -34,6 +34,47 @@ test("one synchronization tick batches every registered agent", async () => {
   controller.stop();
 });
 
+test("live saves select one bucket, but a new daemon or an explicit retry reconciles every visible agent", async () => {
+  const calls: string[][] = [], failed: string[] = [];
+  let epoch = "old";
+  const controller = createCommentSyncController({
+    async sync({ agents }) {
+      calls.push(agents.map(row => row.agentId));
+      return { epoch, buckets: agents.map(({ agentId }) => ({
+        agentId, revision: calls.length, comments: [], deleted: [],
+      })) };
+    },
+    hydrate() {},
+    hasPendingSaves: () => false,
+    onRead(id, ok) { if (!ok) failed.push(id); },
+  });
+  try {
+    controller.addAgent("a");
+    controller.addAgent("b");
+    controller.setLive(true);
+    await controller.refresh();
+    controller.notifySaveSettled("a");
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, [["a", "b"], ["a"]]);
+    assert.deepEqual(controller.snapshot("b"), { epoch, revision: 1 });
+    epoch = "new";
+    controller.notifySaveSettled("b");
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(calls.slice(2), [["b"], ["a", "b"]]);
+    assert.deepEqual(failed, ["a"]);
+    assert.deepEqual(controller.snapshot("a"), { epoch, revision: 4 });
+    controller.notifySaveSettled("a");
+    const retry = controller.refresh();
+    controller.notifySaveSettled("b");
+    await retry;
+    assert.deepEqual(calls.slice(4), [["a"], ["a", "b"]]);
+    controller.setLive(false);
+    controller.notifySaveSettled("a");
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(calls.slice(6), [["a", "b"]]);
+  } finally { controller.stop(); }
+});
+
 test("overlapping synchronization requests share one flight and keep one trailing refresh", async () => {
   const releases: Array<() => void> = [];
   let calls = 0;

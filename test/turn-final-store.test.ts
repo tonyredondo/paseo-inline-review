@@ -2869,6 +2869,35 @@ test("an index remount inside the grace period reuses bootstrap and subscription
   assert.equal(cleanups, 1);
 });
 
+test("a paused index drops its live feed on the first missed row and reconciles on return", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const id = "paused-stream";
+  const subscribers = new Set<(value: unknown) => void>();
+  let reads = 0;
+  const timeline = {
+    subscribe(listener: (value: unknown) => void) {
+      subscribers.add(listener);
+      return () => { subscribers.delete(listener); };
+    },
+    async refetch() { return historyPage(++reads === 1 ? "before" : "after"); },
+  };
+  const release = retainTurnIndex(id, timeline, 1000);
+  await advance(t, 1);
+  release();
+  assert.equal(subscribers.size, 1);
+  for (const listener of subscribers) listener({ event: { type: "turn_started" } });
+  assert.equal(subscribers.size, 0);
+  assert.equal(reads, 1);
+  const close = retainTurnIndex(id, timeline, 0);
+  await advance(t, 1);
+  assert.equal(subscribers.size, 1);
+  assert.equal(reads, 2);
+  assert.equal(isTurnFinalText(id, "before"), false);
+  assert.equal(isTurnFinalText(id, "after"), true);
+  close();
+  assert.equal(subscribers.size, 0);
+});
+
 test("timeline epoch replacement drops stale final classifications", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = `epoch-replacement-${Date.now()}`;

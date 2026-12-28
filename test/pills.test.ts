@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { runInThisContext } from "node:vm";
 import { build } from "esbuild";
 import type { PluginClientContext, PluginSubscribeOptions, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
-import { type CommentChange } from "../shared/review.ts";
+import { reviewCommentSchema, syncCommentsRpc, type CommentChange } from "../shared/review.ts";
 import { pendingCount, readStatus, registerReviewSync, retainReviewAgent, retryRead, subscribeReviewSync } from "../client/review-sync.ts";
 import { addComment, clearAgent, getComments, getCommentsForAgent, persistAgentNow, removeComment, updateComment } from "../client/review-store.ts";
 import { insertReview, sendReview } from "../client/review-actions.ts";
@@ -157,9 +157,10 @@ async function sharedReview(t: TestContext) {
       assert.equal(name, "review.sync-comments");
       const request = input as Parameters<typeof server.syncComments>[0];
       assert.equal(request.omitDeleted, true);
-      const response = await server.syncComments(request);
+      assert.equal(request.columns, true);
+      const response = await server.syncComments(syncCommentsRpc.input.parse(request));
       await hold;
-      return structuredClone(response);
+      return syncCommentsRpc.output.parse(JSON.parse(JSON.stringify(response)));
     }) as PluginClientContext["rpc"];
     const sync = api.registerReviewSync(client, true);
     const off = await server.subscribeComments({}, {
@@ -184,6 +185,63 @@ async function sharedReview(t: TestContext) {
   }
   return { agentId, home, original, unchanged, server, connect };
 }
+
+test("sync transfers a shared code block once and restores exact anchors, versions and optional fields", async t => {
+  const { agentId, original, unchanged, server, connect } = await sharedReview(t);
+  const paragraphText = "```ts\n" + "const sample = 42;\n".repeat(3000) + "```";
+  const comments = Array.from({ length: 12 }, (_, lineIndex) => reviewCommentSchema.parse({
+    ...original, id: "line" + lineIndex, paragraphText, updatedAt: "2026-02-01",
+    codeAnchor: { blockIndex: 0, lineIndex, lineText: "const sample = 42;", contextBefore: [], contextAfter: [] },
+    ...(lineIndex === 2 && { status: "sent", sentAtMs: Date.now() }),
+    ...(lineIndex === 3 && { messageId: null, target: null, sourceKey: "source", itemIndex: null }),
+  }));
+  await server.saveCommentDelta({ agentId, upserts: comments, deleted: [] });
+  const expected = [original, unchanged, ...comments];
+  const input = { agents: [{ agentId }], omitDeleted: true };
+  const legacy = await server.syncComments(input);
+  assert.deepEqual(legacy.buckets[0].comments, expected);
+  const compact = await server.syncComments(syncCommentsRpc.input.parse({ ...input, columns: true }));
+  const wire = JSON.stringify(syncCommentsRpc.output.parse(compact));
+  assert.ok(wire.length < JSON.stringify(legacy).length / 8, "one copy of the large quote");
+  const reader = await connect();
+  try {
+    assert.deepEqual(reader.api.getCommentsForAgent(agentId), expected);
+  } finally { await reader.close(); }
+});
+
+test("incomplete columns or a missing quote never replace a good snapshot or authorize a send", async t => {
+  const { agentId, original, unchanged, server } = await sharedReview(t);
+  const { client, events } = fakeClient();
+  const api = (await buildClient())();
+  const input = { agents: [{ agentId }], columns: true };
+  const result = await server.syncComments(input);
+  const bucket = result.buckets[0];
+  assert.ok(bucket.columns);
+  let packet = result;
+  client.rpc = (async () => syncCommentsRpc.output.parse(packet)) as PluginClientContext["rpc"];
+  const sync = api.registerReviewSync(client, true);
+  try {
+    sync.retain(agentId);
+    events[0]({ type: "snapshot", pending: [{ agentId, count: 2 }] });
+    await flush();
+    assert.equal(api.readStatus(agentId), "ready");
+    for (const patch of [
+      { columns: { ...bucket.columns, text: [] } },
+      { columns: { ...bucket.columns, paragraphText: [1, "body"] } },
+      { comments: [original] },
+    ]) {
+      packet = { ...result, buckets: [{ ...bucket, revision: bucket.revision + 1, ...patch }] };
+      events[0]({ type: "changed", agentId, count: 2 });
+      await flush();
+      assert.equal(api.readStatus(agentId), "failed");
+      assert.deepEqual(api.getCommentsForAgent(agentId), [original, unchanged]);
+      assert.equal(await api.sendReview(agentId, async () => assert.fail()), "stale");
+    }
+    packet = result;
+    await sync.refresh();
+    assert.equal(api.readStatus(agentId), "ready");
+  } finally { await sync.dispose(); }
+});
 
 test("a delayed send receipt cannot replace an edit already saved by another device", async t => {
   const { agentId, home, original, unchanged, server, connect } = await sharedReview(t);
@@ -405,11 +463,15 @@ test("mounted surfaces share one live stream and only open conversations fetch c
     off();
     events[0]({ type: "changed", agentId: "a", count: 3 });
     await flush();
-    assert.equal(calls.length, 2);
+    assert.deepEqual(calls, [["a", "b"], ["a"]]);
+    const leave = retainReviewAgent("c")!;
+    await flush();
+    assert.deepEqual(calls[2], ["c"]);
+    leave();
     alsoOff();
     events[0]({ type: "changed", agentId: "a", count: 4 });
     await flush();
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 3);
     sync.setActive(false);
     assert.equal(releases(), 1);
     events[0]({ type: "changed", agentId: "hidden", count: 5 });

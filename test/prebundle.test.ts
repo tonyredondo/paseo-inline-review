@@ -63,6 +63,15 @@ test("the generated client entry is current and keeps the Paseo boundary", async
   assert.doesNotMatch(generated, /(?:from|import)\(?["']node:/);
 });
 
+test("Paseo's second pass loads each external client module once", async () => {
+  const compiled = Buffer.from(await hostCompile("index.client.tsx")).toString();
+  const modules = Array.from(compiled.matchAll(/\brequire\("([^"]+)"\)/g), match => match[1]);
+  const allowed = ["@getpaseo/plugin", "@getpaseo/plugin/client", "@getpaseo/plugin/client/ui",
+    "react", "react-native", "react/jsx-runtime", "zod"];
+  assert.deepEqual([...new Set(modules)].sort(), allowed);
+  assert.equal(modules.length, allowed.length);
+});
+
 test("the prebundle materially reduces Paseo's second-pass client payload", async (context) => {
   // Warm esbuild once for each graph, then alternate order so service startup
   // and filesystem cache effects do not systematically favor either entry.

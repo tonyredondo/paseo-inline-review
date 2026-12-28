@@ -1,11 +1,11 @@
-import { useAgent, useAgents, useHosts, type AgentRef, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { useAgent, useAgents, useHosts, type AgentRef } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Pressable, Text, View, type StyleProp, type TextStyle } from "react-native";
 import { z } from "zod";
 import { classifyLocalFileLink, type LocalFileTarget } from "../shared/markdown-parse";
 import { InlineReport } from "./markdown";
-import { MessageDisclosure, useMessageDisclosure } from "./message-disclosure";
+import { MessageDisclosure, useMessageDisclosure, type MessageCardProps } from "./message-disclosure";
 import { FileRequest } from "./panel";
 import { useReviewTranslation } from "./translations";
 import { useCopy } from "./use-copy";
@@ -16,7 +16,7 @@ export const agentMessageSchema = z.object({
   text: z.string(),
 });
 
-type Props = PluginTimelineItemProps<z.output<typeof agentMessageSchema>>;
+type Props = MessageCardProps<z.output<typeof agentMessageSchema>>;
 type RowProps = Props & { open: boolean; setOpen(open: boolean): void };
 
 export function AgentMessageCard(props: Props) {

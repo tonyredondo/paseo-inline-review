@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createResumeSearch, type HistorySource } from "../client/resume-history.ts";
-import { projectHistory, publishHistory } from "../server/history.ts";
+import { historyPage, projectHistory, publishHistory } from "../server/history.ts";
 import { historyPageRpc, historyUpdates, type HistoryPage, type HistoryUpdate } from "../shared/history.ts";
-import { registerHistory, subscribeHistory } from "../client/history-subscription.ts";
+import { rememberCardPage, registerHistory, subscribeHistory } from "../client/history-subscription.ts";
 
 type Page = Awaited<ReturnType<HistorySource["refetch"]>>;
 type Entry = HistoryPage["entries"][number];
@@ -121,7 +121,206 @@ function history(entries: Entry[], epoch = "stable") {
   return { calls, source };
 }
 
-test("card pages preserve positions, attachment references and tool boundaries without transferring tool bodies", () => {
+test("reader handoff is per installation, reconciles multiple passages, and expires with the card subscription", async () => {
+  const host = {}, other = {};
+  const sent: { scope: { resume?: unknown[] }; send: (event: HistoryUpdate) => void }[] = [];
+  const connect = (paseo: object) => registerHistory({
+    paseo, subscribe(_: unknown, scope: { resume?: unknown[] }, send: (event: HistoryUpdate) => void) {
+      sent.push({ scope, send });
+      return Object.assign(() => {}, { ready: Promise.resolve() });
+    },
+  } as unknown as Parameters<typeof registerHistory>[0]);
+  const dispose = connect(host), disposeOther = connect(other);
+  const native = (): never => { throw Error("not expected"); };
+  const stop = subscribeHistory(host, { agentId: "a", view: "cards" }, native, () => {});
+  const first = "a".repeat(43), second = "b".repeat(43);
+  const page = { agentId: "a", epoch: "e", startCursor: null, hasOlder: false };
+  rememberCardPage(host, { ...page, receipt: first, entries: [prompt(1, "q"), tool(2), reply(3, "r")] });
+  rememberCardPage(host, { ...page, receipt: second, entries: [reply(5, "tail")] });
+  const frames: HistoryPage[] = [];
+  function read(key: object, agentId = "a", prior?: HistoryPage) {
+    const sub = subscribeHistory(key, { agentId, view: "reader" }, native, () => {}, {
+      prior, receive: page => frames.push(page),
+    });
+    return { sub, ...sent.at(-1)! };
+  }
+  const current = read(host);
+  assert.equal(current.scope.resume?.length, 2);
+  for (const otherReader of [read(other), read(host, "other")]) {
+    assert.deepEqual(otherReader.scope.resume, []);
+    otherReader.send({ type: "ready" });
+    await otherReader.sub.ready;
+    otherReader.sub();
+  }
+  assert.equal(frames.length, 0, "old hosts fall back to regular pages");
+  stop();
+  const expired = read(host);
+  assert.deepEqual(expired.scope.resume, []);
+  expired.sub();
+  const received = [reply(4, "new")];
+  Object.freeze(received);
+  current.send({ type: "ready", page: { ...page, pages: 3, entries: received,
+    reuse: [{ at: 0, receipt: first }, { at: 3, receipt: second }], receipt: "r".repeat(43) } });
+  await current.sub.ready;
+  assert.equal(frames.length, 1);
+  assert.equal(received.length, 1);
+  assert.deepEqual(frames[0].entries.map(row => row.item.text), ["q", "r", "new", "tail"]);
+  const refresh = read(host, "a", frames[0]);
+  assert.deepEqual(refresh.scope.resume, [{ seq: 1, count: 4, receipt: frames[0].receipt }]);
+  refresh.send({ type: "ready", page: { ...page, pages: 1, entries: [], reuse: [{ at: 0, receipt: second }] } });
+  await assert.rejects(refresh.sub.ready);
+  assert.equal(frames.length, 1);
+  const oversized = read(host, "a", { ...frames[0], entries: Array(2401).fill(received[0]) });
+  assert.deepEqual(oversized.scope.resume, []);
+  oversized.sub();
+  current.sub(); refresh.sub();
+  dispose(); disposeOther();
+});
+
+test("a burst of card changes is delivered in order, flushes before boundaries and stops with the subscriber", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const controller = new AbortController();
+  const host = {};
+  const wire: HistoryUpdate[] = [], got: number[] = [];
+  let emit!: (value: object) => void, running!: Promise<void>;
+  const timeline = { subscribe(handler: typeof emit) {
+    emit = handler;
+    return Object.assign(() => {}, { ready: Promise.resolve() });
+  } };
+  const dispose = registerHistory({
+    paseo: host, subscribe(_: unknown, input: unknown, send: (event: HistoryUpdate) => void) {
+      running = publishHistory(historyUpdates.input.parse(input), {
+        paseo: { agents: { ref: () => ({ timeline }) } } as unknown as Parameters<typeof publishHistory>[1]["paseo"],
+        signal: controller.signal, async push(value) {
+          wire.push(value);
+          send(historyUpdates.event.parse(JSON.parse(JSON.stringify(value))));
+        },
+      });
+      return Object.assign(() => controller.abort(), { ready: Promise.resolve() });
+    },
+  } as unknown as Parameters<typeof registerHistory>[0]);
+  const sub = subscribeHistory(host, { agentId: "a", view: "cards", batch: true }, () => { throw Error("unexpected"); },
+    row => got.push(row.seq ?? -1));
+  await sub.ready;
+  const row = (seq: number) => emit({ agentId: "a", seq, epoch: "e", event: { type: "timeline",
+    item: { type: "tool_call", status: "completed", callId: "discard-id", detail: "discard" } } });
+  for (let i = 1; i <= 130; ++i) row(i);
+  emit({ agentId: "a", event: { type: "turn_completed" } });
+  assert.deepEqual(got, [...Array.from({ length: 130 }, (_, i) => i + 1), -1]);
+  assert.ok(wire.length < 10);
+  assert.ok(!JSON.stringify(wire).includes("discard"));
+  row(131);
+  t.mock.timers.tick(50);
+  assert.equal(got.at(-1), 131);
+  row(132);
+  sub(); await running;
+  t.mock.timers.tick(50);
+  assert.equal(got.at(-1), 131);
+  dispose();
+});
+
+test("reader keeps the assistant identity for comments and discounts pages already scanned on the host", async () => {
+  const entries = [prompt(1, "question"), { seqEnd: 2, timestamp: "today",
+    item: { type: "assistant_message", text: "answer", messageId: "reply" } }];
+  const result = await createResumeSearch(history(entries).source, "a").read();
+  assert.equal(result.kind, "ready");
+  assert.equal(result.rows[1].messageId, "reply");
+  let calls = 0;
+  const source = history([prompt(1, "start"), ...Array.from({ length: 602 }, (_, i) => tool(i + 2))]);
+  const search = createResumeSearch({ async refetch(options) {
+    const page = await source.source.refetch(options);
+    return ++calls === 1 ? { ...page, pages: 11 } : page;
+  } }, "a");
+  assert.equal((await search.read()).kind, "older");
+  assert.equal(calls, 2);
+  assert.equal((await search.read()).kind, "ready");
+});
+
+test("reader comments, selection and copy use only the visible assistant text", async () => {
+  const hidden = "<oai-mem-citation>internal</oai-mem-citation>";
+  const literal = "```html\n" + hidden + "\n```";
+  const answer = "First\n\n---\n\nSecond";
+  const result = await createResumeSearch(history([
+    prompt(1, "---"), reply(2, " --- "), reply(3, hidden), reply(4, answer + "\n\n" + hidden),
+    reply(5, literal), reply(6, "***\n___"),
+  ]).source, "a").read();
+  assert.equal(result.kind, "ready");
+  assert.deepEqual(result.rows.map(row => [row.seq, row.text]), [[1, "---"], [4, answer], [5, literal]]);
+});
+
+function readerHost(source: HistorySource) {
+  const timeline = { ...source, subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }) };
+  const paseo = { agents: { ref: () => ({ timeline }) } } as unknown as Parameters<typeof publishHistory>[1]["paseo"];
+  async function first(resume: unknown[]) {
+    const controller = new AbortController();
+    const out: HistoryUpdate[] = [];
+    await publishHistory(historyUpdates.input.parse({ agentId: "a", view: "reader", resume }), {
+      paseo, signal: controller.signal, async push(value) {
+        out.push(historyUpdates.event.parse(JSON.parse(JSON.stringify(value))));
+        controller.abort();
+      },
+    });
+    assert.equal(out.length, 1);
+    assert.equal(out[0].type, "ready");
+    const page = out[0].page;
+    assert.ok(page);
+    return page;
+  }
+  return { paseo, first };
+}
+
+test("the daemon stops after twelve sparse pages and continues from the oldest real cursor on request", async () => {
+  const { calls, source } = history([prompt(1, "start"),
+    ...Array.from({ length: 2399 }, (_, i) => tool(i + 2)), reply(2401, "end")]);
+  const { first } = readerHost(source);
+  const page = await first([]);
+  assert.equal(page.pages, 12);
+  assert.equal(calls.length, 12);
+  assert.equal(page.startCursor?.seq, 2);
+  const search = createResumeSearch({ async refetch(options) {
+    return options.direction === "tail" ? page : source.refetch(options);
+  } }, "a");
+  assert.equal((await search.read()).kind, "older");
+  assert.equal(calls.length, 12);
+  const result = await search.read();
+  assert.equal(result.kind, "ready");
+  assert.deepEqual(result.rows.map(row => row.text), ["start", "end"]);
+  assert.deepEqual(calls[12].cursor, page.startCursor);
+});
+
+test("the first reader event searches locally, verifies chat text and only omits exact matches", async () => {
+  const question = { ...prompt(1, "question"), timestamp: "now" };
+  const body = "Original reply. ".repeat(600);
+  const entries = [question, ...Array.from({ length: 440 }, (_, i) => tool(i + 2)), reply(442, body)];
+  const { calls, source } = history(entries);
+  const { paseo, first } = readerHost(source);
+  const card = historyPageRpc.output.parse(await historyPage(historyPageRpc.input.parse({
+    agentId: "a", view: "cards", direction: "tail", limit: 100, receipt: true,
+  }), { paseo } as Parameters<typeof historyPage>[1]));
+  assert.ok(card.receipt);
+  const hints = [{ seq: 442, count: 1, receipt: card.receipt }];
+  const initial = await first(hints);
+  assert.equal(calls.length, 4);
+  assert.equal(initial.pages, 3);
+  assert.deepEqual(initial.entries, [question]);
+  assert.deepEqual(initial.reuse, [{ at: 1, receipt: card.receipt }]);
+  assert.ok(initial.receipt);
+  const refresh = await first([{ seq: 1, count: 2, receipt: initial.receipt }]);
+  assert.deepEqual(refresh.entries, []);
+  assert.deepEqual(refresh.reuse, [{ at: 0, receipt: initial.receipt }]);
+  entries.push(reply(443, "next"));
+  const more = await first([{ seq: 1, count: 2, receipt: initial.receipt }]);
+  assert.deepEqual(more.entries, [reply(443, "next")]);
+  for (const change of [{ timestamp: "changed" }, { item: { type: "assistant_message", text: body, messageId: "id" } },
+    { item: { type: "assistant_message", text: body + "!" } }]) {
+    entries[441] = { ...reply(442, body), ...change };
+    const changed = await first(hints);
+    assert.equal(changed.reuse?.length ?? 0, 0);
+    assert.deepEqual(changed.entries, [question, entries[441], entries[442]]);
+  }
+});
+
+test("card pages preserve positions, attachment references and tool boundaries without transferring tool bodies", async () => {
   const secret = "unneeded payload".repeat(4_000);
   const page = {
     agentId: "a", epoch: "e", startCursor: { epoch: "e", seq: 4 }, hasOlder: true,
@@ -155,6 +354,15 @@ test("card pages preserve positions, attachment references and tool boundaries w
     { type: "plugin" }, { type: "assistant_message", text: "reply", messageId: "r" },
     { type: "tool_call", status: "completed", callId: "peer", agentMessage: { event: "message" } },
   ]);
+  const timeline = { refetch: async () => page };
+  const paseo = { agents: { ref: () => ({ timeline }) } } as unknown as Parameters<typeof historyPage>[1]["paseo"];
+  const compact = await historyPage({ view: "cards", agentId: "a", direction: "tail", limit: 6, receipt: true }, { paseo });
+  assert.equal(compact.entries[2].item.callId, undefined);
+  assert.equal(compact.entries[5].item.callId, "peer");
+  assert.equal(compact.entries[0].seqStart, undefined);
+  assert.deepEqual(compact.entries.map(r => r.seqStart ?? r.seqEnd), page.entries.map(r => r.seqStart));
+  assert.equal(compact.entries[2].item.name, "shell");
+  assert.equal(compact.entries[4].item.messageId, "r");
 });
 
 test("reader projection skips overlapping prompts before trimming, keeping errors, photos and peer attribution", async () => {

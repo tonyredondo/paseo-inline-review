@@ -3,6 +3,9 @@ import { useCallback, useSyncExternalStore } from "react";
 import { subscribeTurnIndex, timelineCardKey, turnCardActivity, type TimelineCard } from "./turn-final-store";
 import { hasTouchInput } from "./web";
 
+// The reader list supplies the horizontal inset and has no turn footers or work rows.
+export const readerRowMargins = { marginVertical: 6 } as const;
+
 /** Reclaim only the gutters around Paseo's turn footer and work rows.
  * The host still lays out and handles all of its own buttons. */
 export function useActivityMargins(

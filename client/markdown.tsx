@@ -140,6 +140,7 @@ function InlineRun({
   onLocalFilePress?: (target: LocalFileTarget) => void;
 }): ReactNode {
   const runs = label ? tokens : linkRuns(tokens, onLocalFilePress && localFileResolver);
+  if (!selectable && runs.length === 1 && runs[0].type === "text") return breakLongWords(runs[0].text);
   return (
     <>
       {runs.map((token, index) => {
@@ -923,76 +924,78 @@ function Cell({
   );
 }
 
+// Every paragraph in a pane uses the same theme. Release both sizes with
+// their theme instead of allocating the full palette in each recycled row.
+type MarkdownStyles = ReturnType<typeof createMarkdownStyles>;
+let palettes: WeakMap<PluginTheme, MarkdownStyles[]> | undefined;
 function useStyles(theme: PluginTheme, compact: boolean) {
+  palettes ??= new WeakMap();
+  let sizes = palettes.get(theme);
+  if (!sizes) palettes.set(theme, sizes = []);
+  return sizes[compact ? 1 : 0] ??= createMarkdownStyles(theme, compact);
+}
+
+function createMarkdownStyles(theme: PluginTheme, compact: boolean) {
   const content = theme.fontSize?.content ?? (compact ? 14 : 15);
   const codeFontSize = theme.fontSize?.code ?? (Platform.OS === "ios" ? (compact ? 11 : 12) : compact ? 12 : 13);
   const lineHeight = Math.round(content * 1.48);
   const codeLineHeight = Math.max(18, Math.round(codeFontSize * 1.4));
-  return useMemo(
-    () => ({
-      accentText: readableInk(theme.colors.accent, theme.colors.surface2),
-      codeFontSize,
-      codeLineHeight,
-      tableFontSize: content - 2,
-      tableTouchHeight: compact ? 44 : 0,
-      cell: { padding: 6 } as const,
-      blockGap: { gap: compact ? 10 : 14 } as const,
-      // Normal left alignment (user preference over justified text).
-      // overflow-wrap still lets very long identifiers break instead of
-      // overflowing narrow lines (web; iOS gets ZWSP breaks, Android native).
-      paragraph: {
-        color: theme.colors.foreground,
-        fontSize: content,
-        lineHeight,
-        overflowWrap: "anywhere",
-      } as const,
-      paragraphLine: {
-        color: theme.colors.foreground,
-        fontSize: content,
-        lineHeight,
-        overflowWrap: "anywhere",
-      } as const,
-      codeBlock: {
-        backgroundColor: "#000000",
-        borderColor: theme.colors.border,
-        borderWidth: 1,
-        borderRadius: 8,
-        padding: 10,
-      } as const,
-      copyButton: {
-        marginLeft: "auto",
-        minWidth: compact ? 40 : 32,
-        minHeight: compact ? 40 : 32,
-        alignItems: "center",
-        justifyContent: "center",
-        borderRadius: 6,
-      } as const,
-      codeAction: { color: "#adb6c2", fontSize: theme.fontSize?.sm ?? 12 } as const,
-      codeControl: { minHeight: compact ? 40 : 32, justifyContent: "center" } as const,
-      codeText: { color: theme.colors.foreground, fontSize: codeFontSize, lineHeight: codeLineHeight } as const,
-      headingSize: (level: number) => content + (
-        level === 1 ? compact ? 6 : 7
-          : level === 2 ? compact ? 3 : 4
-          : level === 3 && !compact ? 2 : 1
-      ),
-      quote: { borderLeftColor: theme.colors.border, borderLeftWidth: 3, paddingLeft: 10 } as const,
-      quoteText: { color: theme.colors.foregroundMuted, fontSize: content - 1, fontStyle: "italic" } as const,
-      listRow: { flexDirection: "row", gap: 6 } as const,
-      marker: { color: theme.colors.foregroundMuted, fontSize: content, lineHeight } as const,
-      taskDone: { color: theme.colors.statusSuccess, fontSize: content, lineHeight } as const,
-      table: {
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        borderRadius: 8,
-        overflow: "hidden" as const,
-      } as const,
-      tableRow: { flexDirection: "row" } as const,
-      headerRow: { backgroundColor: theme.colors.surface2 } as const,
-      cellBorder: { borderColor: theme.colors.border } as const,
-      paragraphGap: { gap: 0 } as const,
-    }),
-    [theme, compact],
-  );
+  return {
+    accentText: readableInk(theme.colors.accent, theme.colors.surface2),
+    codeFontSize,
+    codeLineHeight,
+    tableFontSize: content - 2,
+    tableTouchHeight: compact ? 44 : 0,
+    cell: { padding: 6 } as const,
+    blockGap: { gap: compact ? 10 : 14 } as const,
+    // Normal left alignment (user preference over justified text).
+    // overflow-wrap still lets very long identifiers break instead of
+    // overflowing narrow lines (web; iOS gets ZWSP breaks, Android native).
+    paragraph: {
+      color: theme.colors.foreground,
+      fontSize: content,
+      lineHeight,
+      overflowWrap: "anywhere",
+    } as const,
+    codeBlock: {
+      backgroundColor: "#000000",
+      borderColor: theme.colors.border,
+      borderWidth: 1,
+      borderRadius: 8,
+      padding: 10,
+    } as const,
+    copyButton: {
+      marginLeft: "auto",
+      minWidth: compact ? 40 : 32,
+      minHeight: compact ? 40 : 32,
+      alignItems: "center",
+      justifyContent: "center",
+      borderRadius: 6,
+    } as const,
+    codeAction: { color: "#adb6c2", fontSize: theme.fontSize?.sm ?? 12 } as const,
+    codeControl: { minHeight: compact ? 40 : 32, justifyContent: "center" } as const,
+    codeText: { color: theme.colors.foreground, fontSize: codeFontSize, lineHeight: codeLineHeight } as const,
+    headingSize: (level: number) => content + (
+      level === 1 ? compact ? 6 : 7
+        : level === 2 ? compact ? 3 : 4
+        : level === 3 && !compact ? 2 : 1
+    ),
+    quote: { borderLeftColor: theme.colors.border, borderLeftWidth: 3, paddingLeft: 10 } as const,
+    quoteText: { color: theme.colors.foregroundMuted, fontSize: content - 1, fontStyle: "italic" } as const,
+    listRow: { flexDirection: "row", gap: 6 } as const,
+    marker: { color: theme.colors.foregroundMuted, fontSize: content, lineHeight } as const,
+    taskDone: { color: theme.colors.statusSuccess, fontSize: content, lineHeight } as const,
+    table: {
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      borderRadius: 8,
+      overflow: "hidden" as const,
+    } as const,
+    tableRow: { flexDirection: "row" } as const,
+    headerRow: { backgroundColor: theme.colors.surface2 } as const,
+    cellBorder: { borderColor: theme.colors.border } as const,
+    paragraphGap: { gap: 0 } as const,
+  };
 }
 
 export function MarkdownText({
@@ -1087,6 +1090,13 @@ export function MarkdownText({
     ));
   }
 
+  // A single text line needs neither inter-block nor inter-line spacing.
+  // Keep the normal inline renderer for links, selection and comment gestures.
+  const only = blocks.length === 1 ? blocks[0] : undefined;
+  if (only?.kind === "p" && !reading?.[0] && only.lines.length === 1 &&
+      !/^\s*\d+[.)]\s/.test(only.lines[0]) && !compiled.inline(only.lines[0]).some(token => token.type === "image")) {
+    return <>{renderTextLines(only.lines, styles.paragraph)}</>;
+  }
   let nextItem = 0;
   return (
     <View style={styles.blockGap}>
@@ -1386,7 +1396,7 @@ export function MarkdownText({
                   if (run.every((token) => token.type === "text" && !token.text.trim())) return;
                   flushImages();
                   content.push(
-                    <MarkdownSpan key={`${lineIndex}:text:${textStart}`} style={styles.paragraphLine} selectable={selectable} onPress={onChunkPress}>
+                    <MarkdownSpan key={`${lineIndex}:text:${textStart}`} style={styles.paragraph} selectable={selectable} onPress={onChunkPress}>
                       <InlineRun
                         tokens={run}
                         theme={theme}
@@ -1415,7 +1425,7 @@ export function MarkdownText({
             }
             return (
               <View key={index} style={[styles.paragraphGap, blockSpacing]}>
-                {renderTextLines(block.lines, styles.paragraphLine)}
+                {renderTextLines(block.lines, styles.paragraph)}
               </View>
             );
           }

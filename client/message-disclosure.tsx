@@ -2,11 +2,13 @@ import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
-import { useActivityMargins } from "./card-spacing";
+import { readerRowMargins, useActivityMargins } from "./card-spacing";
 import { messageColors, readableInk, withAlpha } from "./colors";
 import { turnFinalScopeKey } from "./turn-final-store";
 import { useReviewTranslation } from "./translations";
 import { messageCardSpacing, useDisclosureHeader } from "./web";
+
+export type MessageCardProps<Data = unknown> = PluginTimelineItemProps<Data> & { inReader?: boolean };
 
 export function timestampLabel(timestamp: Date): string {
   return timestamp.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -15,15 +17,16 @@ export function timestampLabel(timestamp: Date): string {
 // Callers own expansion so a change in sender lookup cannot close the message.
 export function useMessageDisclosure(
   kind: "peer" | "review",
-  { theme, layout, timestamp, host, agentId }: PluginTimelineItemProps,
+  { theme, layout, timestamp, host, agentId, inReader }: MessageCardProps,
   id: string | null,
   open: boolean,
   setOpen: (open: boolean) => void,
 ) {
   const { header, toggle } = useDisclosureHeader(open, setOpen);
-  const margins = useActivityMargins(
-    layout, turnFinalScopeKey(host.id, agentId), kind === "peer" ? "peer" : "user", id, timestamp,
+  const activity = useActivityMargins(
+    layout, turnFinalScopeKey(host.id, agentId), kind === "peer" ? "peer" : "user", id, inReader ? null : timestamp,
   );
+  const margins = inReader ? readerRowMargins : { marginHorizontal: messageCardSpacing(layout).margin, ...activity };
   const { surface0, foregroundMuted } = theme.colors;
   const palette = useMemo(() => {
     const colors = messageColors(kind, surface0);
@@ -55,8 +58,7 @@ export function MessageDisclosure({ row, title, children }: {
   const label = review ? t(textWidth < 20 * small ? "review" : "sentCard") : t("peerAgent");
   return (
     <View testID={review ? "inline-review-sent" : "inline-review-agent-message"} style={{
-      alignSelf: "stretch", marginHorizontal: messageCardSpacing(layout).margin,
-      ...row.margins,
+      alignSelf: "stretch", ...row.margins,
       minWidth: 0, borderRadius: 10, backgroundColor: background,
       borderWidth: 1, borderColor: focused ? ink : border,
     }}>

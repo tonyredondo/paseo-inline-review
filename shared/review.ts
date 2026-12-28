@@ -324,12 +324,25 @@ const commentPatch = z.object({
 });
 export type CommentPatch = z.infer<typeof commentPatch>;
 
+// Group common fields for transport. A numeric quote points to the first
+// row in this same batch with the exact text, never to client-side state.
+const field = reviewCommentSchema.shape;
+const commentColumns = z.object({
+  id: field.id.array(), messageId: field.messageId.array(), paragraphIndex: field.paragraphIndex.array(),
+  paragraphText: z.array(field.paragraphText.or(z.number().int().nonnegative())),
+  text: field.text.array(), createdAt: field.createdAt.array(), revision: field.revision.array(),
+  status: field.status.array(), sentAtMs: field.sentAtMs.unwrap().nullable().array(),
+  extra: reviewCommentSchema.pick({ itemIndex: true, codeAnchor: true, target: true, updatedAt: true, sourceKey: true }).array(),
+});
+export type CommentColumns = z.infer<typeof commentColumns>;
+
 const commentSyncBucketSchema = z.object({
   agentId: z.string(),
   revision: z.number().int().nonnegative(),
   /** Reuse these edges of the previous revision around the replacement comments. */
   patch: commentPatch.optional(),
   comments: z.array(reviewCommentSchema),
+  columns: commentColumns.optional(),
   deleted: z.array(z.string()),
 });
 
@@ -344,6 +357,8 @@ export const syncCommentsRpc = defineRpc({
     omitDeleted: z.boolean().optional(),
     /** Only clients holding the exact previous bucket can apply a range replacement. */
     acceptPatches: z.boolean().optional(),
+    /** Older clients always receive complete comment objects. */
+    columns: z.boolean().optional(),
     agents: z.array(z.object({
       agentId: z.string(),
       revision: z.number().int().nonnegative().optional(),

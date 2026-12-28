@@ -29,8 +29,8 @@ the full message, copy it or collapse it again.
 4. **Send** the pending comments and the note, or press Cmd/Ctrl+Shift+Enter
    in the note field. General feedback comes first. When comments are pending,
    use **Send review** above the composer to send them without a note. The
-   button reads **Queue review** while the agent is busy. All three actions
-   use the queue. An idle agent starts immediately and a busy agent finishes
+   button reads **Queue review** while the agent is busy. Every review
+   uses the queue. An idle agent starts immediately and a busy agent finishes
    its current turn first.
 
 **Insert in composer** appends the review to the existing draft so you can
@@ -64,10 +64,21 @@ in the command center. A reading tab starts at your latest sent message,
 including a review or a photo, and shows the replies that followed. Messages
 from other agents stay collapsed. The reader skips tool output and reasoning.
 
-The reader checks the history when you open it. If your message is more
-than 2,400 events back, choose **Keep looking** to continue. While you read,
-**Read updates** brings in new replies without moving your place as they
-arrive. **Back to chat** returns to the conversation to comment or reply.
+The reader checks the history when you open it and reuses matching text
+already loaded by the chat. If your message is more than 2,400 events back,
+choose **Keep looking** to continue. New replies wait until you choose
+**Read updates**. Use **Back to chat** to reply.
+
+Double-tap a passage in an assistant reply to comment, or use the speech
+bubble beside **Assistant** for the whole reply. The chat and reader share
+saved comments. **Send** appears at the top when you have pending comments
+and queues them all for this conversation, including those on earlier
+replies. Your messages, sent reviews and messages from other agents stay
+read-only.
+
+If the connection drops while you type, choose **Retry** in the same
+reader. Your draft returns if the prompt and reply still match. Save it
+before closing the reader or switching conversations.
 
 To copy a passage, choose **Select text** beside **Copy** on a reply.
 The sheet shows the whole reply, including collapsed sections. Press and

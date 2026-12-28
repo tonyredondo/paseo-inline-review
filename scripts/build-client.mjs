@@ -17,6 +17,32 @@ const external = [
   "zod",
 ];
 
+// Paseo lowers each ESM import to a separate require in its second pass.
+// Route imports of the same host module through one named re-export. This
+// keeps live bindings and avoids enumerating React Native's lazy exports.
+const bindings = new Map([
+  ["react", "Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore"],
+  ["react/jsx-runtime", "Fragment, jsx, jsxs"],
+  ["react-native", "ActionSheetIOS, ActivityIndicator, AppState, Dimensions, Image, Modal, PanResponder, Platform, " +
+    "Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View"],
+  ["@getpaseo/plugin", "defineRpc, defineSettings, defineSubscription"],
+  ["@getpaseo/plugin/client", "defineTranslations, openExternalUrl, useActionHandler, useActionScope, useAgent, " +
+    "useAgents, useComposers, useHosts, usePaseo, useRpc, useSettings, useTabState, useTranslation, useWorkspace, useWorkspaceLayout"],
+  ["@getpaseo/plugin/client/ui", "ComposerPill, DocumentFrame, FlatList, HtmlFrame, Icon, Loading, Markdown, Modal, " +
+    "ScrollView, SettingsRow, SettingsSection, SettingsSwitch, Shortcut, TextInput, WorkspaceRowBadge, copyText, useToast"],
+  ["zod", "z"],
+]);
+const shareHostImports = {
+  name: "inline-review-host-imports",
+  setup(builder) {
+    builder.onResolve({ filter: /^[^./]/, namespace: "file" }, ({ path }) =>
+      bindings.has(path) ? { path, namespace: "host" } : undefined);
+    builder.onLoad({ filter: /.*/, namespace: "host" }, ({ path }) => ({
+      contents: `export { ${bindings.get(path)} } from ${JSON.stringify(path)};`,
+    }));
+  },
+};
+
 // The outer minifier treats the player's static HTML as opaque text.
 // Only process this authored script, never user-provided HTML.
 const compactPlayer = {
@@ -50,7 +76,7 @@ const buildOptions = {
   metafile: true,
   minify: true,
   platform: "neutral",
-  plugins: [compactPlayer],
+  plugins: [compactPlayer, shareHostImports],
   target: "es2020",
   treeShaking: true,
 };
@@ -58,6 +84,7 @@ const buildOptions = {
 function assertClientBoundary(result) {
   const unexpectedInputs = Object.keys(result.metafile.inputs).filter((input) => {
     const path = input.replaceAll("\\", "/");
+    if (path.startsWith("host:") && bindings.has(path.slice(5))) return false;
     return !path.startsWith("client/") && !path.startsWith("shared/");
   });
   if (unexpectedInputs.length > 0) {

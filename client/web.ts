@@ -34,6 +34,10 @@ type Header = {
   scrollIntoView(options: { block: string; behavior: string }): void;
 };
 
+export function centerEditor(view: View) {
+  (view as unknown as Partial<Header>).scrollIntoView?.({ block: "center", behavior: "instant" });
+}
+
 function chatPane(header: Header) {
   return header.closest('[data-testid="agent-chat-scroll"]');
 }

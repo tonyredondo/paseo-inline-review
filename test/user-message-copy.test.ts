@@ -56,9 +56,10 @@ const bundle = await build({
     export { AgentMessageCard } from "./client/agent-message";
     export { ReviewPanel } from "./client/panel";
     export { ResumePanel } from "./client/resume";
+    export { MarkdownText } from "./client/markdown";
     export { SendPill } from "./client/pills";
     export { registerReviewSync } from "./client/review-sync";
-    export { hydrate } from "./client/review-store";
+    export { getCommentsForAgent, hydrate } from "./client/review-store";
     export { UserMessageCard, SentReviewCard, FinalCardControls, registerTimeline } from "./client/timeline";
     export { publishTimelineUsers } from "./client/timeline-users";
     export { disposeTurnIndexes, retainTurnIndex } from "./client/turn-final-store";
@@ -83,9 +84,11 @@ const module = { exports: {} as {
   FinalCardControls: Card;
   ReviewPanel: Card;
   ResumePanel: Card;
+  MarkdownText: Card;
   SendPill: Card;
   registerReviewSync: typeof import("../client/review-sync.ts").registerReviewSync;
   hydrate: typeof import("../client/review-store.ts").hydrate;
+  getCommentsForAgent: typeof import("../client/review-store.ts").getCommentsForAgent;
   registerTimeline(client: object, lease: symbol, cleanups: unknown[]): void;
   UserMessageCard: Card;
   SentReviewCard: Card;
@@ -143,6 +146,13 @@ class HookScope {
     }
     throw new Error("Component did not settle");
   }
+  renderCard(card: Card, props: Record<string, unknown>): Element {
+    return this.run(() => {
+      let node = card(props);
+      while (typeof node.type === "function") node = node.type(node.props) as Element;
+      return node;
+    });
+  }
   dispose(): void { this.slots.forEach(slot => slot.cleanup?.()); }
 }
 
@@ -162,13 +172,7 @@ class Fixture {
     if (!sender) module.exports.publishTimelineUsers("4:hostagent", [{ user: { messageId: "m", timestamp: 0, text } }]);
     this.render();
   }
-  render(): void {
-    this.tree = this.scope.run(() => {
-      let node = this.card(this.props);
-      while (typeof node.type === "function") node = node.type(node.props) as Element;
-      return node;
-    });
-  }
+  render(): void { this.tree = this.scope.renderCard(this.card, this.props); }
   button(): Element { return descendants(this.tree).find(node => node.props.accessibilityRole === "button")!; }
   copied(): boolean { return descendants(this.button()).some(node => node.type === "Icon" && node.props.name === "Check"); }
   press(): void { (this.button().props.onPress as () => void)(); }
@@ -294,6 +298,239 @@ test("the reader keeps a stable snapshot until refresh and invalidates on rewind
     assert.equal(subscriptions, 1);
   } finally { scope.dispose(); bridge.paseo = undefined; bridge.history = undefined; }
   assert.equal(subscriptions, 0);
+});
+
+test("the reader restores unsaved comments after reconnect only on the exact same source", async t => {
+  const agentId = "reader-reconnect";
+  const scope = new HookScope();
+  let dispatch!: (event: object) => void;
+  const timeline = { subscribe(listener: typeof dispatch) {
+    dispatch = listener;
+    return Object.assign(() => {}, { ready: Promise.resolve() });
+  } };
+  bridge.paseo = { agents: { ref: () => ({ timeline }) } };
+  let offline = false, epoch = "a";
+  const prompt = { type: "user_message", text: "First" };
+  const reply = { type: "assistant_message", text: "Reply", messageId: "original" };
+  bridge.history = async () => {
+    if (offline) throw new Error("offline");
+    return { agentId, epoch, startCursor: null, hasOlder: false,
+      entries: [prompt, reply].map((item, i) => ({ item, seqEnd: i + 1 })) };
+  };
+  t.after(() => { scope.dispose(); bridge.paseo = undefined; bridge.history = undefined; });
+  const panel = module.exports.ResumePanel({ host: { id: "host" }, params: { agentId }, workspaceId: "w",
+    layout: { platform: "ios", compact: true }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } });
+  const render = () => descendants(scope.run(() => (panel.type as Card)(panel.props)));
+  const list = () => render().find(node => node.type === "FlatList")?.props;
+  const mount = () => {
+    const row = new HookScope();
+    t.after(() => row.dispose());
+    const { data, renderItem } = list()!;
+    return () => descendants(row.renderCard(renderItem as Card, { item: (data as object[])[1] }));
+  };
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  const retry = async () => {
+    assert.equal(list(), undefined, "a disconnected snapshot must not be editable");
+    const button = render().find(n => n.type === "Pressable" && descendants(n).some(el => el.props.children === "Retry"));
+    (button!.props.onPress as () => void)();
+    render(); await settle();
+  };
+  render(); await settle();
+  for (const change of ["same", "offline", "text", "id", "prompt", "epoch", "rewind", "replacement"]) {
+    const card = mount();
+    (card().find(n => n.props.accessibilityLabel === "Comment on entire response")!.props.onPress as () => void)();
+    (card().find(n => n.props.onChangeText)!.props.onChangeText as (v: string) => void)("Draft " + change);
+    assert.equal(card().find(n => n.props.onChangeText)!.props.value, "Draft " + change);
+    dispatch({ agentId, event: { type: ["rewind", "replacement"].includes(change) ? change : "subscription_restored" } });
+    if (change === "offline") { offline = true; await retry(); offline = false; }
+    if (change === "text") reply.text += "!";
+    if (change === "id") reply.messageId = "next";
+    if (change === "prompt") prompt.text = "Second";
+    if (change === "epoch") epoch = "b";
+    await retry();
+    const restored = mount();
+    const field = restored().find(n => n.props.onChangeText);
+    if (change === "same" || change === "offline") {
+      assert.equal(field?.props.value, "Draft " + change);
+      assert.equal(field?.props.autoFocus, false);
+      (field!.props.cancel as () => void)();
+      assert.equal(restored().some(n => n.props.onChangeText), false);
+    } else assert.equal(field, undefined, change);
+  }
+});
+
+test("single text paragraphs keep links and touch handlers without a stack of layout views", t => {
+  const theme = { colors: new Proxy({}, { get: () => "#aaaaaa" }) };
+  const onChunkPress = () => {};
+  const render = (text: string, compact = true, palette = theme) => {
+    const scope = new HookScope();
+    t.after(() => scope.dispose());
+    const nodes = descendants(scope.run(() => module.exports.MarkdownText({
+      text, theme: palette, compact, onChunkPress, selectable: false,
+    })));
+    const span = nodes.find(n => n.props.onPress === onChunkPress);
+    return { span, nodes };
+  };
+  const a = render("See [the manual](https://example.com/guide)");
+  assert.ok(a.span);
+  assert.equal(a.span.props.selectable, false);
+  assert.deepEqual(Array.from((a.span.props.children as Element).props.tokens as object[], token => (token as { type: string }).type),
+    ["text", "link"]);
+  const b = render("Second paragraph");
+  assert.equal(b.span?.props.style, a.span.props.style);
+  assert.notEqual(render("Desktop", false).span?.props.style, a.span.props.style);
+  assert.notEqual(render("Theme change", true, { ...theme }).span?.props.style, a.span.props.style);
+  assert.equal(a.nodes.filter(node => node.type === "View").length, 0);
+  assert.ok(render("![Photo](~/a.png)").nodes.some(n => n.props.images));
+});
+
+test("reader slices preserve chat anchors, draft text, Markdown references and one queued send", async t => {
+  const agentId = "reader-edits", scope = new HookScope();
+  const time = new Date(0).toISOString();
+  const paragraphs = Array.from({ length: 128 }, (_, i) => `Passage ${i} with a [link][doc] and **emphasis**`);
+  paragraphs.push("```ts\nconst open = true;\n\nconst close = false;\n```");
+  const text = paragraphs.join("\n\n") + "\n\n[doc]: /guide.md";
+  const replies = [{ type: "user_message", text: "Question" },
+    { type: "assistant_message", text, messageId: "long" },
+    { type: "assistant_message", text: "Summary", messageId: "short" }];
+  const sent: string[] = [];
+  bridge.agents.push({ id: agentId, hostId: "host", title: "Test", status: "running" });
+  const timeline = { subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }) };
+  bridge.paseo = { agents: { ref: () => ({ timeline, send: async (body: string, options: { activeTurnBehavior: string }) =>
+    sent.push(options.activeTurnBehavior + " " + body) }) } };
+  bridge.history = async () => ({ agentId, epoch: "e", startCursor: null, hasOlder: false,
+    entries: replies.map((item, i) => ({ item, seqEnd: i + 1, timestamp: time })) });
+  const sync = module.exports.registerReviewSync({
+    subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+    rpc: async () => ({ epoch: "live", buckets: [] }),
+  } as unknown as Parameters<typeof module.exports.registerReviewSync>[0], true);
+  const rows: HookScope[] = [];
+  t.after(async () => {
+    rows.forEach(row => row.dispose());
+    scope.dispose(); await sync.dispose();
+    bridge.paseo = undefined; bridge.history = undefined; bridge.agents.pop();
+    bridge.notices.length = bridge.errors.length = 0;
+  });
+  const panel = module.exports.ResumePanel({ host: { id: "host" }, params: { agentId }, workspaceId: "w",
+    layout: { platform: "ios", compact: true }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } });
+  const render = () => descendants(scope.run(() => (panel.type as Card)(panel.props)));
+  render();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const list = () => render().find(node => node.type === "FlatList")!.props;
+  const { data, renderItem } = list() as { data: object[]; renderItem: Card };
+  assert.ok(Number(list().initialNumToRender) <= 3);
+  assert.equal(list().windowSize, 3, "one extra screen on either side of the mobile viewport");
+  assert.ok(data.length > 4, "a long single reply must not mount as one tall list cell");
+  const mount = (item: object) => {
+    const row = new HookScope();
+    rows.push(row);
+    return () => descendants(row.renderCard(renderItem, { item }));
+  };
+  const cells = Array.from(data, mount);
+  const nodes = cells.map(cell => cell());
+  const chunks = nodes.flat().filter(n => n.props.onCommentPress && n.props.messageId === "long");
+  assert.deepEqual(chunks.map(n => n.props.paragraph), paragraphs);
+  assert.deepEqual(chunks.map(n => n.props.index), paragraphs.map((_, i) => i));
+  assert.equal((chunks[0].props.refs as Map<string, string>).get("doc"), "/guide.md");
+  assert.equal(nodes[0].some(n => n.props.onSetEditing || n.props.accessibilityLabel === "Comment on entire response"), false);
+  assert.equal(nodes.flat().filter(n => n.props.accessibilityLabel === "Comment on entire response").length, 2);
+  assert.deepEqual(nodes.flat().filter(n => n.type === module.exports.FinalCardControls).map(n => n.props.text), [text, "Summary"]);
+  const index = 97, part = chunks[index];
+  const cellIndex = nodes.findIndex(row => row.includes(part));
+  const input = (cell: () => Element[]) => descendants(cell().find(n => n.props.index === index)?.props.editorNode)
+    .find(n => n.props.onChangeText)?.props;
+  const tap = (timeStamp: number) => (part.props.onCommentPress as (anchor: object, event: object) => void)(
+    { paragraphIndex: index, paragraphText: paragraphs[index] }, { timeStamp });
+  tap(1);
+  assert.equal(input(cells[cellIndex]), undefined);
+  tap(210);
+  (input(cells[cellIndex])!.onChangeText as (text: string) => void)("Fix this link");
+  assert.equal(input(cells[cellIndex])!.value, "Fix this link");
+  rows[cellIndex].dispose();
+  const jumps: number[] = [];
+  const viewport = {};
+  const listProps = list();
+  (listProps.ref as { current: object }).current = {
+    scrollToIndex({ index }: { index: number }) { jumps.push(index); },
+    scrollToOffset({ offset }: { offset: number }) { jumps.push(offset); },
+  };
+  assert.ok(listProps.innerViewRef);
+  (listProps.innerViewRef as { current: object }).current = viewport;
+  const refresh = render().find(node => node.props.accessibilityLabel === "Refresh")!;
+  (refresh.props.onPress as () => void)();
+  assert.deepEqual(jumps, [cellIndex]);
+  // After reconnect, a restored draft can be past the last measured row.
+  const miss = listProps.onScrollToIndexFailed as (info: object) => void;
+  const resized = listProps.onContentSizeChange as () => void;
+  assert.equal(typeof miss, "function");
+  miss({ index: cellIndex, highestMeasuredFrameIndex: 2, averageItemLength: 190 });
+  assert.ok(jumps[1] > 0);
+  resized();
+  assert.equal(jumps[2], cellIndex);
+  resized();
+  assert.equal(jumps.length, 3, "a completed request does not keep moving the list");
+  miss({ index: cellIndex, highestMeasuredFrameIndex: 2, averageItemLength: 190 });
+  (listProps.onScrollBeginDrag as () => void)();
+  resized();
+  assert.equal(jumps.length, 4, "manual scrolling cancels the pending jump");
+  (refresh.props.onPress as () => void)();
+  assert.equal(jumps[4], cellIndex);
+  const remount = mount(data[cellIndex]);
+  assert.equal(input(remount)!.value, "Fix this link");
+  assert.equal(input(remount)!.autoFocus, false, "scrolling back must not summon the keyboard");
+  const editor = remount().find(n => n.props.index === index)?.props.editorNode as Element;
+  const attach = editor.props.ref as (node: object | null) => void;
+  const field = { measureLayout(parent: object, read: (x: number, y: number) => void) {
+    assert.equal(parent, viewport);
+    read(0, 4208);
+  } };
+  attach(field);
+  assert.equal(jumps.length, 6);
+  assert.ok(jumps[5] > 4000 && jumps[5] < 4208, "move to the exact editor inside the recovered cell");
+  attach(null);
+  attach(field);
+  resized();
+  assert.equal(jumps.length, 6, "subsequent remounts during scrolling must not reposition the reader");
+  (input(remount)!.save as () => void)();
+  assert.equal(input(remount), undefined);
+  const saved = () => module.exports.getCommentsForAgent(agentId);
+  assert.equal(saved()[0].messageId, "long");
+  assert.equal(saved()[0].paragraphIndex, index);
+  assert.equal(saved()[0].paragraphText, paragraphs[index]);
+  assert.equal(saved()[0].status, "pending");
+  assert.equal(list().renderItem, renderItem);
+  const reload = async () => {
+    (refresh.props.onPress as () => void)();
+    render();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    return list().data as object[];
+  };
+  replies.push({ type: "assistant_message", text: "Later answer", messageId: "tail" });
+  const appended = await reload();
+  assert.equal(appended.length, data.length + 1);
+  assert.ok(data.slice(1).every((item, index) => item === appended[index + 1]),
+    "appending a reply must not rebuild earlier paragraphs or their review scopes");
+  replies[3].text = "Changed in place";
+  const changed = await reload();
+  assert.notEqual(changed.at(-1), appended.at(-1));
+  assert.equal(changed[cellIndex], data[cellIndex]);
+  const short = cells.at(-1)!;
+  (short().find(n => n.props.accessibilityLabel === "Comment on entire response")!.props.onPress as () => void)();
+  (short().find(n => n.props.onChangeText)!.props.onChangeText as (value: string) => void)("Good summary");
+  (short().find(n => n.props.onChangeText)!.props.save as () => void)();
+  assert.ok(!short().some(n => n.props.onChangeText));
+  assert.equal(saved()[1].target?.kind, "response");
+  assert.equal(saved()[1].messageId, "short");
+  const send = render().find(n => String(n.props.accessibilityLabel).startsWith("Queue review"));
+  assert.ok(send && !send.props.disabled);
+  (send.props.onPress as () => void)();
+  (send.props.onPress as () => void)();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0], 'queue Review:\n\n[1] On: "Entire response: Summary"\nComment: "Good summary"\n\n' +
+    `[2] On: "${paragraphs[index]}"\nComment: "Fix this link"`);
+  assert.ok(saved().every(c => c.status === "sent"));
+  assert.ok(!render().some(n => String(n.props.accessibilityLabel).startsWith("Queue review")));
 });
 
 test("phone and tablet selection opens the whole reply without changing copy or the selected text", () => {
@@ -595,6 +832,41 @@ function activityTimeline(items: readonly (typeof peer | typeof prompt | typeof 
     subscribe: () => () => {}, refetch: async () => ({ agent: { status: "idle" }, entries }),
   });
 }
+
+test("reader reviews and peer messages keep the reader gutters even when the chat has work rows", async t => {
+  const review = { ...prompt, text: 'Review:\n\n[1] On: "First"\nComment: "Try again"' };
+  const report = { ...peer, agentMessage: { event: "message", sender: { id: "other", title: "QA" }, text: "Done" } };
+  const release = activityTimeline([first, review, work, answer, report]);
+  const timeline = { subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }) };
+  bridge.paseo = { agents: { ref: () => ({ timeline }) } };
+  t.after(() => { bridge.paseo = undefined; bridge.history = undefined; release(); module.exports.disposeTurnIndexes(); });
+  const read = async (items: object[]) => {
+    bridge.history = async () => ({ agentId: "agent", epoch: "e", startCursor: null, hasOlder: false,
+      entries: items.map((item, i) => ({ item, seqEnd: i + 2, timestamp: new Date(0).toISOString() })) });
+    const panel = module.exports.ResumePanel({ host: { id: "host" }, params: { agentId: "agent" }, workspaceId: "w",
+      layout: { platform: "ios", compact: true }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } });
+    const scope = new HookScope();
+    t.after(() => scope.dispose());
+    const render = () => scope.run(() => (panel.type as Card)(panel.props));
+    render();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const { data, renderItem, ListFooterComponent } = descendants(render()).find(node => node.type === "FlatList")!.props;
+    const margins = Array.from(data as object[], item => {
+      const row = new HookScope();
+      t.after(() => row.dispose());
+      const card = row.renderCard(renderItem as Card, { item });
+      const { marginHorizontal = 0, marginVertical = 0, marginTop = marginVertical, marginBottom = marginVertical } =
+        card.props.style as Record<string, number>;
+      return [card.props.testID ?? "reply", marginHorizontal, marginTop, marginBottom];
+    });
+    return { footer: Boolean(ListFooterComponent), margins };
+  };
+  const sent = ["inline-review-sent", 0, 6, 6];
+  assert.deepEqual([await read([review, work]), await read([review, work, report, answer])], [
+    { footer: true, margins: [sent] },
+    { footer: false, margins: [sent, ["inline-review-agent-message", 0, 6, 6], ["reply", 0, 6, 6]] },
+  ]);
+});
 
 test("touch cards reclaim only the space around turn actions and work, including on resize", async () => {
   for (const sender of [{ id: "agent-2", title: "Test" }, "review", undefined] as const) {

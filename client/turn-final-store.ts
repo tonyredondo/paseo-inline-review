@@ -197,6 +197,13 @@ function stripTrailingHiddenAssistantMetadata(text: string): string {
   return visibleLines.join("\n");
 }
 
+// Reader snapshots come straight from the daemon, before Paseo hides
+// metadata and the chat discards standalone formatting rows.
+export function visibleReplyText(text: string): string {
+  const visible = stripTrailingHiddenAssistantMetadata(text);
+  return hasRenderableText(visible) ? visible : "";
+}
+
 /**
  * Older/native clients can expose the visible assistant row without the
  * formatting-only rule that remains in the daemon's merged timeline text.
@@ -1035,7 +1042,10 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
           return;
         }
         if (!active) {
+          // A quiet remount can still reuse the subscription. Once we miss
+          // a row we already need a fresh snapshot, so stop the idle feed.
           refreshWhilePaused = true;
+          disconnect();
           return;
         }
         handleTimelineEvent(message as TimelineSubscriptionEvent);
