@@ -60,14 +60,18 @@ Paseo controls the reading width under **Appearance → Layout → Content width
 ## Pick up where you left off
 
 Choose **Resume** at the bottom of the chat or **Read from my last message**
-in the command center. A reading tab starts at your latest sent message,
-including a review or a photo, and shows the replies that followed. Messages
-from other agents stay collapsed. The reader skips tool output and reasoning.
+in the command center. The reader opens at the latest block. Each block
+starts with a message you sent, including a review or a photo, and ends
+just before your next message. Messages from other agents stay collapsed
+inside the block. The reader skips tool output and reasoning.
 
-The reader checks the history when you open it and reuses matching text
-already loaded by the chat. If your message is more than 2,400 events back,
-choose **Keep looking** to continue. New replies wait until you choose
-**Read updates**. Use **Back to chat** to reply.
+Use the arrows at the top to move one block back or forward. **Latest**
+returns to your most recent message. New replies wait until you choose
+**Read updates**, so you can keep your place. Use **Back to chat** to reply.
+
+The reader reuses matching text already loaded by the chat and fetches
+earlier blocks on demand. If the next search takes more than 2,400 events,
+choose **Keep looking** to continue.
 
 Double-tap a passage in an assistant reply to comment, or use the speech
 bubble beside **Assistant** for the whole reply. The chat and reader share
@@ -76,10 +80,13 @@ and queues them all for this conversation, including those on earlier
 replies. Your messages, sent reviews and messages from other agents stay
 read-only.
 
-If the connection drops while you type, choose **Retry** in the same
-reader. Your draft returns if the prompt and reply still match. Save it
-before closing the reader or switching conversations.
+Save or cancel your draft before changing blocks. If the connection drops
+while you type, choose **Retry** in the same reader. Your draft returns
+if the prompt and reply still match. Save it before closing the reader or
+switching conversations.
 
+Use **Copy** beside the time on your message to copy the original text,
+including Markdown. The button appears only when the message has text.
 To copy a passage, choose **Select text** beside **Copy** on a reply.
 The sheet shows the whole reply, including collapsed sections. Press and
 hold a word, adjust the selection and choose **Copy** from the system menu.

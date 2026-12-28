@@ -110,7 +110,8 @@ function history(entries: Entry[], epoch = "stable") {
   const source: HistorySource = {
     async refetch(options) {
       calls.push(options);
-      const end = options.cursor ? entries.findIndex(entry => entry.seqEnd === options.cursor!.seq) : entries.length;
+      const after = options.cursor ? entries.findIndex(entry => entry.seqEnd >= options.cursor!.seq) : -1;
+      const end = after < 0 ? entries.length : after;
       const start = Math.max(0, end - options.limit);
       return {
         agentId: "a", epoch, hasOlder: start > 0, entries: entries.slice(start, end),
@@ -415,6 +416,124 @@ test("resume reads projected history on demand through thousands of events, keep
   assert.equal(calls[0].direction, "tail");
   assert.ok(calls.slice(1).every(input => input.direction === "before" && input.cursor?.epoch === "stable"));
   assert.ok(calls.every(input => input.projection === "projected" && input.limit === 200));
+});
+
+test("reader arrows stop at each user message even inside a single projected page", async () => {
+  const review = 'Review:\n\n[1] On: "q"\nComment: "c"';
+  const entries = [
+    tool(1), prompt(2, "one"), reply(3, "first"), prompt(4, review),
+    { seqEnd: 5, item: { type: "tool_call", status: "completed", agentMessage: {
+      sender: { id: "worker" }, event: "message", text: "Delivery",
+    } } }, { seqEnd: 6, item: { type: "error", message: "Failed" } },
+    { seqEnd: 7, item: { type: "user_message", images: [{ path: "/demo/image", fileName: "Photo" }] } },
+    prompt(9, "four"), reply(10, "last"),
+  ];
+  const { calls, source } = history(entries);
+  const { paseo, first } = readerHost(source);
+  const search = createResumeSearch({ async refetch(options) {
+    if (options.direction === "tail") return first([]);
+    return historyPageRpc.output.parse(await historyPage({ view: "reader", agentId: "a", ...options }, { paseo }));
+  } }, "a");
+  const go = async (direction: "previous" | "next" | undefined, seq: number[]) => {
+    const block = await search.read(direction);
+    assert.equal(block.kind, "ready");
+    assert.deepEqual(block.rows.map(row => row.seq), seq);
+    assert.equal(block.hasPrevious, seq[0] !== 2);
+    assert.equal(!!block.position.next, seq[0] !== 9);
+    return block;
+  };
+  await go(undefined, [9, 10]);
+  assert.equal(calls.length, 1, "opening must not request the previous block");
+  const photo = await go("previous", [7]);
+  assert.deepEqual(photo.rows[0].images, [{ path: "/demo/image", alt: "Photo" }]);
+  const sent = await go("previous", [4, 5, 6]);
+  assert.deepEqual(sent.rows.map(row => row.text), [review, "Delivery", "Failed"]);
+  await go("previous", [2, 3]);
+  assert.deepEqual(calls.map(c => c.cursor?.seq), [undefined, 9, 7, 4]);
+  entries.push(prompt(11, "new during reading"));
+  await go("next", [4, 5, 6]);
+  await go("previous", [2, 3]);
+  await go("next", [4, 5, 6]);
+  await go("next", [7]);
+  await go("next", [9, 10]);
+  assert.equal(calls.length, 4, "recent blocks need no further mobile requests");
+});
+
+test("reader bookmarks survive cache eviction and reconnect without retaining or skipping replies", async () => {
+  const entries = Array.from({ length: 10 }, (_, i) => [prompt(2*i+1, "same"), reply(2*i+2, "reply "+i)]).flat();
+  const { source, calls } = history(entries);
+  const first = createResumeSearch(source, "a");
+  const block = async (search: typeof first, index: number, direction?: "next" | "previous") => {
+    const result = await search.read(direction);
+    assert.equal(result.kind, "ready");
+    assert.deepEqual(result.rows.map(row => row.text), ["same", "reply " + index]);
+    return result.position;
+  };
+  await block(first, 9);
+  for (let i = 8; i >= 0; --i) await block(first, i, "previous");
+  entries.push(reply(21, "more"), prompt(22, "new"));
+  for (let i = 1; i < 10; ++i) await block(first, i, "next");
+  assert.ok(calls.length > 10, "long browsing sessions must evict old blocks");
+  const bookmark = await block(first, 8, "previous");
+  assert.doesNotMatch(JSON.stringify(bookmark), /same|reply/);
+  first.cancel();
+  const again = createResumeSearch(source, "a", bookmark);
+  await block(again, 8);
+  await block(again, 9, "next");
+  await assert.rejects(createResumeSearch(history(entries, "new epoch").source, "a", bookmark).read());
+  entries.splice(16, 1);
+  await assert.rejects(createResumeSearch(source, "a", bookmark).read(), "never substitute a different prompt");
+});
+
+test("previous blocks batch sparse pages on the daemon and still require explicit continuation", async () => {
+  const { calls, source } = history([prompt(1, "first"),
+    ...Array.from({ length: 2400 }, (_, i) => tool(i + 2)), reply(2402, "answer"), prompt(2403, "last")]);
+  const { paseo, first } = readerHost(source);
+  let requests = 0;
+  const search = createResumeSearch({ async refetch(options) {
+    requests++;
+    if (options.direction === "tail") return first([]);
+    const input = historyPageRpc.input.parse({ ...options, agentId: "a", view: "reader" });
+    return historyPageRpc.output.parse(await historyPage(input, { paseo }));
+  } }, "a");
+  assert.equal((await search.read()).kind, "ready");
+  const pending = search.read("previous");
+  assert.equal((await search.read("previous")).kind, "cancelled");
+  assert.equal((await pending).kind, "older");
+  assert.equal(requests, 2);
+  assert.equal(calls.length, 13);
+  const old = await search.read("previous");
+  assert.equal(old.kind, "ready");
+  assert.deepEqual(old.rows.map(row => row.text), ["first", "answer"]);
+  assert.equal(requests, 3);
+  assert.equal(calls.at(-1)?.cursor?.seq, 3);
+  const latest = await search.read("next");
+  assert.equal(latest.kind, "ready");
+  assert.deepEqual(latest.rows.map(row => row.text), ["last"]);
+});
+
+test("a stale earlier block never sends back part of a different timeline", async () => {
+  const { paseo } = readerHost(history([prompt(1, "other conversation")], "new").source);
+  const page = historyPageRpc.output.parse(await historyPage({
+    view: "reader", agentId: "a", direction: "before", limit: 200, readerPages: 12, cursor: { epoch: "old", seq: 5 },
+  }, { paseo }));
+  assert.equal(page.staleCursor, true);
+  assert.deepEqual(page.entries, []);
+});
+
+test("the first block stays first after finding a tools-only prelude", async () => {
+  const { calls, source } = history([...Array.from({ length: 205 }, (_, i) => tool(i + 1)),
+    prompt(206, "first"), prompt(207, "last")]);
+  const search = createResumeSearch(source, "a");
+  await search.read();
+  await search.read("previous");
+  assert.equal((await search.read("previous")).kind, "empty");
+  const reads = calls.length;
+  await search.read("next");
+  const first = await search.read("previous");
+  assert.equal(first.kind, "ready");
+  assert.equal(first.hasPrevious, false);
+  assert.equal(calls.length, reads);
 });
 
 test("equal conversation ids on two hosts cannot share prompts, photos, reviews or replies", async () => {

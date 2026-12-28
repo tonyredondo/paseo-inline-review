@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { PluginHandlerContext, PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import {
-  checkHistoryPage, readerPassage, READER_LIMIT, READER_PAGES,
+  checkHistoryPage, HistoryChanged, readerPassage, READER_LIMIT, READER_PAGES,
   type HistoryPage, type HistoryRequest, type HistoryScope, type HistoryUpdate,
 } from "../shared/history.ts";
 
@@ -35,6 +35,7 @@ function projectItem(item: Item, reader: boolean, compact = false): Item | undef
 export function projectHistory(page: HistoryPage, view: HistoryRequest["view"], cursor?: HistoryRequest["cursor"], compact = false): HistoryPage {
   const reader = view === "reader";
   const entries: HistoryPage["entries"] = [];
+  let { startCursor, hasOlder } = page;
   for (let i = page.entries.length - 1; i >= 0; i--) {
     const { item, seqStart, seqEnd, timestamp, turnId } = page.entries[i];
     if (reader && cursor && seqEnd >= cursor.seq) continue;
@@ -43,10 +44,16 @@ export function projectHistory(page: HistoryPage, view: HistoryRequest["view"], 
     entries.push(reader ? { seqEnd, timestamp, item: projected } : {
       seqStart: compact && seqStart === seqEnd ? undefined : seqStart, seqEnd, timestamp, turnId, item: projected,
     });
-    if (reader && item.type === "user_message") break;
+    if (reader && item.type === "user_message") {
+      // The next block ends immediately before this prompt, even when
+      // several prompts shared the same raw page. Ignore a tools-only prelude.
+      startCursor = { epoch: page.epoch, seq: seqEnd };
+      for (let j = i - 1; !hasOlder && j >= 0; j--) hasOlder = page.entries[j].item.type === "user_message";
+      break;
+    }
   }
   // Keep the original cursor even when this page consisted entirely of tools.
-  const { agentId, epoch, startCursor, hasOlder, reset, gap, staleCursor } = page;
+  const { agentId, epoch, reset, gap, staleCursor } = page;
   return {
     agentId, epoch, startCursor, hasOlder, reset, gap, staleCursor, entries: entries.reverse(),
     agent: !reader && page.agent ? { status: page.agent.status } : undefined,
@@ -59,9 +66,27 @@ function signature({ agentId, epoch }: HistoryPage, entries: HistoryPage["entrie
   return createHash("sha256").update(JSON.stringify([agentId, epoch, entries])).digest("base64url");
 }
 
-export async function historyPage({ agentId, view, receipt, ...options }: HistoryRequest, { paseo }: Pick<PluginHandlerContext, "paseo">) {
+export async function historyPage(input: HistoryRequest, { paseo }: Pick<PluginHandlerContext, "paseo">) {
+  const { agentId, view, readerPages, direction, cursor } = input;
+  if (view === "reader" && direction === "before" && cursor && readerPages && input.limit === READER_LIMIT) {
+    try {
+      const page = await readerPage(agentId, undefined, paseo, () => false, cursor, readerPages);
+      if (!page) throw new Error("Missing reader page");
+      return page;
+    } catch (error) {
+      // Discard the whole batch. Keep stale cursors distinct from lost
+      // connections across the RPC boundary so Retry can start at the tail.
+      if (!(error instanceof HistoryChanged)) throw error;
+      return { agentId, epoch: cursor.epoch, startCursor: null, hasOlder: false, staleCursor: true, entries: [] };
+    }
+  }
+  return singlePage(input, paseo);
+}
+
+async function singlePage({ agentId, view, receipt, readerPages, ...options }: HistoryRequest, paseo: PluginHandlerContext["paseo"]) {
   const page = await paseo.agents.ref(agentId).timeline.refetch({ ...options, projection: "projected" });
-  if (page.agentId !== agentId) throw new Error("Timeline agent changed");
+  if (page.agentId !== agentId) throw new HistoryChanged("Timeline agent changed");
+  if (view === "reader") checkHistoryPage(page, agentId, options.cursor);
   const result = projectHistory(page, view, options.cursor, receipt);
   if (receipt && view === "cards") {
     const rows = readerPassage(result.entries);
@@ -72,21 +97,21 @@ export async function historyPage({ agentId, view, receipt, ...options }: Histor
 
 // Walk sparse pages here rather than paying a mobile round trip for every
 // 200 tools. A large page stays intact and consumes its ordinary page budget.
-async function initialReaderPage(agentId: string, known: NonNullable<HistoryScope["resume"]>,
-  paseo: PluginHandlerContext["paseo"], cancelled: () => boolean): Promise<HistoryUpdate["page"]> {
+async function readerPage(agentId: string, known: HistoryScope["resume"],
+  paseo: PluginHandlerContext["paseo"], cancelled: () => boolean,
+  cursor?: HistoryRequest["cursor"], maxPages = READER_PAGES): Promise<HistoryUpdate["page"]> {
   const chunks: HistoryPage["entries"][] = [];
-  let cursor: HistoryRequest["cursor"];
   let size = 0;
   for (;;) {
-    const page = await historyPage({ agentId, view: "reader", direction: cursor ? "before" : "tail",
-      cursor, limit: READER_LIMIT }, { paseo });
+    const page = await singlePage({ agentId, view: "reader", direction: cursor ? "before" : "tail",
+      cursor, limit: READER_LIMIT }, paseo);
     if (cancelled()) return;
-    checkHistoryPage(page, agentId, cursor);
     chunks.push(page.entries);
     for (const { item } of page.entries) size += item.text?.length ?? item.agentMessage?.text?.length ?? item.message?.length ?? 0;
     if (page.entries[0]?.item.type === "user_message" || !page.hasOlder ||
-        chunks.length === READER_PAGES || size >= 128 * 1024) {
+        chunks.length === maxPages || size >= 128 * 1024) {
       const entries = chunks.reverse().flat();
+      if (!known) return { ...page, pages: chunks.length, entries };
       const receipt = size >= 1024 ? signature(page, entries) : undefined;
       const reuse: { at: number; receipt: string }[] = [];
       const outgoing: HistoryPage["entries"] = [];
@@ -100,7 +125,7 @@ async function initialReaderPage(agentId: string, known: NonNullable<HistoryScop
       }
       return { ...page, pages: chunks.length, entries: outgoing, receipt, reuse: reuse.length ? reuse : undefined };
     }
-    if (!page.startCursor) throw new Error("Missing timeline cursor");
+    if (!page.startCursor) throw new HistoryChanged("Missing timeline cursor");
     cursor = page.startCursor;
   }
 }
@@ -170,7 +195,7 @@ export async function publishHistory({ agentId, view, resume, batch }: HistorySc
     if (signal.aborted || invalid) return;
     if (view !== "reader" || !resume) return send({ type: "ready" });
     try {
-      const page = await initialReaderPage(agentId, resume, paseo, () => signal.aborted || invalid);
+      const page = await readerPage(agentId, resume, paseo, () => signal.aborted || invalid);
       if (page) send({ type: "ready", page });
     } catch {
       if (!invalid) send({ type: "error" });

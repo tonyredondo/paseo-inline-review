@@ -1,6 +1,6 @@
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { useCallback } from "react";
-import { historyPageRpc, type HistoryPage, type HistoryRequest } from "../shared/history.ts";
+import { HistoryChanged, historyPageRpc, type HistoryPage, type HistoryRequest } from "../shared/history.ts";
 import { rememberCardPage, subscribeHistory, type HistoryListener } from "./history-subscription.ts";
 import { missingRpc } from "./rpc-compat.ts";
 
@@ -21,7 +21,7 @@ export function useHistorySource(agentId: string, view: HistoryRequest["view"] =
         receive(page) { first = page; },
       }),
       async refetch(options: Options): Promise<HistoryPage> {
-        const { direction, limit, cursor, wholeTurns } = options;
+        const { direction, limit, cursor, wholeTurns, readerPages } = options;
         if (reader && direction === "tail") {
           // Old servers acknowledge membership without an initial snapshot.
           const page = first;
@@ -31,12 +31,12 @@ export function useHistorySource(agentId: string, view: HistoryRequest["view"] =
         }
         let page: HistoryPage;
         try {
-          page = await read({ agentId, view, direction, limit, cursor, wholeTurns, ...(view === "cards" && { receipt: true }) });
+          page = await read({ agentId, view, direction, limit, cursor, wholeTurns, readerPages, ...(view === "cards" && { receipt: true }) });
         } catch (error) {
           if (!missingRpc(error, historyPageRpc.name)) throw error;
-          page = await timeline.refetch(options);
+          page = await timeline.refetch({ direction, limit, cursor, wholeTurns, projection: options.projection });
         }
-        if (page.agentId !== agentId) throw new Error("Timeline agent changed");
+        if (page.agentId !== agentId) throw new HistoryChanged("Timeline agent changed");
         if (view === "cards" && page.receipt) rememberCardPage(paseo, page);
         return page;
       },

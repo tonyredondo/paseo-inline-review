@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject
 import { Pressable, Text, View, type FlatList as NativeList } from "react-native";
 import { useAgent, useWorkspaceLayout, type PluginAgentPanelProps, type PluginWorkspaceLayout } from "@getpaseo/plugin/client";
 import { FlatList, Icon, Loading, useToast } from "@getpaseo/plugin/client/ui";
-import type { HistoryPage } from "../shared/history";
+import { HistoryChanged, type HistoryPage } from "../shared/history";
 import { classifyLocalFileLink, type LocalFileTarget } from "../shared/markdown-parse";
 import { looksLikeSentReview } from "../shared/review";
 import { AgentMessageCard } from "./agent-message";
@@ -14,10 +14,11 @@ import { completedSourceKey } from "./markdown-compile";
 import { timestampLabel } from "./message-disclosure";
 import { FileRequest } from "./panel";
 import { createStableParagraphs } from "./paragraph-stream";
-import { createResumeSearch, type ReaderRow, type SearchResult } from "./resume-history";
+import { createResumeSearch, type ReaderDirection, type ReaderPosition, type ReaderRow, type SearchResult } from "./resume-history";
 import { retryRead } from "./review-sync";
 import { FinalCardControls, SentReviewCard, useReplyReview, type ReviewSlice } from "./timeline";
 import { useReviewTranslation } from "./translations";
+import { useCopy } from "./use-copy";
 import { UserImageAttachments } from "./user-image-attachments";
 import { useHistorySource } from "./use-history-source";
 import { usePendingCount, useReviewSender } from "./use-review";
@@ -34,8 +35,8 @@ export function ResumePanel(props: PluginAgentPanelProps) {
 }
 
 type Drafts = { epoch: string; prompt: ReaderRow; edits: Map<string, ReviewSlice["editor"]> };
-type Snapshot = { kind: Exclude<SearchResult["kind"], "ready"> | "changed" | "error"; drafts?: Drafts }
-  | { kind: "ready"; epoch: string; rows: Cell[] };
+type Snapshot = { kind: Exclude<SearchResult["kind"], "ready"> | "changed" | "error"; drafts?: Drafts; restore?: ReaderPosition }
+  | { kind: "ready"; epoch: string; rows: Cell[]; position: ReaderPosition; hasPrevious: boolean };
 
 function replyDocument(row: ReaderRow) {
   const stream = createStableParagraphs();
@@ -110,8 +111,9 @@ function useHistory(agentId: string) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [busy, setBusy] = useState(true);
   const [updated, setUpdated] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  const more = useRef<(() => void) | null>(null);
+  const [attempt, setAttempt] = useState<{ restore?: ReaderPosition }>({});
+  const [more, setMore] = useState(false);
+  const move = useRef<((direction?: ReaderDirection) => void) | null>(null);
   const previous = useRef<HistoryPage | undefined>(undefined);
   useEffect(() => {
     let active = true;
@@ -121,14 +123,22 @@ function useHistory(agentId: string) {
       active = false;
       previous.current = undefined;
       stop?.();
-      setSnapshot(last => ({ kind, drafts: discard ? undefined : interrupted(last) }));
+      setSnapshot(last => {
+        if (discard) return { kind };
+        const restore = last?.kind === "ready" ? last.position : last?.restore;
+        return { kind, drafts: interrupted(last), restore: restore?.next ? restore : undefined };
+      });
       setBusy(false);
     };
+    const failed = (error: unknown) => error instanceof HistoryChanged ? invalidate("changed", true) : invalidate("error");
     setBusy(true);
     setUpdated(false);
+    setMore(false);
     try {
-      const timeline = getTimeline(previous);
-      const search = createResumeSearch(timeline, agentId);
+      // Reconnect directly at the interrupted block. Asking for an initial
+      // tail as well would download an unrelated answer on mobile.
+      const timeline = getTimeline(attempt.restore ? undefined : previous);
+      const search = createResumeSearch(timeline, agentId, attempt.restore);
       const subscription = timeline.subscribe(({ agentId: source, event }) => {
         if (!active || source !== agentId) return;
         if (event.type === "replacement" || event.type === "rewind" || event.type === "subscription_restored") {
@@ -139,28 +149,38 @@ function useHistory(agentId: string) {
           (event.item?.type === "tool_call" && event.item.agentMessage?.event === "message")))) setUpdated(true);
       });
       stop = () => {
-        more.current = null;
+        move.current = null;
         search.cancel();
         subscription();
       };
       if (!active) stop();
-      async function read() {
+      let browsing = false;
+      async function read(direction?: ReaderDirection) {
         if (!active) return;
-        more.current = null;
+        move.current = null;
         setBusy(true);
+        setMore(false);
         const prior = previous.current;
-        const result = await search.read();
-        if (!active || result.kind === "cancelled") return;
-        if (result.kind === "older") more.current = () => void read().catch(() => invalidate("error"));
-        // A verified, identical first page that contains the prompt covers
-        // the complete snapshot. Keep the mounted list and its scroll offset.
-        if (result.kind !== "ready") {
-          setSnapshot(last => result.kind === "older" && last?.kind !== "ready" ? { ...result, drafts: last?.drafts } : result);
-        } else if (!prior?.receipt || prior.receipt !== previous.current?.receipt ||
-            prior.entries[0]?.item.type !== "user_message") {
+        const result = await search.read(direction);
+        if (!active) return;
+        move.current = step => void read(step).catch(failed);
+        if (result.kind === "older") {
+          setMore(true);
+          if (!browsing) setSnapshot(last => ({ ...result, ...(last?.kind !== "ready" && {
+            drafts: last?.drafts, restore: last?.restore,
+          }) }));
+        } else if (result.kind === "empty") {
+          // A tools-only lead-in isn't a block. Keep the first prompt visible.
+          if (browsing) setSnapshot(last => last?.kind === "ready" ? { ...last, hasPrevious: false } : last);
+          else setSnapshot(result);
+        } else if (result.kind === "ready") {
+          const unchanged = !browsing && prior?.receipt && prior.receipt === previous.current?.receipt &&
+            prior.entries[0]?.item.type === "user_message";
+          browsing = true;
           setSnapshot(last => {
-            const rows = cells(result.rows, last?.kind === "ready" &&
-              last.epoch === result.epoch && sameSource(last.rows[0], result.rows[0]) ? last.rows : undefined);
+            const same = last?.kind === "ready" && last.epoch === result.epoch && sameSource(last.rows[0], result.rows[0]);
+            if (unchanged && same) return last;
+            const rows = cells(result.rows, same ? last.rows : undefined);
             const drafts = last?.kind === "ready" ? undefined : last?.drafts;
             if (drafts?.epoch === result.epoch && sameSource(drafts.prompt, result.rows[0])) {
               for (const row of rows) {
@@ -174,13 +194,19 @@ function useHistory(agentId: string) {
         }
         setBusy(false);
       }
-      void subscription.ready.then(read).catch(() => invalidate("error"));
-    } catch {
-      invalidate("error");
+      void subscription.ready.then(() => read()).catch(failed);
+    } catch (error) {
+      failed(error);
     }
     return () => { if (active) stop?.(); active = false; };
   }, [getTimeline, agentId, attempt]);
-  return { snapshot, busy, updated, refresh: () => setAttempt(n => n + 1), next: () => more.current?.() };
+  function refresh() {
+    if (busy) return;
+    setBusy(true);
+    move.current = null;
+    setAttempt({ restore: snapshot?.kind === "ready" ? undefined : snapshot?.restore });
+  }
+  return { snapshot, busy, updated, refresh, more, move: (direction?: ReaderDirection) => move.current?.(direction) };
 }
 
 function Reader(props: PluginAgentPanelProps) {
@@ -189,7 +215,7 @@ function Reader(props: PluginAgentPanelProps) {
   const toast = useToast();
   const workspace = useWorkspaceLayout(workspaceId);
   const root = useAgent(agentId, agent => agent.cwd);
-  const { snapshot, busy, updated, refresh, next } = useHistory(agentId);
+  const { snapshot, busy, updated, refresh, more, move } = useHistory(agentId);
   const count = usePendingCount(agentId);
   const sender = useReviewSender(agentId);
   const [file, setFile] = useState<LocalFileTarget | null>(null);
@@ -246,35 +272,73 @@ function Reader(props: PluginAgentPanelProps) {
   const accent = readableInk(colors.accent, colors.surface0);
   const padding = layout.compact ? 12 : 18;
   const content = useMemo(() => ({ paddingHorizontal: padding, paddingBottom: 28 }), [padding]);
-  const action = { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 44 } as const;
   const label = { color: accent, fontSize: fontSize?.base ?? 14 };
+  const [width, setWidth] = useState(layout.compact ? 360 : 640);
+  const earlier = snapshot?.kind === "ready" && !!snapshot.position.next;
+  const arrows = snapshot?.kind === "ready" && (snapshot.hasPrevious || earlier);
+  // Reserve the same space for Refresh, Latest and Read updates. The arrows
+  // must stay under the user's finger when a block or the live status changes.
+  const space = width - padding * 2 - (arrows ? 95 : 0);
+  const tight = space < (count ? 400 : 250);
+  const narrow = count > 0 && space < 264;
+  const endWidth = tight ? 96 : 120;
+  const action = { flexDirection: "row", alignItems: "center", gap: tight ? 4 : 6, minHeight: 44, minWidth: 44 } as const;
   const sendLabel = t(sender.running ? "queue" : "sendReview");
-  const refreshLabel = t(busy ? "loading" : updated ? "readNew" : "refresh");
+  const refreshLabel = t(busy ? "loading" : updated ? "readNew" : earlier ? "latestBlock" : "refresh");
+  const jump = earlier && !busy && !updated;
   const disabled = sender.busy || sender.status !== "ready";
+  function navigate(direction?: ReaderDirection) {
+    if (!busy && !editing()) move(direction);
+  }
+  function arrow(direction: ReaderDirection, available: boolean) {
+    const back = direction === "previous";
+    return <Pressable accessibilityRole="button" accessibilityLabel={t(back ? "previousBlock" : "nextBlock")}
+      disabled={!available || busy} onPress={() => navigate(direction)}
+      style={({ pressed }) => ({
+        width: 44, height: 44, alignItems: "center", justifyContent: "center",
+        opacity: !available || busy ? 0.4 : pressed ? 0.65 : 1,
+      })}>
+      <Icon name={back ? "ChevronLeft" : "ChevronRight"} size={18} color={available ? colors.foreground : colors.foregroundMuted} />
+    </Pressable>;
+  }
   return <View style={{ flex: 1, width: "100%", maxWidth: 860, alignSelf: "center", backgroundColor: colors.surface0 }}>
-    <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", columnGap: 6, paddingHorizontal: padding }}>
-      <Pressable accessibilityRole="button" style={action} onPress={() => {
+    <View onLayout={event => setWidth(event.nativeEvent.layout.width)}
+      style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap",
+        columnGap: narrow ? 4 : 6, paddingHorizontal: padding }}>
+      <Pressable accessibilityRole="button" accessibilityLabel={t("backToChat")}
+        style={[action, arrows && !count && { minWidth: endWidth }]} onPress={() => {
         if (editing()) return;
         try { workspace.open({ panelId: "paseo/agent", params: { agentId } }); }
         catch { toast.error(t("historyError")); }
       }}>
         <Icon name="ArrowLeft" size={16} color={colors.foreground} />
-        <Text style={{ ...label, color: colors.foreground }}>{t("backToChat")}</Text>
+        <Text style={{ ...label, color: colors.foreground }}>{t(tight ? "shortChat" : "backToChat")}</Text>
       </Pressable>
+      {arrows && <View style={{ flexDirection: "row", alignItems: "center" }}>
+        <View pointerEvents="none" style={{ position: "absolute", top: 4, bottom: 4, left: 0, right: 0,
+          borderRadius: 9, backgroundColor: colors.surface1 }} />
+        {arrow("previous", snapshot.hasPrevious)}
+        <View style={{ width: 1, height: 16, backgroundColor: colors.border }} />
+        {arrow("next", earlier)}
+      </View>}
       {count > 0 && <Pressable accessibilityRole="button" accessibilityLabel={`${sendLabel} · ${t("pendingCount", { count })}`}
         disabled={disabled} onPress={() => { if (!editing()) void sender.send(); }}
-        style={[action, disabled && { opacity: 0.55 }]}>
+        style={[action, { justifyContent: "center" }, disabled && { opacity: 0.55 }]}>
         <Icon name="Send" size={15} color={accent} />
-        <Text style={{ ...label, fontWeight: "600" }}>{layout.compact ? t("send") : sendLabel} ({count})</Text>
+        <Text style={{ ...label, fontWeight: "600" }}>{narrow ? count : `${layout.compact || tight ? t("send") : sendLabel} (${count})`}</Text>
       </Pressable>}
       {snapshot?.kind === "ready" || snapshot?.kind === "empty" ? (
         <Pressable accessibilityRole="button" accessibilityLabel={refreshLabel} disabled={busy}
-          onPress={() => { if (!editing()) refresh(); }} style={action}>
-          <Icon name="RefreshCw" size={15} color={accent} />
-          <Text style={label}>{refreshLabel}</Text>
+          onPress={() => { if (!editing()) refresh(); }} style={{ ...action, minWidth: endWidth, justifyContent: "flex-end" }}>
+          <Icon name={jump ? "ChevronsRight" : "RefreshCw"} size={16} color={accent} />
+          <Text style={label}>{jump ? t("latest") : !busy && updated && tight ? t("shortUpdates") : refreshLabel}</Text>
         </Pressable>
       ) : null}
     </View>
+    {snapshot?.kind === "ready" && more && <Pressable accessibilityRole="button" style={{ ...action, paddingHorizontal: padding }}
+      onPress={() => navigate()}>
+      <Text style={label}>{t("keepLooking")}</Text>
+    </Pressable>}
     {sender.status === "failed" && <Pressable accessibilityRole="button" onPress={() => void retryRead()}
       style={{ ...action, paddingHorizontal: padding }}>
       <Text style={label}>{t("readFailed")} {t("retry")}</Text>
@@ -286,7 +350,7 @@ function Reader(props: PluginAgentPanelProps) {
         data={items} keyExtractor={cellKey} renderItem={renderItem}
         onScrollToIndexFailed={advance} onContentSizeChange={measured} onScrollBeginDrag={cancelSeek}
         initialNumToRender={layout.compact ? 3 : 5} maxToRenderPerBatch={4} windowSize={layout.compact ? 3 : 5}
-        keyboardShouldPersistTaps="handled" contentContainerStyle={content}
+        keyboardShouldPersistTaps="handled" contentContainerStyle={content} pointerEvents={busy ? "none" : "auto"}
         ListFooterComponent={snapshot.rows.length === 1 ? <Text style={{ ...label, color: colors.foregroundMuted }}>{t("noReplies")}</Text> : null}
       />
     ) : busy ? <Loading /> : (
@@ -296,7 +360,7 @@ function Reader(props: PluginAgentPanelProps) {
             : snapshot?.kind === "changed" ? "historyChanged" : "historyError")}
         </Text>
         {snapshot?.kind !== "empty" && <Pressable accessibilityRole="button" style={action}
-          onPress={snapshot?.kind === "older" ? next : refresh}>
+          onPress={snapshot?.kind === "older" ? () => navigate() : refresh}>
           <Text style={label}>{t(snapshot?.kind === "older" ? "keepLooking" : "retry")}</Text>
         </Pressable>}
       </View>
@@ -345,17 +409,24 @@ const Reply = memo(function Reply({ row, slice, theme, layout, agentId, root, op
   </View>;
 });
 
-const Message = memo(function Message({ row, host, layout, theme, agentId, root, open }: CellProps & Pick<PluginAgentPanelProps, "host">) {
-  const t = useReviewTranslation();
-  const { colors, fontSize } = theme;
+const Message = memo(function Message(input: CellProps & Pick<PluginAgentPanelProps, "host">) {
+  const { row, host, layout, theme, agentId } = input;
   const { text, sender } = row;
   const timestamp = new Date(row.timestamp ?? NaN);
   const props = { theme, layout, host, agentId, timestamp, inReader: true };
   if (row.kind === "peer" && sender) return <AgentMessageCard {...props}
     item={{ type: "plugin", version: 1, kind: "inline-review-agent-message", data: { sender, callId: String(row.seq), text } }} />;
-  const user = row.kind === "user";
-  if (user && !row.images?.length && looksLikeSentReview(text)) return <SentReviewCard {...props}
+  if (row.kind === "user" && !row.images?.length && looksLikeSentReview(text)) return <SentReviewCard {...props}
     item={{ type: "plugin", version: 1, kind: "inline-review-sent", data: { messageId: row.messageId ?? null, text } }} />;
+  return <PlainMessage {...input} timestamp={timestamp} />;
+});
+
+function PlainMessage({ row, layout, theme, root, open, timestamp }: CellProps & { timestamp: Date }) {
+  const t = useReviewTranslation();
+  const { colors, fontSize } = theme;
+  const { text } = row;
+  const { copied, copy } = useCopy(text);
+  const user = row.kind === "user";
   const palette = user ? messageColors("user", colors.surface1) : null;
   const background = palette?.background ?? colors.surface1;
   const ink = row.kind === "error" ? colors.statusDanger : palette?.ink ?? readableInk(colors.accent, background);
@@ -363,9 +434,16 @@ const Message = memo(function Message({ row, host, layout, theme, agentId, root,
     borderLeftWidth: 3, borderLeftColor: ink }}>
     <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
       <Text style={{ color: ink, fontWeight: "600", fontSize: fontSize?.sm ?? 12 }}>{t(user ? "you" : row.kind === "error" ? "error" : "assistant")}</Text>
-      <Text style={{ color: readableInk(colors.foregroundMuted, background), fontSize: fontSize?.sm ?? 12 }}>
-        {Number.isFinite(timestamp.getTime()) ? timestampLabel(timestamp) : ""}
-      </Text>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <Text style={{ color: readableInk(colors.foregroundMuted, background), fontSize: fontSize?.sm ?? 12 }}>
+          {Number.isFinite(timestamp.getTime()) ? timestampLabel(timestamp) : ""}
+        </Text>
+        {user && !!text.trim() && <Pressable accessibilityRole="button" accessibilityLiveRegion="polite"
+          accessibilityLabel={t(copied ? "copiedUser" : "copyUser")} onPress={() => void copy()} hitSlop={8}
+          style={{ minWidth: 28, minHeight: 26, alignItems: "center", justifyContent: "center" }}>
+          <Icon name={copied ? "Check" : "Copy"} size={14} color={copied ? ink : readableInk(colors.foregroundMuted, background)} />
+        </Pressable>}
+      </View>
     </View>
     {row.images?.length ? <UserImageAttachments images={row.images} compact={layout.compact} theme={theme} /> : null}
     {user ? <>
@@ -376,4 +454,4 @@ const Message = memo(function Message({ row, host, layout, theme, agentId, root,
         onLocalFilePress={open} />
     </> : <Text selectable style={{ color: colors.foreground }}>{text}</Text>}
   </View>;
-});
+}

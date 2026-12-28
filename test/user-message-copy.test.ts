@@ -306,6 +306,137 @@ test("the reader keeps a stable snapshot until refresh and invalidates on rewind
   assert.equal(subscriptions, 0);
 });
 
+function readerFixture() {
+  const scope = new HookScope();
+  const agentId = "reader-blocks";
+  let epoch = "e";
+  let dispatch!: (event: object) => void;
+  const timeline = { subscribe(listener: typeof dispatch) {
+    dispatch = listener;
+    return Object.assign(() => {}, { ready: Promise.resolve() });
+  } };
+  bridge.paseo = { agents: { ref: () => ({ timeline }) } };
+  const messages = [
+    { type: "user_message", text: "First" },
+    { type: "assistant_message", text: "Earlier answer", messageId: "reply" },
+    { type: "user_message", text: "", images: [{ path: "/demo/image", fileName: "Photo" }] },
+    { type: "user_message", text: "  **Last**\n\n[Guide](./guide.md) 📝  " },
+  ];
+  const requests: (number | undefined)[] = [];
+  bridge.history = async input => {
+    const cursor = (input as { cursor?: { seq: number } }).cursor;
+    requests.push(cursor?.seq);
+    return { agentId, epoch, startCursor: { epoch, seq: 1 }, hasOlder: false,
+      entries: messages.map((item, i) => ({ item, seqEnd: i + 1 })).filter(e => !cursor || e.seqEnd < cursor.seq) };
+  };
+  const panel = module.exports.ResumePanel({ host: { id: "host" }, params: { agentId }, workspaceId: "w",
+    layout: { platform: "ios", compact: true }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } });
+  const render = () => descendants(scope.run(() => (panel.type as Card)(panel.props)));
+  const list = () => render().find(node => node.type === "FlatList");
+  const button = (label: string) => render().find(node => node.type === "Pressable" &&
+    (node.props.accessibilityLabel === label || descendants(node).some(el => el.props.children === label)));
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  const press = async (label: string) => {
+    const control = button(label);
+    assert.ok(control, label);
+    assert.ok(!control.props.disabled, label);
+    (control.props.onPress as () => void)();
+    render(); await settle();
+  };
+  const mounted: HookScope[] = [];
+  const mount = (index: number) => {
+    const row = new HookScope();
+    mounted.push(row);
+    const { data, renderItem } = list()!.props;
+    return () => descendants(row.renderCard(renderItem as Card, { item: (data as object[])[index] }));
+  };
+  const originalCopy = bridge.copy;
+  const dispose = () => {
+    scope.dispose();
+    mounted.forEach(row => row.dispose());
+    bridge.paseo = bridge.history = undefined;
+    bridge.copy = originalCopy;
+  };
+  render();
+  return { mount, list, messages, requests, button, press, settle, dispose,
+    replace() { epoch = "replacement"; },
+    current: () => (list()!.props.data as { text: string }[]).map(row => row.text).join("|"),
+    emit: (type: string) => dispatch({ agentId, event: { type } }) };
+}
+
+test("Resume copies the original user text and never offers to copy an attachment placeholder", async t => {
+  const f = readerFixture();
+  t.after(f.dispose);
+  const copied: string[] = [];
+  bridge.copy = async text => { copied.push(text); };
+  await f.settle();
+  const card = f.mount(0);
+  const control = card().find(node => node.props.accessibilityLabel === "Copy user message");
+  assert.ok(control);
+  (control.props.onPress as () => void)();
+  await f.settle();
+  assert.deepEqual(copied, [f.messages[3].text]);
+  assert.ok(card().some(node => node.props.accessibilityLabel === "User message copied"));
+  await f.press("Previous block");
+  assert.ok(!f.mount(0)().some(node => node.props.accessibilityLabel === "Copy user message"));
+});
+
+test("after a replacement during a disconnect, Retry can leave a stale reader bookmark", async t => {
+  const f = readerFixture();
+  t.after(f.dispose);
+  await f.settle();
+  await f.press("Previous block");
+  f.emit("subscription_restored");
+  f.replace();
+  f.messages.push({ type: "user_message", text: "New conversation" });
+  await f.press("Retry");
+  assert.equal(f.list(), undefined, "a bookmark cannot cross timeline epochs");
+  await f.press("Retry");
+  assert.deepEqual(f.requests, [undefined, 4, 4, undefined]);
+  assert.equal(f.current(), "New conversation");
+});
+
+test("reader arrows navigate in place, guard drafts, and return to the newest message on request", async t => {
+  const f = readerFixture();
+  t.after(f.dispose);
+  await f.settle();
+  const original = f.list()!.key;
+  assert.equal(f.button("Next block")?.props.disabled, true);
+  await f.press("Previous block");
+  assert.notEqual(f.list()!.key, original);
+  assert.equal(f.current(), "");
+  await f.press("Previous block");
+  assert.equal(f.current(), "First|Earlier answer");
+  assert.equal(f.button("Previous block")?.props.disabled, true);
+  assert.deepEqual(f.requests, [undefined, 4, 3]);
+  const reply = f.mount(1);
+  (reply().find(n => n.props.accessibilityLabel === "Comment on entire response")!.props.onPress as () => void)();
+  (reply().find(n => n.props.onChangeText)!.props.onChangeText as (v: string) => void)("Keep me");
+  await f.press("Next block");
+  await f.press("Latest block");
+  assert.equal(f.current(), "First|Earlier answer");
+  f.emit("subscription_restored");
+  assert.equal(f.list(), undefined);
+  await f.press("Retry");
+  assert.equal(f.current(), "First|Earlier answer");
+  assert.deepEqual(f.requests, [undefined, 4, 3, 3]);
+  const restored = f.mount(1);
+  assert.equal(restored().find(n => n.props.onChangeText)!.props.value, "Keep me");
+  (restored().find(n => n.props.onChangeText)!.props.cancel as () => void)();
+  restored();
+  f.messages.push({ type: "user_message", text: "New" });
+  f.emit("updated");
+  assert.equal(f.current(), "First|Earlier answer");
+  await f.press("Next block");
+  assert.equal(f.current(), "");
+  await f.press("Next block");
+  assert.equal(f.current(), f.messages[3].text);
+  await f.press("Previous block");
+  await f.press("Read updates");
+  assert.equal(f.current(), "New");
+  assert.equal(f.button("Next block")?.props.disabled, true);
+});
+
 test("the reader restores unsaved comments after reconnect only on the exact same source", async t => {
   const agentId = "reader-reconnect";
   const scope = new HookScope();
