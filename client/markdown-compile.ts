@@ -9,16 +9,14 @@ export type CompiledMarkdown = {
 type ReferenceTable = { key: string; characters: number; users: number };
 type CacheEntry = {
   identity: string;
-  key: string;
-  text?: string;
+  text: string;
   document: CompiledMarkdown;
-  characters: number;
   table?: ReferenceTable;
 };
-// An index into the same bounded LRU. A remount (including Parts → Full)
-// can compare the source directly before computing a key for another version.
-const recent = new Map<string, CacheEntry>();
-const completed = new Map<string, CacheEntry>();
+const completed = new Set<CacheEntry>();
+// Most identities have one immutable version. A second version (an
+// edited file, for example) promotes just that entry to a text index.
+const versions = new Map<string, CacheEntry | Map<string, CacheEntry>>();
 let tables = new WeakMap<Map<string, string>, ReferenceTable>();
 const MAX_CACHE_CHARACTERS = 2_000_000;
 let cachedCharacters = 0;
@@ -73,13 +71,6 @@ function createDocument(text: string, refs?: Map<string, string>): CompiledMarkd
   };
 }
 
-function reuse(entry: CacheEntry): CompiledMarkdown {
-  hits++;
-  completed.delete(entry.key);
-  completed.set(entry.key, entry);
-  return entry.document;
-}
-
 export function compileMarkdown(
   text: string,
   refs?: Map<string, string>,
@@ -90,27 +81,37 @@ export function compileMarkdown(
     return createDocument(text, refs);
   }
   const table = refs?.size ? referenceTable(refs) : undefined;
-  const last = recent.get(completedIdentity);
-  if (last && last.table === table && last.text === text) return reuse(last);
-  const key = `${completedIdentity}:${hashText(text)}:${table?.key ?? ""}`;
-  const cached = completed.get(key);
-  if (cached) return reuse(cached);
+  // Keep the text as its own key. The engine can compare exact sources
+  // natively, without copying or hashing the whole file on every remount.
+  const identity = table ? `${table.key}:${completedIdentity}` : `:${completedIdentity}`;
+  const rows = versions.get(identity);
+  const cached = rows instanceof Map ? rows.get(text) : rows?.text === text ? rows : undefined;
+  if (cached) {
+    hits++;
+    completed.delete(cached);
+    completed.add(cached);
+    return cached.document;
+  }
   misses += 1;
   const document = createDocument(text, refs);
-  const characters = text.length + key.length;
-  // Invisible rows, such as reference definitions, have no rendered source to retain.
-  const entry = { identity: completedIdentity, key, text: document.blocks.length ? text : undefined, document, characters, table };
-  completed.set(key, entry);
-  if (entry.text !== undefined) recent.set(completedIdentity, entry);
+  const entry = { identity, text, document, table };
+  if (!rows) versions.set(identity, entry);
+  else if (rows instanceof Map) rows.set(text, entry);
+  else versions.set(identity, new Map([[rows.text, rows], [text, entry]]));
+  completed.add(entry);
   // Every paragraph in this answer retains the same definitions. Charge
   // them once, until the last cached paragraph using them is evicted.
   if (table && table.users++ === 0) cachedCharacters += table.characters;
-  cachedCharacters += characters;
+  cachedCharacters += identity.length + text.length;
   while (cachedCharacters > MAX_CACHE_CHARACTERS && completed.size > 0) {
     const removed = completed.values().next().value!;
-    completed.delete(removed.key);
-    if (recent.get(removed.identity) === removed) recent.delete(removed.identity);
-    cachedCharacters -= removed.characters;
+    completed.delete(removed);
+    const bucket = versions.get(removed.identity);
+    if (bucket instanceof Map) {
+      bucket.delete(removed.text);
+      if (bucket.size === 1) versions.set(removed.identity, bucket.values().next().value!);
+    } else versions.delete(removed.identity);
+    cachedCharacters -= removed.identity.length + removed.text.length;
     if (removed.table && --removed.table.users === 0) cachedCharacters -= removed.table.characters;
   }
   return document;
@@ -118,7 +119,7 @@ export function compileMarkdown(
 
 export function clearMarkdownCache(): void {
   completed.clear();
-  recent.clear();
+  versions.clear();
   tables = new WeakMap();
   cachedCharacters = 0;
   hits = 0;

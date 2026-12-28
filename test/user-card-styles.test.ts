@@ -89,7 +89,7 @@ test("touch tool rows tighten only the edge of a footer next to an inline review
     const css = document.head.children[0].textContent;
     const touch = css.slice(css.indexOf("@media (any-pointer: coarse)"));
     assert.match(touch, /inline-review-root"[^{}]*:has\(\+ [^{}]*tool-call-badge"[^{}]*> \[data-testid="turn-footer"\] \{\s*margin-bottom: var\(--inline-review-after-turn\)/);
-    assert.match(touch, /inline-review-agent-message"[^{}]*\+ [^{}]*tool-call-group"[^{}]*\+ \[data-testid="turn-footer"\] \{\s*margin-top: var\(--inline-review-tool-footer\)/);
+    assert.match(touch, /inline-review-agent-message"[^{}]*\+ :where\(\[data-message-id\]\) > [^{}]*tool-call-group"[^{}]*\+ \[data-testid="turn-footer"\] \{\s*margin-top: var\(--inline-review-tool-footer\)/);
     assert.match(touch, /--inline-review-tool-footer: 14px/);
     assert.match(touch, /width < 600px[\s\S]*--inline-review-tool-footer: 7px/);
   } finally { releaseUserCardStyles(owner, host); }
@@ -105,7 +105,7 @@ test("only touch prompts adjacent to activity adjust their vertical margins", ()
     assert.ok(touch > 0 && css.indexOf('[data-testid="turn-footer"]') > touch);
     assert.ok(css.indexOf('[data-testid="turn-summary"]') > touch);
     assert.ok(css.indexOf('[data-testid="tool-call-badge"]') > touch);
-    assert.match(css, /:has\(> \[data-testid="turn-footer"\]\) \+ [^{]*user-message"[^{}]*\{\s*margin-top:/);
+    assert.match(css, /:has\(> \[data-testid="turn-footer"\]\) \+ :where\(\[data-message-id\]\) > [^{]*user-message"[^{}]*\{\s*margin-top:/);
     assert.match(css, /:has\(\+ [^{]*turn-summary"[^{]*user-message"[^{}]*\{\s*margin-bottom:/);
     // The existing 44px copy button reaches 8px past the bubble.
     assert.match(css, /width < 600px[\s\S]*--inline-review-before-work: -6px/);
@@ -138,7 +138,10 @@ test("user cards do not depend on timeline ownership or widening", () => {
   assert.match(style.textContent, /user-message-trailing-row"\]\s*\{[^}]*gap: 8px !important/);
   assert.match(style.textContent, /@media \(hover: none\)[\s\S]*min-width: 44px !important;\s*min-height: 44px !important/);
   assert.match(style.textContent, /edge-fade-"\] stop\s*\{\s*stop-color: #192d45/);
-  assert.match(style.textContent, /data-message-text="true"[^}]*\+ button [^}]*color: #aabbcc !important/);
+  assert.match(style.textContent, /:has\(> :nth-last-child\(2\) \[data-message-text="true"\]\) > button:last-child \[dir="auto"\] \{[^}]*color: #aabbcc !important/);
+  // An unqualified sibling after :has() invalidates unrelated rows when
+  // the reader inserts a cell, even though its list isn't in the chat.
+  assert.doesNotMatch(style.textContent, /\) \+ (?:\* >|button \[dir="auto"\])/);
   updateUserCardStyles({ label: "You" }, host);
   assert.match(style.textContent, /content: "You"/);
   assert.doesNotMatch(style.textContent, /Tú/);

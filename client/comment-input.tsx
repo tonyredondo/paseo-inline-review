@@ -7,7 +7,7 @@ import { useReviewTranslation } from "./translations";
 /** Several timeline editors and a panel can be mounted in the same workspace. */
 export function CommentInput({
   save, cancel, autoFocus = true, onFocusChange, selectionRef, ...props
-}: Pick<TextInputProps, "value" | "onChangeText" | "placeholder" | "style"> & {
+}: Pick<TextInputProps, "value" | "defaultValue" | "onChangeText" | "placeholder" | "style"> & {
   save(): void;
   cancel(): void;
   autoFocus?: boolean;

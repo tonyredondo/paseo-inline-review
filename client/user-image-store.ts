@@ -62,14 +62,46 @@ export function createUserImageLoader(
   };
 }
 
-type Entry = { result: UserImageResult; listeners: Set<(result: UserImageResult) => void>; loading: boolean; timer: ReturnType<typeof setTimeout> | null; attempts: number };
+// Separate timers would flush the loader's microtask between rows. Share a
+// wakeup only for retries scheduled together with the same backoff. Each
+// callback still uses its own loader, scoped to the installation and agent.
+type Retry = { jobs: Set<() => void>; timer?: ReturnType<typeof setTimeout> };
+const retries = new Map<number, Retry>();
+function retryTogether(delay: number, run: () => void) {
+  let batch = retries.get(delay);
+  if (!batch) {
+    const pending: Retry = { jobs: new Set() };
+    retries.set(delay, pending);
+    batch = pending;
+    void Promise.resolve().then(() => {
+      retries.delete(delay);
+      if (pending.jobs.size) pending.timer = setTimeout(() => {
+        for (const job of pending.jobs) job();
+      }, delay);
+    });
+  }
+  const group = batch;
+  batch.jobs.add(run);
+  return () => {
+    group.jobs.delete(run);
+    if (!group.jobs.size && group.timer !== undefined) clearTimeout(group.timer);
+  };
+}
+
+type Entry = {
+  result: UserImageResult;
+  listeners: Set<(result: UserImageResult) => void>;
+  loading: boolean;
+  cancelRetry?: () => void;
+  attempts: number;
+};
 const entries = new Map<string, Entry>();
 
 /** Metadata only. Image payloads remain in the existing bounded preview store. */
 export function retainUserImages(hostId: string, request: UserImageRequest, load: UserImageLoader, update: (result: UserImageResult) => void): () => void {
   const key = JSON.stringify([hostId, request.agentId, request.messageId, request.timestamp, request.text]);
   let entry = entries.get(key);
-  if (!entry) { entry = { result: { status: "pending", images: [] }, listeners: new Set(), loading: false, timer: null, attempts: 0 }; entries.set(key, entry); }
+  if (!entry) { entry = { result: { status: "pending", images: [] }, listeners: new Set(), loading: false, attempts: 0 }; entries.set(key, entry); }
   else { entries.delete(key); entries.set(key, entry); }
   const current = entry;
   if (!current.listeners.size && !current.loading &&
@@ -88,18 +120,31 @@ export function retainUserImages(hostId: string, request: UserImageRequest, load
     if (entries.get(key) !== current) return;
     for (const listener of current.listeners) listener(current.result);
     if ((current.result.status === "pending" || current.result.status === "error") && current.attempts < 4 && current.listeners.size) {
-      current.timer = setTimeout(() => { current.timer = null; void run(); }, [250, 800, 2_000][current.attempts - 1]);
+      current.cancelRetry = retryTogether([250, 800, 2_000][current.attempts - 1], () => {
+        current.cancelRetry = undefined;
+        void run();
+      });
     }
     evict();
   }
-  if (current.result.status === "pending" && !current.timer) void run();
+  if (current.result.status === "pending" && !current.cancelRetry) void run();
   evict();
-  return () => { current.listeners.delete(update); if (!current.listeners.size && current.timer) { clearTimeout(current.timer); current.timer = null; } evict(); };
+  return () => {
+    current.listeners.delete(update);
+    if (!current.listeners.size) {
+      current.cancelRetry?.();
+      current.cancelRetry = undefined;
+    }
+    evict();
+  };
 }
 function evict(): void {
   for (const [key, entry] of entries) {
     if (entries.size <= 256) break;
-    if (!entry.listeners.size && !entry.loading) { if (entry.timer) clearTimeout(entry.timer); entries.delete(key); }
+    if (!entry.listeners.size && !entry.loading) { entry.cancelRetry?.(); entries.delete(key); }
   }
 }
-export function disposeUserImages(): void { for (const entry of entries.values()) if (entry.timer) clearTimeout(entry.timer); entries.clear(); }
+export function disposeUserImages(): void {
+  for (const entry of entries.values()) entry.cancelRetry?.();
+  entries.clear();
+}

@@ -61,6 +61,9 @@ function stylesheet(colors: UserCardStyleColors): string {
   const side = `color-mix(in srgb, ${accent} 35%, transparent)`;
   const small = typeof colors.small === "number" ? colors.small : 12;
   const chat = '[data-testid="agent-chat-scroll"]';
+  // Paseo marks timeline rows with data-message-id. A universal sibling
+  // here invalidates unrelated lists on every insert. Keep specificity.
+  const messageRow = ':where([data-message-id])';
   const prompt = `[data-testid="user-message"]:not(${HOST_SENDER})`;
   const card = `${chat} ${prompt}`;
   const tool = ':is([data-testid="tool-call-badge"], [data-testid="tool-call-group"])';
@@ -203,8 +206,11 @@ ${footer} [data-testid="user-message-timestamp"] {
 /* Keep Paseo's truncation and controls. Only tint its fade once the
    theme provides an opaque background for the last line. */
 ${surface.startsWith("#") ? `${card} [id^="edge-fade-"] stop { stop-color: ${surface}; }` : ""}
+/* Paseo places the toggle last, immediately after its text container.
+   Anchor :has() on their parent so typing elsewhere does not invalidate
+   every [dir="auto"] in the assistant's reply. */
 ${footer} [data-testid="user-message-timestamp"],
-${card} :has([data-message-text="true"]) + button [dir="auto"] {
+${card} :has(> :nth-last-child(2) [data-message-text="true"]) > button:last-child [dir="auto"] {
   color-scheme: light dark;
   color: ${color(colors.muted, accent)} !important;
 }
@@ -229,7 +235,7 @@ ${card}:focus-within [data-testid="user-message-trailing-row"] {
   }
   /* Web prompts keep Paseo's attachment row and controls. Match only
      immediately adjacent activity, leaving consecutive bubbles alone. */
-  ${chat} :has(> [data-testid="turn-footer"]) + * > * > ${prompt} {
+  ${chat} :has(> [data-testid="turn-footer"]) + ${messageRow} > * > ${prompt} {
     margin-top: var(--inline-review-after-turn) !important;
   }
   ${chat} :has(+ * > * > :is([data-testid="turn-summary"], ${tool})) > * > ${prompt} {
@@ -240,7 +246,7 @@ ${card}:focus-within [data-testid="user-message-trailing-row"] {
   ${chat} ${pluginRow}:has(+ * > * > ${tool}) > [data-testid="turn-footer"] {
     margin-bottom: var(--inline-review-after-turn) !important;
   }
-  ${chat} ${pluginRow} + * > :has(> ${tool}) + [data-testid="turn-footer"] {
+  ${chat} ${pluginRow} + ${messageRow} > :has(> ${tool}) + [data-testid="turn-footer"] {
     margin-top: var(--inline-review-tool-footer) !important;
   }
 }

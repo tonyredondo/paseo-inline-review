@@ -21,7 +21,8 @@ import { useCopy } from "./use-copy";
 import { openExternalUrl } from "@getpaseo/plugin/client";
 import { linkRuns, linkTarget } from "./link-targets";
 import { HtmlPreviewButton, isHtmlDocument } from "./html-preview";
-import { compileMarkdown } from "./markdown-compile";
+import { compileMarkdown, type CompiledMarkdown } from "./markdown-compile";
+import { iosWordBreaks, singleLineTokens } from "./markdown-line";
 import { ReadingHeading } from "./reading";
 import type { ReadingRow } from "./reading-sections";
 import { codeHighlightWindow } from "../shared/code-window";
@@ -41,14 +42,6 @@ type MarkdownReviewProps = {
 // The host Markdown component renders read-only text. Review targets need
 // precise block, code-line and table-cell handlers on the parsed source.
 
-// iOS has no CSS-style overflow-wrap: a long identifier that cannot fit a
-// justified line stretches the previous line instead of breaking. Insert
-// zero-width spaces inside long unbroken words (separators and camelCase
-// boundaries) to give the text layout break opportunities. Web does not need
-// this (overflow-wrap: anywhere breaks without polluting copied text) and
-// Android breaks long words natively, so this is iOS-only.
-const ZWSP = "\u200B";
-
 /** Code blocks longer than this collapse behind a "Show more" control. */
 const CODE_COLLAPSE_LINES = 40;
 
@@ -66,16 +59,7 @@ const WEB_NONSELECTABLE_STYLE = Platform.OS === "web"
 const HIGHLIGHT_ALPHA = 0.38;
 
 function breakLongWords(text: string): string {
-  if (Platform.OS !== "ios") return text;
-  return text
-    .split(/(\s+)/)
-    .map((piece) => {
-      if (/\s/.test(piece) || piece.length < 14) return piece;
-      return piece
-        .replace(/([._/\-])(?=[A-Za-z0-9])/g, `$1${ZWSP}`)
-        .replace(/([a-z0-9])(?=[A-Z])/g, `$1${ZWSP}`);
-    })
-    .join("");
+  return Platform.OS === "ios" ? iosWordBreaks(text) : text;
 }
 
 async function openLink(url: string): Promise<void> {
@@ -106,7 +90,7 @@ export function InlineReport({ children, theme, compact, localFileResolver, onLo
   localFileResolver?: LocalFileResolver;
   onLocalFilePress?: (file: LocalFileTarget) => void;
 }) {
-  const styles = useStyles(theme, compact);
+  const styles = markdownStyles(theme, compact);
   const refs = useMemo(() => children.includes("]:") ? extractRefDefs(children) : undefined, [children]);
   const scanner = createBlockScanner();
   return <>{children.split("\n").map((line, index) => {
@@ -118,7 +102,34 @@ export function InlineReport({ children, theme, compact, localFileResolver, onLo
   })}</>;
 }
 
-function InlineRun({
+type InlineProps = {
+  tokens: InlineToken[];
+  label?: boolean;
+  theme: PluginTheme;
+  styles: ReturnType<typeof markdownStyles>;
+  refs?: Map<string, string>;
+  /** Native: each word becomes its own selectable Text (word-level selection). */
+  selectable?: boolean;
+  localFileResolver?: LocalFileResolver;
+  /** Pressed a local file link: (path, lineStart?, lineEnd?). */
+  onLocalFilePress?: (target: LocalFileTarget) => void;
+};
+
+/** A plain review paragraph is already a text press target. It needs no
+ * block containers, separate press responder or comment layout. */
+export function renderReviewLine(props: Omit<InlineProps, "styles">, compact: boolean, press: (event: unknown) => void) {
+  const styles = markdownStyles(props.theme, compact);
+  return <Text style={styles.reviewLine} selectable={props.selectable} onPress={press}
+    {...(Platform.OS === "web" && { tabIndex: 0 })}>
+    {renderInline({ ...props, styles })}
+  </Text>;
+}
+
+function InlineRun(props: InlineProps) {
+  return renderInline(props);
+}
+
+function renderInline({
   tokens,
   theme,
   styles,
@@ -127,18 +138,7 @@ function InlineRun({
   localFileResolver,
   onLocalFilePress,
   label = false,
-}: {
-  tokens: InlineToken[];
-  label?: boolean;
-  theme: PluginTheme;
-  styles: ReturnType<typeof useStyles>;
-  refs?: Map<string, string>;
-  /** Native: each word becomes its own selectable Text (word-level selection). */
-  selectable?: boolean;
-  localFileResolver?: LocalFileResolver;
-  /** Pressed a local file link: (path, lineStart?, lineEnd?). */
-  onLocalFilePress?: (target: LocalFileTarget) => void;
-}): ReactNode {
+}: InlineProps): ReactNode {
   const runs = label ? tokens : linkRuns(tokens, onLocalFilePress && localFileResolver);
   if (!selectable && runs.length === 1 && runs[0].type === "text") return breakLongWords(runs[0].text);
   return (
@@ -370,7 +370,7 @@ export function FileCodeBlock({
   highlightStart?: number;
   highlightEnd?: number;
 }): ReactNode {
-  const styles = useStyles(theme, compact);
+  const styles = markdownStyles(theme, compact);
   if (virtualized) {
     return (
       <VirtualizedFileCodeBlock
@@ -423,7 +423,7 @@ function VirtualizedCodeLine({
   lineIndex: number;
   language: string;
   theme: PluginTheme;
-  styles: ReturnType<typeof useStyles>;
+  styles: ReturnType<typeof markdownStyles>;
   highlighted: boolean;
 }) {
   const tokens = useMemo<CodeToken[]>(() => {
@@ -486,7 +486,7 @@ function VirtualizedCodeLine({
   );
 }
 
-function CopyCode({ code, styles }: { code: string; styles: ReturnType<typeof useStyles> }) {
+function CopyCode({ code, styles }: { code: string; styles: ReturnType<typeof markdownStyles> }) {
   const { copied, copy } = useCopy(code, 2_000);
   const t = useReviewTranslation();
   return (
@@ -516,7 +516,7 @@ function VirtualizedFileCodeBlock({
   code: string;
   language: string;
   theme: PluginTheme;
-  styles: ReturnType<typeof useStyles>;
+  styles: ReturnType<typeof markdownStyles>;
   initialLine?: number;
   highlightStart?: number;
   highlightEnd?: number;
@@ -575,7 +575,7 @@ export function CodeBlockView({
   language: string;
   preview?: ReactNode;
   theme: PluginTheme;
-  styles: ReturnType<typeof useStyles>;
+  styles: ReturnType<typeof markdownStyles>;
   /** Opens the inline review editor for the code block's paragraph. */
   onComment?: () => void;
   /** One source line, selected by modifier-click or double tap. */
@@ -890,7 +890,7 @@ function Cell({
 }: {
   cell: { spans: InlineToken[]; align: string };
   theme: PluginTheme;
-  styles: ReturnType<typeof useStyles>;
+  styles: ReturnType<typeof markdownStyles>;
   flex: number;
   localFileResolver?: LocalFileResolver;
   onLocalFilePress?: (target: LocalFileTarget) => void;
@@ -928,7 +928,7 @@ function Cell({
 // their theme instead of allocating the full palette in each recycled row.
 type MarkdownStyles = ReturnType<typeof createMarkdownStyles>;
 let palettes: WeakMap<PluginTheme, MarkdownStyles[]> | undefined;
-function useStyles(theme: PluginTheme, compact: boolean) {
+function markdownStyles(theme: PluginTheme, compact: boolean) {
   palettes ??= new WeakMap();
   let sizes = palettes.get(theme);
   if (!sizes) palettes.set(theme, sizes = []);
@@ -940,6 +940,7 @@ function createMarkdownStyles(theme: PluginTheme, compact: boolean) {
   const codeFontSize = theme.fontSize?.code ?? (Platform.OS === "ios" ? (compact ? 11 : 12) : compact ? 12 : 13);
   const lineHeight = Math.round(content * 1.48);
   const codeLineHeight = Math.max(18, Math.round(codeFontSize * 1.4));
+  const paragraph = { color: theme.colors.foreground, fontSize: content, lineHeight, overflowWrap: "anywhere" } as const;
   return {
     accentText: readableInk(theme.colors.accent, theme.colors.surface2),
     codeFontSize,
@@ -951,12 +952,9 @@ function createMarkdownStyles(theme: PluginTheme, compact: boolean) {
     // Normal left alignment (user preference over justified text).
     // overflow-wrap still lets very long identifiers break instead of
     // overflowing narrow lines (web; iOS gets ZWSP breaks, Android native).
-    paragraph: {
-      color: theme.colors.foreground,
-      fontSize: content,
-      lineHeight,
-      overflowWrap: "anywhere",
-    } as const,
+    paragraph,
+    reviewLine: { ...paragraph, marginTop: 2,
+      ...(Platform.OS === "web" && { cursor: "text", userSelect: "text" } as object) } as const,
     codeBlock: {
       backgroundColor: "#000000",
       borderColor: theme.colors.border,
@@ -983,6 +981,7 @@ function createMarkdownStyles(theme: PluginTheme, compact: boolean) {
     quote: { borderLeftColor: theme.colors.border, borderLeftWidth: 3, paddingLeft: 10 } as const,
     quoteText: { color: theme.colors.foregroundMuted, fontSize: content - 1, fontStyle: "italic" } as const,
     listRow: { flexDirection: "row", gap: 6 } as const,
+    listText: { ...paragraph, flex: 1 } as const,
     marker: { color: theme.colors.foregroundMuted, fontSize: content, lineHeight } as const,
     taskDone: { color: theme.colors.statusSuccess, fontSize: content, lineHeight } as const,
     table: {
@@ -1018,6 +1017,7 @@ export function MarkdownText({
   localFileResolver,
   onLocalFilePress,
   cacheKey,
+  compiled: suppliedDocument,
   onTargetPress,
   targetExtras,
   blockPath = [],
@@ -1057,6 +1057,7 @@ export function MarkdownText({
   onLocalFilePress?: (target: LocalFileTarget) => void;
   /** Stable only for complete history; streaming text is never globally cached. */
   cacheKey?: string;
+  compiled?: CompiledMarkdown;
   onTargetPress?: MarkdownReviewProps["onTargetPress"];
   targetExtras?: MarkdownReviewProps["targetExtras"];
   blockPath?: number[];
@@ -1066,13 +1067,13 @@ export function MarkdownText({
 }) {
   const t = useReviewTranslation();
   const refs = useMemo(() => suppliedRefs ?? extractRefDefs(text), [suppliedRefs, text]);
-  const compiled = useMemo(() => compileMarkdown(text, refs, cacheKey), [text, refs, cacheKey]);
+  const compiled = useMemo(() => suppliedDocument ?? compileMarkdown(text, refs, cacheKey), [suppliedDocument, text, refs, cacheKey]);
   const blocks = compiled.blocks;
   const codeBlockIndexes = useMemo(() => {
     let nextCodeBlock = 0;
     return blocks.map((block) => block.kind === "code" ? nextCodeBlock++ : -1);
   }, [blocks]);
-  const styles = useStyles(theme, compact);
+  const styles = markdownStyles(theme, compact);
 
   function renderTextLines(lines: string[], style: object): ReactNode {
     return lines.map((line, index) => (
@@ -1092,10 +1093,12 @@ export function MarkdownText({
 
   // A single text line needs neither inter-block nor inter-line spacing.
   // Keep the normal inline renderer for links, selection and comment gestures.
-  const only = blocks.length === 1 ? blocks[0] : undefined;
-  if (only?.kind === "p" && !reading?.[0] && only.lines.length === 1 &&
-      !/^\s*\d+[.)]\s/.test(only.lines[0]) && !compiled.inline(only.lines[0]).some(token => token.type === "image")) {
-    return <>{renderTextLines(only.lines, styles.paragraph)}</>;
+  const line = !reading?.[0] && singleLineTokens(compiled);
+  if (line) {
+    return <MarkdownSpan style={styles.paragraph} selectable={selectable} onPress={onChunkPress}>
+      <InlineRun tokens={line} theme={theme} styles={styles} refs={refs} selectable={selectable}
+        localFileResolver={localFileResolver} onLocalFilePress={onLocalFilePress} />
+    </MarkdownSpan>;
   }
   let nextItem = 0;
   return (
@@ -1197,6 +1200,22 @@ export function MarkdownText({
               <View key={index} style={{ gap: 6, marginTop: 10 }}>
                 {block.items.map((item, position) => {
                   const itemIndex = offset + position;
+                  const text = (
+                    <MarkdownSpan
+                      style={listItemExtras ? styles.paragraph : styles.listText}
+                      selectable={selectable}
+                      onPress={onListItemPress ? event => onListItemPress(itemIndex, listItemText(item.spans), event) : undefined}
+                    >
+                      <InlineRun
+                        tokens={item.spans}
+                        theme={theme}
+                        styles={styles}
+                        selectable={selectable}
+                        localFileResolver={localFileResolver}
+                        onLocalFilePress={onLocalFilePress}
+                      />
+                    </MarkdownSpan>
+                  );
                   return (
                     <View key={position} style={[styles.listRow, { paddingLeft: 14 * item.level }]}>
                       {"marker" in item ? (
@@ -1206,23 +1225,10 @@ export function MarkdownText({
                       ) : (
                         <Text style={styles.marker}>•</Text>
                       )}
-                      <View style={{ flex: 1, gap: 4 }}>
-                        <MarkdownSpan
-                          style={styles.paragraph}
-                          selectable={selectable}
-                          onPress={onListItemPress ? event => onListItemPress(itemIndex, listItemText(item.spans), event) : undefined}
-                        >
-                          <InlineRun
-                            tokens={item.spans}
-                            theme={theme}
-                            styles={styles}
-                            selectable={selectable}
-                            localFileResolver={localFileResolver}
-                            onLocalFilePress={onLocalFilePress}
-                          />
-                        </MarkdownSpan>
-                        {listItemExtras?.(itemIndex)}
-                      </View>
+                      {listItemExtras ? <View style={{ flex: 1, gap: 4 }}>
+                        {text}
+                        {listItemExtras(itemIndex)}
+                      </View> : text}
                     </View>
                   );
                 })}

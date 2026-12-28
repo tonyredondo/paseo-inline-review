@@ -10,6 +10,26 @@ import {
 type Listener = () => void;
 type CommentKey = Pick<ReviewComment, "agentId" | "id">;
 
+/** Owned by one editor, including across reader cell remounts. Only its
+ * input and actions subscribe. Keystrokes never invalidate a whole reply. */
+export function createCommentDraft(initial: string) {
+  let value = initial;
+  const subscribers = new Set<Listener>();
+  return {
+    read: () => value,
+    hasText: () => !!value.trim(),
+    write(next: string) {
+      if (value === next) return;
+      value = next;
+      for (const listener of subscribers) listener();
+    },
+    subscribe(listener: Listener) {
+      subscribers.add(listener);
+      return () => { subscribers.delete(listener); };
+    },
+  };
+}
+
 type AgentComments = {
   comments: ReviewComment[];
   pending: number;

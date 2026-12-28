@@ -60,7 +60,7 @@ const bundle = await build({
     export { SendPill } from "./client/pills";
     export { registerReviewSync } from "./client/review-sync";
     export { getCommentsForAgent, hydrate } from "./client/review-store";
-    export { UserMessageCard, SentReviewCard, FinalCardControls, registerTimeline } from "./client/timeline";
+    export { UserMessageCard, SentReviewCard, FinalCardControls, DraftFields, registerTimeline } from "./client/timeline";
     export { publishTimelineUsers } from "./client/timeline-users";
     export { disposeTurnIndexes, retainTurnIndex } from "./client/turn-final-store";
     export { revealExpandedHeader } from "./client/web";
@@ -72,7 +72,9 @@ const bundle = await build({
       contents: readFileSync(args.path, "utf8").replace("function SendPill(", "export function SendPill("), loader: "tsx",
     }));
     builder.onLoad({ filter: /client\/timeline\.tsx$/ }, args => ({
-      contents: readFileSync(args.path, "utf8").replace("function UserMessageCard(", "export function UserMessageCard("), loader: "tsx",
+      contents: readFileSync(args.path, "utf8")
+        .replace("function UserMessageCard(", "export function UserMessageCard(")
+        .replace("function DraftFields(", "export function DraftFields("), loader: "tsx",
     }));
     builder.onResolve({ filter: /^(react|react-native|@getpaseo\/plugin)(\/.*)?$/ }, args => ({ path: args.path, namespace: "host" }));
     builder.onLoad({ filter: /.*/, namespace: "host" }, args => ({ contents: hostModules[args.path], loader: "js" }));
@@ -81,6 +83,7 @@ const bundle = await build({
 type Card = (props: Record<string, unknown>) => Element;
 const module = { exports: {} as {
   AgentMessageCard: Card;
+  DraftFields: Card;
   FinalCardControls: Card;
   ReviewPanel: Card;
   ResumePanel: Card;
@@ -107,6 +110,9 @@ function descendants(tree: unknown): Element[] {
   if (!tree || typeof tree !== "object") return [];
   if (Array.isArray(tree)) return tree.flatMap(descendants);
   const node = tree as Element;
+  if (node.type === module.exports.DraftFields) {
+    return [node, ...descendants(new HookScope().renderCard(module.exports.DraftFields, node.props))];
+  }
   return [node, ...descendants(node.props.children)];
 }
 class HookScope {
@@ -445,6 +451,7 @@ test("reader slices preserve chat anchors, draft text, Markdown references and o
   assert.equal(input(cells[cellIndex]), undefined);
   tap(210);
   (input(cells[cellIndex])!.onChangeText as (text: string) => void)("Fix this link");
+  assert.equal(rows[cellIndex].changed, false, "typing should update the fields without invalidating the reply");
   assert.equal(input(cells[cellIndex])!.value, "Fix this link");
   rows[cellIndex].dispose();
   const jumps: number[] = [];
@@ -498,6 +505,11 @@ test("reader slices preserve chat anchors, draft text, Markdown references and o
   assert.equal(saved()[0].paragraphIndex, index);
   assert.equal(saved()[0].paragraphText, paragraphs[index]);
   assert.equal(saved()[0].status, "pending");
+  const annotations = (cell: () => Element[]) => cell().find(n => n.props.index === index)!.props.comments as unknown[];
+  const displayed = annotations(remount);
+  assert.equal(displayed.length, 1, "saving must replace the empty snapshot for the whole reply");
+  assert.equal(annotations(mount(data[cellIndex])), displayed,
+    "returning to a reader slice should reuse the resolved anchors for that document");
   assert.equal(list().renderItem, renderItem);
   const reload = async () => {
     (refresh.props.onPress as () => void)();
@@ -796,11 +808,15 @@ function draftFixture(compact = false) {
       const chunk = nodes()[index];
       const child = chunks.get(index) ?? new HookScope();
       chunks.set(index, child);
-      const row = child.run(() => (chunk.type as Card)(chunk.props));
+      const row = child.renderCard(chunk.type as Card, chunk.props);
       const elements = descendants(row);
-      const md = elements.find(node => node.props.onTargetPress)!.props;
-      // Wide web paragraphs delegate to the selectable wrapper.
-      return { ...md, onChunkPress: md.onChunkPress ?? elements.find(node => node.type === "Pressable")?.props.onPress } as {
+      const md = elements.find(node => node.props.onTargetPress)?.props;
+      // Simple lines own the text press, blocks delegate to MarkdownText
+      // or the outer selectable press target on wide web layouts.
+      if (!md) assert.equal(row.type, "Text");
+      const onChunkPress = md ? md.onChunkPress ?? elements.find(node => node.type === "Pressable")?.props.onPress : row.props.onPress;
+      assert.equal(typeof onChunkPress, "function");
+      return { ...md, onChunkPress } as {
         onChunkPress(event: unknown): void;
         onListItemPress(index: number, text: string, event: unknown): void;
         onTargetPress(target: object, event: unknown, explicit?: boolean): void;
@@ -1209,6 +1225,25 @@ test("double taps cannot jump to replacement text or skip an intervening target"
     f.markdown().onListItemPress(0, "Second", press(1500));
     assert.equal(f.input(), undefined);
   } finally { f.dispose(); }
+});
+
+test("the web input owns its keystrokes and restores the exact draft when its anchor moves", () => {
+  const platform = bridge.platform.OS;
+  bridge.platform.OS = "web";
+  const { start, mount, input, update, dispose } = draftFixture(true);
+  try {
+    start(1);
+    const current = mount(1);
+    assert.equal(current().value, undefined);
+    assert.equal(current().defaultValue, "");
+    (current().onChangeText as (text: string) => void)("Revisar el envío 📨\nOtra línea");
+    assert.equal(current().defaultValue, "");
+    update("Second");
+    assert.equal(mount(0)().defaultValue, "Revisar el envío 📨\nOtra línea");
+    (input()!.cancel as () => void)();
+    start(0);
+    assert.equal(mount(0)().defaultValue, "");
+  } finally { dispose(); bridge.platform.OS = platform; }
 });
 
 test("the selected range moves with its draft once and resets for the next comment", () => {

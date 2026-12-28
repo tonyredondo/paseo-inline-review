@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   addComment,
+  createCommentDraft,
   clearAgent,
   editConflict,
   finishStreamingComments,
@@ -24,6 +25,29 @@ import {
   subscribeCommentsForSource,
   updateComment,
 } from "../client/review-store.ts";
+
+test("typing updates only the open draft and recycling its input keeps the latest value", () => {
+  const first = createCommentDraft("old");
+  const second = createCommentDraft("");
+  assert.equal(first.hasText(), true);
+  assert.equal(second.hasText(), false);
+  second.write(" \n\t ");
+  assert.equal(second.hasText(), false);
+  const changes: string[] = [];
+  const unmount = first.subscribe(() => changes.push(first.read()));
+  second.write("separate");
+  first.write("new");
+  first.write("new");
+  unmount();
+  first.write("new text");
+  assert.deepEqual(changes, ["new"]);
+  assert.equal(first.read(), "new text");
+  assert.equal(second.read(), "separate");
+  const close = first.subscribe(() => changes.push(first.read()));
+  first.write("");
+  close();
+  assert.deepEqual(changes, ["new", ""]);
+});
 
 test("immediate saves are serialized and preserve the latest status", async () => {
   const agentId = `save-order-${Date.now()}`;

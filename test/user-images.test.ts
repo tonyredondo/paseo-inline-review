@@ -5,7 +5,7 @@ import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createUserImageService } from "../server/user-images.ts";
-import { createUserImageLoader } from "../client/user-image-store.ts";
+import { createUserImageLoader, disposeUserImages, retainUserImages } from "../client/user-image-store.ts";
 import { userImageLookupsRpc } from "../shared/review.ts";
 
 const sessionId = "01a0f6b5-3b31-7703-a23f-71a383ef9cc9";
@@ -77,6 +77,55 @@ test("short messages, missing Web Crypto and older daemons use the original atta
   assert.equal(attempts, 1);
   await assert.rejects(createUserImageLoader(legacy, async () => { throw new Error("offline"); })(request), /offline/);
   assert.equal(seen.length, 3);
+});
+
+test("attachment retries stay batched across timer turns and drop ready and unmounted rows", async t => {
+  const timers = new Map<symbol, { run(): void; delay: number }>();
+  t.mock.method(globalThis, "setTimeout", (run: () => void, delay: number) => {
+    const key = Symbol();
+    timers.set(key, { run, delay });
+    return key;
+  });
+  t.mock.method(globalThis, "clearTimeout", (key: symbol) => timers.delete(key));
+  t.after(disposeUserImages);
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const calls: string[][] = [], paths: string[] = [];
+  const load = createUserImageLoader(async row => {
+    calls.push([row.text]);
+    return { status: "pending", images: [] };
+  }, async ({ messages }) => {
+    calls.push(messages.map(row => row.messageId!));
+    return messages.map(({ messageId }) => messageId === "now" || calls.length === 4
+      ? { status: "ready" as const, images: [{ path: messageId!, alt: "Image" }] }
+      : { status: messageId === "late" ? "pending" as const : "error" as const, images: [] });
+  });
+  const rows = ["now", "late", "offline", "leave"];
+  const retain = (agentId: string, messageId: string) => retainUserImages("host",
+    { agentId, messageId, text: messageId, timestamp: time }, load,
+    result => { if (result.images.length) paths.push(result.images[0].path); });
+  const releases = rows.map(id => retain("agent", id));
+  await flush();
+  releases[3]();
+  for (const delay of [250, 800, 2_000]) {
+    // Real timers drain microtasks between callbacks. A synchronous fake
+    // clock would accidentally batch separate requests in the old path.
+    const pending = [...timers];
+    assert.ok(pending.length);
+    for (const [key, timer] of pending) {
+      assert.equal(timer.delay, delay);
+      timers.delete(key);
+      timer.run();
+      await flush();
+    }
+  }
+  assert.deepEqual(calls, [rows, ...Array(3).fill(["late", "offline"])]);
+  assert.deepEqual(paths, ["now", "late", "offline"]);
+  assert.equal(timers.size, 0);
+  const stop = retain("other", "retry");
+  await flush();
+  assert.equal(timers.size, 1);
+  stop();
+  assert.equal(timers.size, 0);
 });
 
 test("simultaneous attachment requests share one bounded batch per installation and agent, in row order", async () => {

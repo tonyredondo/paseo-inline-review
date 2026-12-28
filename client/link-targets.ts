@@ -99,6 +99,16 @@ function fileList(text: string, resolveFile?: LocalFileResolver): Run[] | null {
 
 const quoted = /"[^"\n]+"|'[^'\n]+'|«[^«»\n]+»|“[^“”\n]+”|‘[^‘’\n]+’|<[^<>\n]+>/g;
 
+// Most text ends in sentence punctuation. Avoid scanning every word or
+// allocating a new text run when there is no plausible link. A colon can
+// still introduce a port or source location next to a reference.
+function mayContainLink(text: string) {
+  if (text.includes("/") || text.includes("\\") || text.includes("@")) return true;
+  if (text.includes(":")) return text.includes(".") || /localhost:|\[::1\]:|Makefile|Dockerfile|README|LICENSE/i.test(text);
+  return text.includes("Makefile") || text.includes("Dockerfile") || text.includes("README") || text.includes("LICENSE") ||
+    (text.includes(".") && /\.\S/.test(text));
+}
+
 function appendProse(runs: Run[], source: string, resolveFile?: LocalFileResolver) {
   let offset = 0;
   function append(until: number) {
@@ -107,17 +117,15 @@ function appendProse(runs: Run[], source: string, resolveFile?: LocalFileResolve
   function words(until: number) {
     const from = offset;
     const segment = source.slice(from, until);
-    // candidate strips a final period or colon. Skip plain sentences and
-    // words before trimming punctuation or allocating a candidate object.
-    const hint = /[/\\@]|[.:]\S|Makefile|Dockerfile|README|LICENSE/;
-    if (!hint.test(segment)) return;
-    const word = /\S+/g;
+    // Match whole candidate words in one pass. Anchor at a boundary so
+    // a long unbroken identifier cannot retry every suffix. A trailing
+    // period or colon is only sentence punctuation.
+    const word = /(?:^|\s)(\S*(?:[/\\@]|[.:]\S|Makefile|Dockerfile|README|LICENSE)\S*)/g;
     for (let match; (match = word.exec(segment));) {
-      if (!hint.test(match[0])) continue;
-      const { start, text } = candidate(match[0]);
+      const { start, text } = candidate(match[1]);
       const destination = automatic(text, resolveFile);
       if (!destination) continue;
-      const at = from + match.index + start;
+      const at = from + word.lastIndex - match[1].length + start;
       append(at);
       const list = typeof destination !== "string" && text.includes(",") && !text.includes("(")
         ? fileList(text, resolveFile) : null;
@@ -166,7 +174,7 @@ export function linkRuns(tokens: InlineToken[], resolveFile?: LocalFileResolver)
         i++;
         next = tokens[i + 1];
       }
-      if (/[./\\@]|localhost:|\[::1\]:|Makefile|Dockerfile|README|LICENSE/i.test(text)) appendProse(runs, text, resolveFile);
+      if (mayContainLink(text)) appendProse(runs, text, resolveFile);
       else runs.push(text === token.text ? token : { type: "text", text });
     } else runs.push(token);
   }

@@ -2,11 +2,36 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { clearMarkdownCache, compileMarkdown, markdownCacheDiagnostics } from "../client/markdown-compile.ts";
+import { iosWordBreaks, singleLineTokens } from "../client/markdown-line.ts";
 import { createStableReferenceDefinitions } from "../client/markdown-stream.ts";
 import { buildReadingPlan } from "../client/reading-sections.ts";
 import { linkRuns } from "../client/link-targets.ts";
 import { codeHighlightWindow } from "../shared/code-window.ts";
 import { extractRefDefs, parseBlocks, parseInline } from "../shared/markdown-parse.ts";
+
+test("single review lines reuse parsed spans and leave block targets and image previews intact", () => {
+  const refs = new Map([["doc", "./manual.md"], ["photo", "one.png"]]);
+  const source = "**Update** [instructions][doc]";
+  const doc = compileMarkdown(source, refs);
+  const tokens = singleLineTokens(doc);
+  assert.equal(tokens, doc.inline(source));
+  assert.deepEqual(tokens?.map(token => token.type), ["bold", "text", "link"]);
+  for (const text of [
+    "# Title", "- one", "3) ordered", "one\ntwo", "one\n\ntwo", "> quote", "~~~\ncode\n~~~",
+    "before ![view][photo] after", "[![one](one.png)](docs/one.md)", "![view](two.png)",
+    "[photo]: one.png", "one | two\n--- | ---\nx | y",
+  ]) assert.equal(singleLineTokens(compileMarkdown(text, refs)), undefined, text);
+});
+
+test("iOS wrapping preserves whitespace and only breaks long identifiers", () => {
+  const short = "shortName.abc";
+  const long = "shortName.abcd";
+  assert.equal(iosWordBreaks(`\t${short}  ${long}\r\n${short}`), `\t${short}  short\u200bName.\u200babcd\r\n${short}`);
+  assert.equal(iosWordBreaks("El informe está listo.\u00a0¡Gracias!"), "El informe está listo.\u00a0¡Gracias!");
+  assert.equal(iosWordBreaks("src/ui-old_name9ABC.ts"), "src/\u200bui-\u200bold_\u200bname9\u200bABC.\u200bts");
+  assert.equal(iosWordBreaks("informes/último..txt."), "informes/último..\u200btxt.");
+  assert.equal(iosWordBreaks("∕helloThere\u00a0abc_Demo\n\n"), "∕helloThere\u00a0abc_Demo\n\n");
+});
 
 test("a list consumes each marker once, including continued task items", t => {
   const first = "- [x] before";
@@ -39,6 +64,45 @@ test("ordinary links, images and mail can alternate inside nested formatting", (
   assert.deepEqual(parseInline(link), [manual]);
 });
 
+test("leading emphasis can skip a block scan without swallowing lists, rules or underlined headings", () => {
+  for (const text of ["**Report**. Read more.", "*Italic*", "_one_", "__heading__"]) {
+    assert.deepEqual(parseBlocks(text), [{ kind: "p", lines: [text] }]);
+    assert.equal(parseBlocks(text + "\n===")[0].kind, "heading");
+  }
+  assert.equal(parseBlocks("* **Item**")[0].kind, "bullet");
+  for (const marker of ["* * *", "****", "___"]) assert.equal(parseBlocks(marker)[0].kind, "hr");
+});
+
+test("long runs of prose do not hide the next inline marker or change nested parsing", () => {
+  const prose = "El informe está listo. ".repeat(12);
+  const refs = new Map([["docs", "guía.pdf"]]);
+  for (const token of [
+    "`code`", "**strong**", "*italic*", "_word_", "~~deleted~~", "<br>", "[doc][docs]", "[x](file.md)",
+    "[^note]", "WWW.example.org", "HTTP://example.org", "https://example.org", "mailto:review",
+    "paseo://settings", "![photo](one.png)", "a@example.org", "**[title](doc.pdf)**",
+  ]) {
+    const head = parseInline("**First**", refs);
+    assert.deepEqual(parseInline("**First**" + prose + token, refs),
+      [...head, { type: "text", text: prose }, ...parseInline(token, refs)], token);
+  }
+  assert.deepEqual(parseInline(prose + ":rocket:"), [{ type: "text", text: prose + "🚀" }]);
+});
+
+test("plain sentences skip word splitting while bare files, local links and source locations still resolve", () => {
+  const prose = "El informe está listo. Puedes abrir el documento.";
+  const tokens = parseInline(prose);
+  const runs = linkRuns(tokens);
+  assert.equal(runs[0], tokens[0]);
+  const files: string[] = [];
+  linkRuns(parseInline("Abre README, Makefile, LICENSE y Dockerfile. Luego docs/README.md:4."), path => {
+    files.push(path);
+    return { path };
+  });
+  assert.deepEqual(files, ["README", "Makefile", "LICENSE", "Dockerfile", "docs/README.md:4"]);
+  const urls = linkRuns(parseInline("localhost:9000 y [::1]:8000"));
+  assert.deepEqual(urls.flatMap(run => run.type === "link" ? [run.text] : []), ["localhost:9000", "[::1]:8000"]);
+});
+
 test("punctuation next to a reference still gives each resolver the same file candidates", () => {
   const tokens = parseInline("a:b2.[tag]: a.md", new Map([["tag", "docs:a.md"]]));
   for (const root of ["/one", "/two"]) {
@@ -52,6 +116,14 @@ test("punctuation next to a reference still gives each resolver the same file ca
   }
 });
 
+test("word scanning keeps spacing and punctuation around adjacent files, quotes and domains", () => {
+  const prose = "🚀\u00a0(README),\tcode.ts:3\n«docs/a b.md»   example.org. " + "x".repeat(90_000) + " LICENSE";
+  const runs = linkRuns([{ type: "text", text: prose }], path => ({ path }));
+  assert.deepEqual(runs.flatMap(run => run.type === "link" ? [run.text] : []),
+    ["README", "code.ts:3", "docs/a b.md", "example.org", "LICENSE"]);
+  assert.equal(runs.map(run => "text" in run ? run.text : "").join(""), prose);
+});
+
 test("a compiled document tokenizes an identical paragraph line once", () => {
   clearMarkdownCache();
   const document = compileMarkdown("same **line**\n\nsame **line**");
@@ -61,6 +133,18 @@ test("a compiled document tokenizes an identical paragraph line once", () => {
   assert.equal(second, first);
   assert.equal(document.inline("another *line*"), secondLine);
   assert.notEqual(first, secondLine);
+});
+
+test("a cold completed paragraph uses an exact cache key without walking every character in JS", t => {
+  clearMarkdownCache();
+  const text = "Texto de la revisión. ".repeat(1024);
+  const read = t.mock.method(String.prototype, "charCodeAt");
+  const row = compileMarkdown(text, undefined, "a:b");
+  read.mock.restore();
+  assert.ok(read.mock.callCount() < text.length, "walked the whole paragraph to compute a cache key");
+  assert.notEqual(compileMarkdown("b:" + text, undefined, "a"), row);
+  assert.notEqual(compileMarkdown(text.slice(0, -1) + "!", undefined, "a:b"), row);
+  assert.equal(compileMarkdown(text, undefined, "a:b"), row);
 });
 
 test("remounting the same completed rows skips rescanning their source", t => {
@@ -92,6 +176,26 @@ test("a fast remount updates recency without retaining evicted or cleared docume
   assert.notEqual(compileMarkdown(text, undefined, "second"), second);
   clearMarkdownCache();
   assert.notEqual(compileMarkdown(text, undefined, "first"), first);
+  clearMarkdownCache();
+});
+
+test("edits to a single file share the same LRU budget and evict just the oldest version", () => {
+  clearMarkdownCache();
+  const file = (version: string) => compileMarkdown(version.repeat(640_000), undefined, "guide.md");
+  const a = file("a"), b = file("b"), c = file("c");
+  assert.equal(file("a"), a);
+  file("d");
+  assert.equal(markdownCacheDiagnostics().entries, 3);
+  assert.equal(file("c"), c);
+  assert.notEqual(file("b"), b);
+  // Only b fits next to the other document. Revisiting an evicted
+  // revision must not replace the surviving version or its inline tokens.
+  const current = file("b");
+  compileMarkdown("z".repeat(1_200_000), undefined, "other.md");
+  assert.equal(markdownCacheDiagnostics().entries, 2);
+  assert.equal(file("b"), current);
+  assert.notEqual(file("a"), a);
+  assert.equal(file("b"), current);
   clearMarkdownCache();
 });
 

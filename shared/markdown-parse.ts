@@ -164,10 +164,12 @@ function isTaskItem(text: string): { task: boolean; checked: boolean; rest: stri
   return { task: false, checked: false, rest: text };
 }
 
+// A letter or emphasis followed by text cannot open a list or a rule.
+// Only skip block parsing when there is no possible table or Setext line.
+const proseStart = /^(?:[A-Za-z]|[*_]+[^\s*_])/;
+
 export function parseBlocks(text: string, refs?: Map<string, string>): Block[] {
-  // A single line starting with a letter cannot open a block or have
-  // a table separator or Setext underline on the next line.
-  if (/^[A-Za-z]/.test(text) && !text.includes("\n")) return [{ kind: "p", lines: [text] }];
+  if (proseStart.test(text) && !text.includes("\n")) return [{ kind: "p", lines: [text] }];
   const blocks: Block[] = [];
   const lines = text.includes("\r") ? text.split(/\r?\n/) : text.split("\n");
   let index = 0;
@@ -175,7 +177,7 @@ export function parseBlocks(text: string, refs?: Map<string, string>): Block[] {
   while (index < lines.length) {
     const line = lines[index];
     // The same single-line shortcut applies between blank separators.
-    if (!lines[index + 1] && /^[A-Za-z]/.test(line)) {
+    if (!lines[index + 1] && proseStart.test(line)) {
       blocks.push({ kind: "p", lines: [line] });
       index++;
       continue;
@@ -449,6 +451,9 @@ function inlineGrammar(images: boolean, email = false): RegExp {
 let inlineSimple: RegExp | undefined;
 let inlinePattern: RegExp | undefined;
 let inlineWithEmail: RegExp | undefined;
+// Possible starts in the image-free, mail-free grammar. On long spans we
+// can skip the prose between tokens before trying the expensive alternatives.
+const inlineStart = /[`*_~<\[]|https?:\/\/|mailto:|paseo:\/\/|www\./gi;
 
 /**
  * Consumes wrapped and indented continuation lines of a list item:
@@ -626,6 +631,12 @@ function parseMasked(masked: string, restore: (value: string) => string, refs?: 
   const simple = pattern === inlineSimple;
   let cursor = 0;
   for (;;) {
+    if (simple && masked.length - cursor >= 40) {
+      inlineStart.lastIndex = cursor;
+      const start = inlineStart.exec(masked);
+      if (!start) break;
+      cursor = start.index;
+    }
     pattern.lastIndex = cursor;
     const match = pattern.exec(masked);
     if (!match) break;

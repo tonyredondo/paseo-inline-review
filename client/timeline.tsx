@@ -64,6 +64,7 @@ import {
 } from "../shared/review";
 import {
   addComment,
+  createCommentDraft,
   finishStreamingComments,
   getCommentsForAgent,
   getCommentsForSource,
@@ -74,10 +75,11 @@ import {
   editConflict,
   saveCommentEdit,
 } from "./review-store";
-import { completedSourceKey } from "./markdown-compile";
+import { compileMarkdown, completedSourceKey, type CompiledMarkdown } from "./markdown-compile";
+import { singleLineTokens } from "./markdown-line";
 import { buildReadingPlan, type ReadingRow } from "./reading-sections";
 import { useReading, type CommentLayouts } from "./reading";
-import { MarkdownText } from "./markdown";
+import { MarkdownText, renderReviewLine } from "./markdown";
 import { HtmlPreviewButton, isHtmlDocument } from "./html-preview";
 import { retainUserImages } from "./user-image-store";
 import { subscribeTimelineUsers, timelineUser } from "./timeline-users";
@@ -110,6 +112,12 @@ type EditorRequest = EditingTarget & { draft: string; trigger?: EditorButton };
 
 type CodeLineComment = ReviewComment & { codeAnchor: CodeLineAnchor };
 const NO_COMMENTS: ReviewComment[] = [];
+type CommentGroups = {
+  byParagraph: Map<number, ReviewComment[]>;
+  responseComments: ReviewComment[];
+  unattachedComments: ReviewComment[];
+};
+const NO_GROUPS: CommentGroups = { byParagraph: new Map(), responseComments: NO_COMMENTS, unattachedComments: NO_COMMENTS };
 
 function useMessageComments(agentId: string, data: ReviewItemData, sourceKey: string, gallery?: TimelineGallery) {
   const owner = gallery?.owner.id === data.messageId;
@@ -255,30 +263,7 @@ function CommentCard({
   );
 }
 
-const ReviewParagraph = memo(function ReviewParagraph({
-  paragraph,
-  reading,
-  onToggleSection,
-  commentLayouts,
-  gallery,
-  index,
-  messageId,
-  phase,
-  sourceKey,
-  theme,
-  compact,
-  platform,
-  refs,
-  workspaceRoot,
-  comments,
-  editing,
-  editorNode,
-  onBlocked,
-  onRemove,
-  onSetEditing,
-  onCommentPress,
-  onLocalFilePress,
-}: {
+type ParagraphProps = {
   paragraph: string;
   reading?: ReadingRow;
   onToggleSection?: (id: number) => void;
@@ -301,7 +286,50 @@ const ReviewParagraph = memo(function ReviewParagraph({
   onSetEditing(next: EditorRequest): void;
   onCommentPress(anchor: CommentAnchor, event?: unknown, explicit?: boolean): void;
   onLocalFilePress(target: LocalFileTarget): void;
-}) {
+};
+
+const ReviewParagraph = memo(function ReviewParagraph(props: ParagraphProps) {
+  const { paragraph, reading, gallery, index, messageId, phase, sourceKey, theme, compact, platform, refs, workspaceRoot } = props;
+  const hidden = reading?.every(block => block === "hidden");
+  const skip = hidden || (gallery && gallery.owner.id !== messageId);
+  const key = phase === "complete" ? `${messageId ?? sourceKey}:${index}` : undefined;
+  const compiled = useMemo(() => skip ? undefined : compileMarkdown(paragraph, refs, key), [skip, paragraph, refs, key]);
+  if (hidden) return null;
+  if (compiled && !reading?.[0] && !props.editing && !props.comments.length) {
+    const tokens = singleLineTokens(compiled);
+    if (tokens) return renderReviewLine({
+      tokens, theme, refs, selectable: platform === "web" ? undefined : platform !== "ios",
+      localFileResolver: (url, options) => classifyLocalFileLink(url, { workspaceRoot, ...options }),
+      onLocalFilePress: props.onLocalFilePress,
+    }, compact, (event?: unknown) => props.onCommentPress({ paragraphIndex: index, paragraphText: paragraph }, event));
+  }
+  return <ParagraphWithBlocks {...props} compiled={compiled} />;
+});
+
+function ParagraphWithBlocks({
+  compiled,
+  paragraph,
+  reading,
+  onToggleSection,
+  commentLayouts,
+  gallery,
+  index,
+  messageId,
+  phase,
+  theme,
+  compact,
+  platform,
+  refs,
+  workspaceRoot,
+  comments,
+  editing,
+  editorNode,
+  onBlocked,
+  onRemove,
+  onSetEditing,
+  onCommentPress,
+  onLocalFilePress,
+}: ParagraphProps & { compiled?: CompiledMarkdown }) {
   const t = useReviewTranslation();
   // The message renderer has already resolved and grouped all anchors.
   const anchored = comments.length ? comments.filter(comment => comment.itemIndex == null && !comment.codeAnchor && !comment.target) : NO_COMMENTS;
@@ -321,7 +349,6 @@ const ReviewParagraph = memo(function ReviewParagraph({
   const resolvedTargets = useMemo(() => comments.flatMap(comment =>
     comment.target ? [{ comment, target: comment.target }] : [],
   ), [comments]);
-  if (reading?.every(block => block === "hidden")) return null;
   const activeTarget = editing?.target;
   const targetExtras = (path: number[]): ReactNode => (
     <>
@@ -417,7 +444,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
       streaming={phase !== "complete"}
       reading={reading}
       onToggleSection={onToggleSection}
-      cacheKey={phase === "complete" ? `${messageId ?? sourceKey}:${index}` : undefined}
+      compiled={compiled}
       theme={theme}
       compact={compact}
       refs={refs}
@@ -474,7 +501,7 @@ const ReviewParagraph = memo(function ReviewParagraph({
       ))}
     </View>
   );
-});
+}
 
 /** Dotted-line divider for compaction markers (replaces the host hairline). */
 const NATIVE_COMPACTION_DOTS = "● ".repeat(160);
@@ -1165,13 +1192,30 @@ function ReviewAssistantMessage({
   );
 }
 
-type Editor = { anchor: EditingTarget; atOpen: string; draft: string; trigger?: EditorButton };
+let nextEditorId = 0;
+type Editor = { id: number; anchor: EditingTarget; atOpen: string; draft: ReturnType<typeof createCommentDraft>; trigger?: EditorButton };
+
+function DraftFields({ draft, children }: {
+  draft: Editor["draft"];
+  children(input: Pick<TextInputProps, "value" | "defaultValue">, hasText: boolean): ReactNode;
+}) {
+  // Rewriting the web textarea's text node wakes the timeline scroll
+  // observer. Seed each mount, including moved drafts, and subscribe only
+  // to changes that enable Save. Native inputs remain controlled.
+  const [initial] = useState(draft.read);
+  const read = Platform.OS === "web" ? draft.hasText : draft.read;
+  const snapshot = useSyncExternalStore<boolean | string>(draft.subscribe, read, read);
+  return typeof snapshot === "boolean"
+    ? children({ defaultValue: initial }, snapshot)
+    : children({ value: snapshot }, !!snapshot.trim());
+}
 
 // A reader cell can leave the virtualized window while the user is typing.
 // Keep the draft with this panel's slice, never with the global chat index.
 export type ReviewSlice = {
   offset: number;
   paragraphs?: string[];
+  groups?: WeakMap<ReviewComment[], CommentGroups>;
   editor?: Editor | null;
   view?: View | null;
   onReveal?: (view: View) => void;
@@ -1208,12 +1252,17 @@ export function useReplyReview({
     const source = sourceComments.find(comment => comment.id === displayed.id);
     if (source) removeComment(source);
   }, [sourceComments]);
+  // Slices of a long reply all resolve anchors against the full document.
+  // The store replaces this snapshot on edits, removals and incoming sync.
+  const groups = slice?.groups;
   const { byParagraph, responseComments, unattachedComments } = useMemo(() => {
+    if (!sourceComments.length || fragmentRole === "hidden") return NO_GROUPS;
+    const cached = groups?.get(sourceComments);
+    if (cached) return cached;
     const byParagraph = new Map<number, ReviewComment[]>();
     const responseComments: ReviewComment[] = [];
     const unattachedComments: ReviewComment[] = [];
     for (const comment of sourceComments) {
-      if (fragmentRole === "hidden") break;
       if (comment.target?.kind === "response") {
         if (fragmentRole !== "part") responseComments.push(comment);
         continue;
@@ -1231,8 +1280,10 @@ export function useReplyReview({
       bucket.push(resolved);
       byParagraph.set(resolved.paragraphIndex, bucket);
     }
-    return { byParagraph, responseComments, unattachedComments };
-  }, [sourceComments, all, refs, fragmentRole, commentKey, gallery]);
+    const resolved = { byParagraph, responseComments, unattachedComments };
+    groups?.set(sourceComments, resolved);
+    return resolved;
+  }, [sourceComments, all, refs, fragmentRole, commentKey, gallery, groups]);
 
   // A fragment's local paragraph numbers cannot replace positions in the
   // completed message. Wait until the consolidated row owns the anchors.
@@ -1247,13 +1298,15 @@ export function useReplyReview({
   }, [byParagraph, responseComments, unattachedComments, data.messageId, data.phase, fragmentRole, slice]);
   const responseButton = useRef<View>(null);
   const [editor, setEditor] = useState<Editor | null>(() => slice?.editor ?? null);
+  const currentEditor = useRef(editor);
   useLayoutEffect(() => {
+    currentEditor.current = editor;
     if (slice) slice.editor = editor;
   }, [slice, editor]);
   // Moving the draft can remount its input while the user is typing elsewhere.
   const [focusEditor, setFocusEditor] = useState(!slice?.editor);
   const editorSelection = useRef<TextInputProps["selection"]>(undefined);
-  const { anchor, atOpen, draft = "" } = editor ?? {};
+  const { anchor, atOpen } = editor ?? {};
   const editingId = anchor?.galleryId ?? anchor?.original?.messageId ?? data.messageId;
   const editingSource = gallery?.byId.get(editingId ?? "");
   const resolved = useMemo(() => {
@@ -1272,7 +1325,6 @@ export function useReplyReview({
     byParagraph, resolved, { theme, compact: layout.compact });
   const toast = useToast();
   const conflict = editing?.original ? editConflict(editing.original) : false;
-  const unsaved = conflict || draft !== (editing?.original?.text ?? "");
   const editorView = useRef<View | null>(null);
   const revealEditor = useCallback(() => {
     if (layout.platform !== "web" || !editorView.current) return;
@@ -1287,14 +1339,15 @@ export function useReplyReview({
   const lastTap = useRef<{ anchor: CommentAnchor; time: number; source: string } | null>(null);
   const openEditor = useCallback(({ draft, trigger, ...anchor }: EditorRequest) => {
     lastTap.current = null;
-    if (unsaved) {
+    const active = currentEditor.current;
+    if (conflict || (active && active.draft.read() !== (active.anchor.original?.text ?? ""))) {
       onBlocked();
       return;
     }
     editorSelection.current = undefined;
     setFocusEditor(true);
-    setEditor({ anchor, atOpen: stream.text, draft, trigger });
-  }, [unsaved, onBlocked, stream]);
+    setEditor({ id: ++nextEditorId, anchor, atOpen: stream.text, draft: createCommentDraft(draft), trigger });
+  }, [conflict, onBlocked, stream]);
   function closeEditor() {
     // Paragraph gestures have no button, and a moved or deleted card can unmount its own.
     if (layout.platform === "web") editor?.trigger?.current?.focus();
@@ -1393,9 +1446,10 @@ export function useReplyReview({
   }, [layout.platform, layout.compact, openEditor, stream]);
 
   const editStatus = useReviewReadStatus(editing?.original?.agentId);
-  const canSave = Boolean(draft.trim()) && editStatus === "ready";
   function save() {
-    if (!editing || !canSave) return;
+    if (!editing || !editor || currentEditor.current !== editor || editStatus !== "ready") return;
+    const draft = editor.draft.read();
+    if (!draft.trim()) return;
     if (editing.original) {
       if (readStatus(agentId) !== "ready") return;
       if (!saveCommentEdit(editing.original, draft, conflict)) return;
@@ -1434,27 +1488,32 @@ export function useReplyReview({
           <Text style={styles.cancelText}>{t("readFailed")} {t("retry")}</Text>
         </Pressable>
       )}
-      <CommentInput
-        autoFocus={focusEditor}
-        onFocusChange={setFocusEditor}
-        selectionRef={editorSelection}
-        save={save}
-        cancel={closeEditor}
-        value={draft}
-        onChangeText={(draft) => setEditor({ ...editor, draft })}
-        placeholder={t(editing.target?.kind === "response" ? "responseHint" : "commentHint")}
-        style={styles.input}
-      />
-      <View style={styles.actions}>
-        <Shortcut action="save-comment" />
-        <Pressable accessibilityRole="button" accessibilityLabel={t(conflict ? "saveAsNew" : "saveComment")} disabled={!canSave}
-          style={[styles.save, !canSave && { opacity: 0.5 }]} onPress={save}>
-          <Text style={styles.saveText}>{t(conflict ? "saveAsNew" : editing.original ? "update" : "save")}</Text>
-        </Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel={t("cancelComment")} style={styles.cancel} onPress={closeEditor}>
-          <Text style={styles.cancelText}>{t("cancel")}</Text>
-        </Pressable>
-      </View>
+      <DraftFields key={editor.id} draft={editor.draft}>{(input, hasText) => {
+        const canSave = hasText && editStatus === "ready";
+        return <>
+          <CommentInput
+            {...input}
+            autoFocus={focusEditor}
+            onFocusChange={setFocusEditor}
+            selectionRef={editorSelection}
+            save={save}
+            cancel={closeEditor}
+            onChangeText={editor.draft.write}
+            placeholder={t(editing.target?.kind === "response" ? "responseHint" : "commentHint")}
+            style={styles.input}
+          />
+          <View style={styles.actions}>
+            <Shortcut action="save-comment" />
+            <Pressable accessibilityRole="button" accessibilityLabel={t(conflict ? "saveAsNew" : "saveComment")} disabled={!canSave}
+              style={[styles.save, !canSave && { opacity: 0.5 }]} onPress={save}>
+              <Text style={styles.saveText}>{t(conflict ? "saveAsNew" : editing.original ? "update" : "save")}</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" accessibilityLabel={t("cancelComment")} style={styles.cancel} onPress={closeEditor}>
+              <Text style={styles.cancelText}>{t("cancel")}</Text>
+            </Pressable>
+          </View>
+        </>;
+      }}</DraftFields>
     </View>
   ) : null;
 

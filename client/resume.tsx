@@ -55,7 +55,7 @@ function sameSource(a: ReaderRow, b: ReaderRow) {
 
 function dirty(row: Cell) {
   const editor = row.slice?.editor;
-  return !!editor && editor.draft !== (editor.anchor.original?.text ?? "");
+  return !!editor && editor.draft.read() !== (editor.anchor.original?.text ?? "");
 }
 
 // Keep only unsaved inputs while the panel waits for the connection.
@@ -91,11 +91,12 @@ function cells(rows: ReaderRow[], previous?: Cell[]) {
     }
     const document = replyDocument(row);
     const { paragraphs } = document;
+    const groups: ReviewSlice["groups"] = new WeakMap();
     let offset = 0;
     do {
       let end = offset, length = 0;
       while (end < paragraphs.length && end - offset < 8 && length < 1600) length += paragraphs[end++].length;
-      items.push({ ...row, document, slice: { offset, paragraphs: paragraphs.slice(offset, end) } });
+      items.push({ ...row, document, slice: { offset, paragraphs: paragraphs.slice(offset, end), groups } });
       offset = end;
     } while (offset < paragraphs.length);
   }
