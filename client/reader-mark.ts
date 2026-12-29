@@ -44,3 +44,14 @@ export function resumeOffer(marks: ReadingMark[], host: string, agent: string, e
   for (let i = rows.length - 1; i >= 0 && rows[i].seq > through; i--) count++;
   return { mark: saved.seq === mark.seq ? mark : { ...mark, seq: saved.seq }, count };
 }
+
+// Pixel offsets are only meaningful inside this panel. Never persist them
+// across devices, window sizes or reloads.
+export type ReadingPoint = ReadingMark & { inset?: number };
+export function positionForView(point: ReadingPoint, visible: ReaderRow[]): ReadingPoint | undefined {
+  const prompt = visible[0];
+  if (prompt?.seq !== point.prompt || visible.length < 2) return;
+  const nearest = visible.find(row => row.seq >= point.seq) ?? visible[visible.length - 1];
+  if (nearest.seq === point.seq) return point;
+  return readingMark(point.host, point.agent, point.epoch, prompt, nearest, 0, point.through);
+}

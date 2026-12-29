@@ -11,6 +11,7 @@ const pageCount = z.number().int().min(1).max(READER_PAGES);
 // Seek by identity only. Never send the user's comment or its quoted text.
 const destination = z.union([
   z.object({ prompt: z.number().int() }),
+  z.object({ reviewKey: z.string().min(1) }),
   z.object({ messageId: z.string().min(1) }),
   z.object({ sourceKey: z.string().min(1) }),
 ]);
@@ -35,7 +36,7 @@ export const historyPageRpc = defineRpc({
     direction: z.enum(["tail", "before"]), cursor: cursor.optional(),
     limit: z.number().int().min(1).max(200), wholeTurns: z.boolean().optional(),
     receipt: z.boolean().optional(), readerPages: pageCount.optional(),
-    find: destination.optional(),
+    find: destination.optional(), questions: z.boolean().optional(),
   }),
   output: z.object({
     agentId: z.string(), epoch: z.string(), startCursor: cursor.nullable(), hasOlder: z.boolean(),
@@ -43,12 +44,21 @@ export const historyPageRpc = defineRpc({
     agent: z.object({ status: optionalText }).nullish(), entries: z.array(entry),
     receipt: receipt.optional(), pages: pageCount.optional(),
     route: z.object({ prompts: z.array(z.number()), found: z.boolean() }).optional(),
+    questions: z.array(z.object({
+      seq: z.number(), timestamp: optionalText, preview: z.string().max(160),
+      photos: z.number().optional(), comments: z.number().optional(),
+    })).optional(),
+    hints: z.array(z.object({
+      seq: z.number(), kind: z.enum(["photo", "barrier", "failure"]), turnId: optionalText, timestamp: optionalText,
+    })).optional(),
     ends: z.array(z.tuple([z.string(), z.number().nullable()])).optional(),
     running: z.boolean().optional(), through: z.number().optional(),
   }),
 });
 
 export type HistoryPage = z.output<typeof historyPageRpc.output>;
+export type ReaderQuestion = NonNullable<HistoryPage["questions"]>[number];
+export type ReaderHint = NonNullable<HistoryPage["hints"]>[number];
 export type HistoryRequest = z.output<typeof historyPageRpc.input>;
 
 // A turn may finish after the final text has already arrived. The reader
@@ -64,8 +74,16 @@ export function readerChanged({ type, item }: {
 type ReaderEvent = { seqEnd: number; timestamp?: string; turnId?: string;
   item: { type: string; messageId?: string; text?: string } };
 
+// A copied review can have the same text as another prompt. Use the actual
+// host ID when present and the same anonymous row key as reply navigation.
+export function reviewPromptKey(id: string | null | undefined, text: string, time: number) {
+  return id ? "id:" + id : completedSourceKey(time, text);
+}
+
 export function atDestination({ item, timestamp, seqEnd }: ReaderEvent, target: ReaderDestination) {
   if ("prompt" in target) return item.type === "user_message" && seqEnd === target.prompt;
+  if ("reviewKey" in target) return item.type === "user_message" &&
+    reviewPromptKey(item.messageId, item.text ?? "", Date.parse(timestamp ?? "")) === target.reviewKey;
   if (item.type !== "assistant_message") return false;
   if ("messageId" in target) return item.messageId === target.messageId;
   return completedSourceKey(Date.parse(timestamp ?? ""), visibleReplyText(item.text ?? "")) === target.sourceKey;
@@ -79,6 +97,47 @@ export function collectTurnEnd(ends: Map<string, number | null>, { item, turnId,
   if (ends.has(key)) return;
   if (item.type === "tool_call" || item.type === "error") ends.set(key, null);
   else if (item.type === "assistant_message" && visibleReplyText(item.text ?? "")) ends.set(key, seqEnd);
+}
+
+// Pi records a finished bash invocation as completed even on a nonzero
+// exit. Check the raw detail before projecting it away, including when a
+// client reads the timeline directly during a plugin upgrade.
+export function toolStatus({ status, detail }: { status?: string; detail?: unknown }) {
+  if (status === "completed" && detail && typeof detail === "object" && "type" in detail &&
+      detail.type === "shell" && "exitCode" in detail && typeof detail.exitCode === "number" &&
+      detail.exitCode !== 0) return "failed";
+  return status;
+}
+
+// Capture just enough context to group adjacent screenshots and distinguish
+// an interrupted turn from one whose last tool failed. Runs of hidden barriers
+// cost one marker. The daemon never needs to send a command, result or call ID.
+export function collectReaderHint(hints: ReaderHint[], ends: Map<string, number | null>,
+  { item, turnId, seqEnd: seq, timestamp }: ReaderEvent & {
+    item: { status?: string; agentMessage?: unknown };
+  }) {
+  if (item.type === "assistant_message") {
+    if (turnId && item.text?.includes("![")) hints.push({ seq, kind: "photo", turnId });
+    return;
+  }
+  if (item.type === "user_message" || item.type === "error") return;
+  if (item.type === "tool_call") {
+    const status = toolStatus(item);
+    if (status === "completed" && !item.agentMessage) return;
+    if (status === "failed" && !ends.has(turnId || "")) {
+      hints.push({ seq, kind: "failure", turnId, timestamp });
+      return;
+    }
+  }
+  if (hints.at(-1)?.kind !== "barrier") hints.push({ seq, kind: "barrier" });
+}
+
+// Batches arrive newest first. An older failure followed by a retry in the
+// next page still separates galleries, but is no longer a terminal failure.
+export function appendReaderHints(hints: ReaderHint[], ends: Map<string, number | null>, page: HistoryPage["hints"]) {
+  if (page) for (const hint of page) {
+    hints.push(hint.kind === "failure" && ends.has(hint.turnId || "") ? { seq: hint.seq, kind: "barrier" } : hint);
+  }
 }
 
 // Only the common reader fields can cross from the chat index. A delivery

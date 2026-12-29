@@ -141,3 +141,64 @@ export function projectSections(
     return header.open ? null : "hidden";
   }));
 }
+
+// A long answer is split into virtual cells. A single projection keeps the
+// heading, distant body, editor and pending counts in sync across recycling.
+export type ReaderSections = ReturnType<typeof readerSections>;
+export function readerSections(plan: ReadingPlan, sliced: boolean, initial?: { parts: boolean; expanded: ReadonlySet<number> }) {
+  type State = { parts?: boolean; expanded: ReadonlySet<number>; preferred?: boolean };
+  let state: State = initial ?? { expanded: new Set() };
+  const listeners = new Set<() => void>();
+  const editors = new Map<number, CommentAnchor>();
+  type Comments = ReadonlyMap<number, readonly ReviewComment[]>;
+  let cached: { comments: Comments; rows: ReadingRow[] } | undefined;
+  function change(next: State) {
+    state = next;
+    cached = undefined;
+    for (const listener of listeners) listener();
+  }
+  function expand(ids: number[]) {
+    const next = new Set(state.expanded);
+    for (const id of ids) if (plan.sections[id]) next.add(id);
+    return next;
+  }
+  return {
+    plan, sliced,
+    current: () => state,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    prefer(value: boolean) {
+      if (state.preferred !== value) change({ ...state, preferred: value });
+    },
+    choose(parts: boolean, expanded: ReadonlySet<number>) {
+      change({ ...state, parts, expanded });
+    },
+    reveal(paragraph: number) {
+      const expanded = expand(plan.rows[paragraph]?.owners ?? []);
+      if (expanded.size === state.expanded.size) return false;
+      change({ ...state, expanded });
+      return true;
+    },
+    edit(offset: number, anchor: CommentAnchor | null) {
+      if (!anchor) {
+        if (editors.delete(offset)) change({ ...state });
+      } else if (editors.get(offset) !== anchor) {
+        editors.set(offset, anchor);
+        change({ ...state, expanded: expand(sectionsForAnchor(plan, anchor)) });
+      }
+    },
+    project(comments: Comments) {
+      if (cached?.comments === comments) return cached.rows;
+      const rows = projectSections(plan, state.expanded, comments, null);
+      for (const anchor of editors.values()) for (const id of sectionsForAnchor(plan, anchor)) {
+        const section = plan.sections[id];
+        const header = section && rows[section.paragraph][section.block];
+        if (header && header !== "hidden") header.editing = true;
+      }
+      cached = { comments, rows };
+      return rows;
+    },
+  };
+}

@@ -67,7 +67,7 @@ const bundle = await build({
     export { UserMessageCard, SentReviewCard, FinalCardControls, DraftFields, registerTimeline } from "./client/timeline";
     export { publishTimelineUsers } from "./client/timeline-users";
     export { disposeTurnIndexes, retainTurnIndex } from "./client/turn-final-store";
-    export { bindGalleryTools, revealExpandedHeader } from "./client/web";
+    export { bindToolRows, peerSlot, revealExpandedHeader } from "./client/web";
   `, resolveDir: process.cwd(), loader: "tsx" },
   bundle: true, write: false, format: "cjs", platform: "node", jsx: "automatic",
   plugins: [{ name: "user-copy-host", setup(builder) {
@@ -101,7 +101,8 @@ const module = { exports: {} as {
   UserMessageCard: Card;
   SentReviewCard: Card;
   revealExpandedHeader(view: unknown): (() => void) | undefined;
-  bindGalleryTools: typeof import("../client/web.ts").bindGalleryTools;
+  bindToolRows: typeof import("../client/web.ts").bindToolRows;
+  peerSlot: typeof import("../client/web.ts").peerSlot;
   publishTimelineUsers(scope: string, rows: unknown[]): void;
   retainTurnIndex: typeof import("../client/turn-final-store.ts").retainTurnIndex;
   disposeTurnIndexes(): void;
@@ -215,6 +216,35 @@ test("large groups summarize distinct senders and mount extra deliveries only on
   } finally { scope.dispose(); f.dispose(); }
 });
 
+test("jumping to a peer source expands only the requested message without rendering all previous senders", () => {
+  const f = new Fixture("report", true, { id: "worker", title: "Build" });
+  const group = new HookScope();
+  const card = new HookScope();
+  const deliveries = Array.from({ length: 60 }, (_, i) => ({
+    callId: String(i), time: i, sender: { id: "a" + i, title: "Agent " + i }, text: "Report " + i,
+  }));
+  const render = () => descendants(group.renderCard(module.exports.PeerGroup, {
+    ...f.props, deliveries, inReader: true, startAt: "24",
+  }));
+  const messages = () => render().filter(node => node.type === module.exports.AgentMessageCard);
+  try {
+    assert.equal(messages().length, 12);
+    const [target, other] = messages();
+    assert.equal((target.props.item as { data: { callId: string } }).data.callId, "24");
+    assert.equal(other.props.startOpen, false);
+    const first = () => descendants(card.renderCard(module.exports.AgentMessageCard, target.props))
+      .find(node => node.props["aria-expanded"] !== undefined)!;
+    assert.equal(first().props["aria-expanded"], true);
+    (first().props.onPress as () => void)();
+    assert.equal(first().props["aria-expanded"], false);
+    const earlier = render().find(node => node.type === "Pressable" && descendants(node)
+      .some(el => el.props.children === "Show earlier messages"))!;
+    (earlier.props.onPress as () => void)();
+    assert.equal(messages().length, 24);
+    assert.deepEqual(messages().filter(m => m.props.startOpen).map(m => (m.props.item as { data: { callId: string } }).data.callId), ["24"]);
+  } finally { card.dispose(); group.dispose(); f.dispose(); }
+});
+
 test("pressing quick send on a running agent queues one review without opening a chooser", async () => {
   const agentId = "quick-queue";
   const scope = new HookScope();
@@ -282,8 +312,8 @@ test("the reader keeps a stable snapshot until refresh and invalidates on rewind
     return { epoch: "e", agentId: "a", hasOlder: false, startCursor: null,
       entries: prompt ? [{ seqEnd: 1, item: { type: "user_message", text: prompt } }] : [] };
   };
-  const panel = module.exports.ResumePanel({ host: { id: "host" }, params: { agentId: "a" }, workspaceId: "w",
-    layout: { platform: "ios", compact: true }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } });
+  const panel = new HookScope().run(() => module.exports.ResumePanel({ host: { id: "host" }, params: { agentId: "a" }, workspaceId: "w",
+    layout: { platform: "ios", compact: true }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } }));
   const render = () => descendants(scope.run(() => (panel.type as Card)(panel.props)));
   const refresh = (label: string) => {
     const btn = render().find(node => node.type === "Pressable" && descendants(node).some(el => el.props.children === label));
@@ -335,7 +365,7 @@ test("the reader keeps a stable snapshot until refresh and invalidates on rewind
   assert.equal(subscriptions, 0);
 });
 
-function readerFixture() {
+function readerFixture(platform = "ios") {
   const scope = new HookScope();
   const agentId = "reader-blocks";
   let epoch = "e";
@@ -358,8 +388,12 @@ function readerFixture() {
     return { agentId, epoch, startCursor: { epoch, seq: 1 }, hasOlder: false,
       entries: messages.map((item, i) => ({ item, seqEnd: i + 1 })).filter(e => !cursor || e.seqEnd < cursor.seq) };
   };
-  const panel = module.exports.ResumePanel({ host: { id: "host" }, params: { agentId }, workspaceId: "w",
-    layout: { platform: "ios", compact: true }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } });
+  const wrapper = new HookScope();
+  const open = (revision: number, reviewKey?: string) => wrapper.run(() => module.exports.ResumePanel({
+    host: { id: "host" }, params: { agentId, reviewKey }, workspaceId: "w", revision,
+    layout: { platform, compact: true }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) },
+  }));
+  const panel = open(1);
   const render = () => descendants(scope.run(() => (panel.type as Card)(panel.props)));
   const list = () => render().find(node => node.type === "FlatList");
   const button = (label: string) => render().find(node => node.type === "Pressable" &&
@@ -382,16 +416,66 @@ function readerFixture() {
   const originalCopy = bridge.copy;
   const dispose = () => {
     scope.dispose();
+    wrapper.dispose();
     mounted.forEach(row => row.dispose());
     bridge.paseo = bridge.history = undefined;
     bridge.copy = originalCopy;
   };
   render();
-  return { mount, list, messages, requests, button, press, settle, dispose, render,
+  return { open, panel, mount, list, messages, requests, button, press, settle, dispose, render,
     replace() { epoch = "replacement"; },
     current: () => (list()!.props.data as { text: string }[]).map(row => row.text).join("|"),
     emit: (type: string) => dispatch({ agentId, event: { type } }) };
 }
+
+test("opening a review from a chat tab preserves a dirty reader until the user finishes editing", async t => {
+  const f = readerFixture();
+  t.after(() => { f.dispose(); bridge.notices.length = 0; });
+  f.messages.push({ type: "assistant_message", text: "Result", messageId: "current" });
+  await f.settle();
+  const item = (f.list()!.props.data as { slice: { editor?: object; view?: object } }[])[1];
+  item.slice.editor = { atOpen: "Result", anchor: {}, draft: { read: () => "Keep my draft" } };
+  item.slice.view = {};
+  const guarded = f.open(2, "id:earlier");
+  assert.equal(guarded.key, f.panel.key);
+  assert.equal(bridge.notices.length, 1);
+  item.slice.editor = undefined;
+  assert.equal(f.open(2, "id:earlier").key, f.panel.key, "finishing the draft must not trigger a late jump");
+  assert.notEqual(f.open(3, "id:earlier").key, f.panel.key);
+});
+
+test("the web reader only brings a clipped, focused editor back when the viewport shrinks", async t => {
+  const f = readerFixture("web");
+  f.messages.push({ type: "assistant_message", text: "Last photo", messageId: "m" });
+  t.after(f.dispose);
+  await f.settle();
+  const frame = f.render().find(node => node.props.collapsable === false)!;
+  let height = 800, bottom = 558, focused = true, moved = 0;
+  (frame.props.ref as { current: object }).current = {
+    getBoundingClientRect: () => ({ top: 44, bottom: height + 44 }),
+  };
+  const editor = { ownerDocument: { activeElement: {} }, contains: () => focused,
+    getBoundingClientRect: () => ({ top: bottom - 150, bottom }), scrollIntoView: () => moved++ };
+  const rows = f.list()!.props.data as { slice: { view?: object } }[];
+  rows[1].slice.view = editor;
+  const resize = (next: number) => {
+    height = next;
+    (frame.props.onLayout as Card)({ nativeEvent: { layout: { height } } });
+  };
+  resize(800);
+  resize(650);
+  assert.equal(moved, 0);
+  resize(466);
+  assert.equal(moved, 1);
+  resize(466);
+  focused = false;
+  resize(380);
+  focused = true;
+  resize(600);
+  bottom = 300;
+  resize(370);
+  assert.equal(moved, 1);
+});
 
 test("reader settings are updated once after scrolling stops and never with the text of the reply", async t => {
   bridge.settings = { marks: [] };
@@ -520,6 +604,29 @@ test("a bookmark in an already mounted row realigns when later cells extend the 
   (list.onScrollBeginDrag as Card)({});
   measured(393, 1300);
   assert.equal(jumps.length, count, "do not override a manual scroll");
+});
+
+test("a held reader arrow waits for web release so the touch cannot dismiss the sheet", async () => {
+  for (const platform of ["web", "ios"]) {
+    const f = readerFixture(platform);
+    try {
+      await f.settle();
+      const arrow = f.button("Previous block")!.props;
+      const menu = () => f.render().find(node => typeof node.props.toggle === "function" && node.props.locate);
+      (arrow.onLongPress as Card)({});
+      if (platform === "web") {
+        assert.equal(menu()?.props.mode, undefined);
+        (arrow.onPressOut as Card)({});
+      }
+      assert.equal(menu()?.props.mode, "index");
+      assert.equal(f.requests.length, 1);
+      (menu()!.props.close as () => void)();
+      (arrow.onPressOut as Card | undefined)?.({});
+      assert.equal(menu()?.props.mode, undefined);
+      await f.press("Previous block");
+      assert.equal(f.requests.length, 2);
+    } finally { f.dispose(); }
+  }
 });
 
 test("the results switch exposes its checked state on web and native", async t => {
@@ -685,8 +792,8 @@ test("the reader restores unsaved comments after reconnect only on the exact sam
       entries: [prompt, reply].map((item, i) => ({ item, seqEnd: i + 1 })) };
   };
   t.after(() => { scope.dispose(); bridge.paseo = undefined; bridge.history = undefined; });
-  const panel = module.exports.ResumePanel({ host: { id: "host" }, params: { agentId }, workspaceId: "w",
-    layout: { platform: "ios", compact: true }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } });
+  const panel = new HookScope().run(() => module.exports.ResumePanel({ host: { id: "host" }, params: { agentId }, workspaceId: "w",
+    layout: { platform: "ios", compact: true }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } }));
   const render = () => descendants(scope.run(() => (panel.type as Card)(panel.props)));
   const list = () => render().find(node => node.type === "FlatList")?.props;
   const mount = () => {
@@ -778,8 +885,8 @@ test("reader slices preserve chat anchors, draft text, Markdown references and o
     bridge.paseo = undefined; bridge.history = undefined; bridge.agents.pop();
     bridge.notices.length = bridge.errors.length = 0;
   });
-  const panel = module.exports.ResumePanel({ host: { id: "host" }, params: { agentId }, workspaceId: "w",
-    layout: { platform: "ios", compact: true }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } });
+  const panel = new HookScope().run(() => module.exports.ResumePanel({ host: { id: "host" }, params: { agentId }, workspaceId: "w",
+    layout: { platform: "ios", compact: true }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } }));
   const render = () => descendants(scope.run(() => (panel.type as Card)(panel.props)));
   render();
   await new Promise<void>(resolve => setImmediate(resolve));
@@ -1220,8 +1327,8 @@ test("reader reviews and peer messages keep the reader gutters even when the cha
   const read = async (items: object[]) => {
     bridge.history = async () => ({ agentId: "agent", epoch: "e", startCursor: null, hasOlder: false,
       entries: items.map((item, i) => ({ item, seqEnd: i + 2, timestamp: new Date(0).toISOString() })) });
-    const panel = module.exports.ResumePanel({ host: { id: "host" }, params: { agentId: "agent" }, workspaceId: "w",
-      layout: { platform: "ios", compact: true }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } });
+    const panel = new HookScope().run(() => module.exports.ResumePanel({ host: { id: "host" }, params: { agentId: "agent" }, workspaceId: "w",
+      layout: { platform: "ios", compact: true }, theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) } }));
     const scope = new HookScope();
     t.after(() => scope.dispose());
     const render = () => scope.run(() => (panel.type as Card)(panel.props));
@@ -2114,6 +2221,172 @@ test("compact gallery tool rows leave the photo editor below saved comments in a
   } finally { fixture.dispose(); }
 });
 
+test("peer cards share one pane listener, ignore stale IDs and release the observer on the last unmount", () => {
+  const { peerSlot } = module.exports;
+  const parent = {};
+  let observed = 0, released = 0, notifications = 0;
+  let changed!: () => void;
+  class Observer {
+    constructor(update: () => void) { changed = update; }
+    observe(target: object, options: { subtree?: boolean }) {
+      assert.equal(target, parent);
+      assert.ok(!options.subtree);
+      observed++;
+    }
+    disconnect() { released++; }
+  }
+  const card = (id: string) => {
+    const row = { id, parentElement: parent, childElementCount: 1, nextElementSibling: null as object | null,
+      getAttribute() { return this.id; } };
+    const view = { closest: (selector: string) => selector === "[data-message-id]" ? row : {},
+      ownerDocument: { defaultView: { MutationObserver: Observer } } };
+    return { row, view };
+  };
+  const first = card("agent_tool_turn:t/first"), last = card("agent_tool_turn:t/agent%3Alast");
+  first.row.nextElementSibling = last.row;
+  bridge.platform.OS = "ios";
+  assert.equal(peerSlot(first.view, "first"), undefined);
+  bridge.platform.OS = "web";
+  assert.equal(peerSlot(last.view, "other"), undefined);
+  const a = peerSlot(first.view, "first")!, b = peerSlot(last.view, "agent:last")!;
+  assert.equal(a.next(), b.row);
+  const refresh = () => notifications++;
+  const offA = a.watch(refresh), offB = b.watch(refresh);
+  assert.equal(observed, 1);
+  changed();
+  assert.equal(notifications, 1, "one notification per store, regardless of the run length");
+  offA();
+  assert.equal(released, 0);
+  last.row.id = "agent_tool_turn:t/new";
+  assert.equal(b.row, null);
+  changed();
+  assert.equal(notifications, 2);
+  offB();
+  assert.equal(released, 1);
+});
+
+test("the peer disclosure restores native controls on expand, focus, interruption and recycle", () => {
+  bridge.platform.OS = "web";
+  let notify!: () => void;
+  class Observer {
+    constructor(update: () => void) { notify = update; }
+    observe() {}
+    disconnect() {}
+  }
+  const parent = {};
+  const make = (id: string, type = "tool-call-badge") => ({
+    id, getAttribute() { return this.id; }, childElementCount: 1, parentElement: parent,
+    matches: () => false, querySelector: () => type === "peer" ? {} : null,
+    firstElementChild: { childElementCount: 1, style: { display: "" },
+      firstElementChild: { childElementCount: 1, getAttribute: () => type, nextElementSibling: null } },
+    nextElementSibling: null as unknown, style: { minHeight: "" },
+  });
+  const prefix = "agent_tool_turn:t/";
+  const anchor = make(prefix + "a"), peer = make(prefix + "peer%3Ab", "peer");
+  const header = {
+    closest: (selector: string) => selector === "[data-message-id]" ? anchor : {},
+    ownerDocument: { defaultView: { MutationObserver: Observer } },
+  };
+  const plan: import("../client/peer-groups.ts").PeerActivity = {
+    turnId: "t", after: "peer:b", end: "end", commands: 2, others: 2, finished: 2,
+    steps: ["finished", "call", "call", "call", "finished", "call"],
+  };
+  for (const summary of [false, true]) {
+    const finish = make(prefix + "done1"), another = make(prefix + "done2"), end = make("end");
+    const tools = summary ? [
+      make("turn-summary:" + JSON.stringify(["inline-review", peer.id, peer.id + "/0"]), "turn-summary"), finish, another,
+    ] : [finish, make(prefix + "shell", "tool-call-group"), another, make(prefix + "last")];
+    const rows = [anchor, peer, ...tools, end];
+    rows.forEach((row, i) => { row.nextElementSibling = rows[i + 1] ?? null; });
+    const visible = () => tools.every(row => !row.firstElementChild.style.display && !row.style.minHeight);
+    let active = false, preserved = false;
+    const bind = (expanded?: boolean) => module.exports.bindToolRows(header, plan, expanded, (show, preserve) => {
+      active = show; preserved = preserve;
+    })!;
+    const stop = bind();
+    assert.ok(active && tools.every(row => row.firstElementChild.style.display === "none" && row.style.minHeight === "1px"));
+    for (const row of [anchor, peer, end, tools[0]]) {
+      const old = row.id;
+      row.id = "unrelated";
+      notify();
+      assert.ok(!active && visible());
+      row.id = old;
+      notify();
+      assert.ok(active && !visible());
+    }
+    finish.childElementCount++;
+    notify();
+    assert.ok(!active && visible());
+    finish.childElementCount--;
+    finish.matches = () => true;
+    notify();
+    assert.ok(active && preserved && visible());
+    stop();
+    finish.matches = () => false;
+    const open = bind(true);
+    assert.ok(active && visible());
+    if (summary) {
+      // Opening Paseo's Overview inserts an empty spacer and renders
+      // each command in its own wrapper, interleaved with the notices.
+      const body = tools[0].firstElementChild;
+      let empty = true;
+      body.childElementCount++;
+      Object.assign(body.firstElementChild, { nextElementSibling: { style: { display: "" }, matches: () => empty } });
+      const calls = Array.from({ length: 4 }, (_, n) => {
+        const row = make(prefix + "command-" + n);
+        const badge = row.firstElementChild.firstElementChild;
+        Object.assign(row.firstElementChild, { firstElementChild: {
+          childElementCount: 1, firstElementChild: badge, getAttribute: () => null, nextElementSibling: null,
+        } });
+        return row;
+      });
+      tools.splice(2, 0, ...calls.slice(0, 3));
+      tools.push(calls[3]);
+      tools.forEach((row, i) => { row.nextElementSibling = tools[i + 1] ?? end; });
+      notify();
+      assert.ok(active && visible(), "keep the parent disclosure while Paseo's summary is expanded");
+      open();
+      const existing = bind();
+      assert.ok(active && preserved && visible(), "never auto-fold open details");
+      existing();
+      const closeDetails = bind(false);
+      assert.ok(active && tools.every(row => row.firstElementChild.style.display === "none"));
+      empty = false;
+      notify();
+      assert.ok(!active && visible(), "an action next to Overview must remain visible");
+      empty = true;
+      notify();
+      assert.ok(active && !visible());
+      calls[1].firstElementChild.firstElementChild.childElementCount++;
+      notify();
+      assert.ok(!active && visible(), "a second control in a call wrapper must stay visible");
+      closeDetails();
+      continue;
+    }
+    open();
+    const closed = bind(false);
+    assert.ok(active && !visible());
+    closed();
+    assert.ok(visible());
+    // The last group displays "Ran 1 command" when Paseo also includes
+    // a thinking step, using the first step as the host row's identity.
+    tools[3] = make("thought_123_abc_4", "tool-call-group");
+    another.nextElementSibling = tools[3];
+    tools[3].nextElementSibling = end;
+    const unrecognized = bind();
+    assert.ok(!active && visible());
+    unrecognized();
+    plan.steps.splice(-1, 0, "thought");
+    const grouped = bind();
+    assert.ok(active && !visible());
+    tools[3].id = prefix + "other";
+    notify();
+    assert.ok(!active && visible());
+    grouped();
+    plan.steps.splice(-2, 1);
+  }
+});
+
 test("gallery disclosure binds only the matching siblings and releases all host styles on recycle", () => {
   let notify!: () => void, connected = false;
   class Observer {
@@ -2144,7 +2417,7 @@ test("gallery disclosure binds only the matching siblings and releases all host 
   const folded = ["", "none", "", "none", ""];
   let visible = false, expanded = false;
   const update = (show: boolean, preserve: boolean) => { visible = show; expanded = preserve; };
-  const bind = module.exports.bindGalleryTools;
+  const bind = module.exports.bindToolRows;
   bridge.platform.OS = "ios";
   assert.equal(bind(header, plan, false, update), undefined);
   assert.deepEqual(display(), plain);

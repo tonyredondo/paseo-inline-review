@@ -548,10 +548,24 @@ test("a burst of card changes is delivered in order, flushes before boundaries a
   assert.ok(keys[0] && keys[1] && keys[0] !== keys[1]);
   assert.deepEqual(keys.slice(2), [keys[1], keys[0]]);
   assert.ok(!JSON.stringify(wire).includes("discard"));
-  row(140);
+  message(140, "Before the reports");
+  emit({ agentId: "a", seq: 141, epoch: "e", event: { type: "timeline", turnId: "turn",
+    item: { type: "tool_call", name: "agent_message", callId: "peer", status: "completed", agentMessage: { event: "message" } } } });
+  emit({ agentId: "a", seq: 142, epoch: "e", event: { type: "timeline", turnId: "turn",
+    item: { type: "reasoning", text: "discard-reasoning" } } });
+  step(143, "running", "discard-after-peer");
+  emit({ agentId: "a", seq: 144, epoch: "e", event: { type: "timeline", turnId: "turn",
+    item: { type: "tool_call", name: "bash", status: "completed", callId: "discard-after-peer",
+      detail: { type: "shell", exitCode: 2, output: "discard-output" } } } });
+  t.mock.timers.tick(50);
+  const calls = historyUpdates.event.parse(wire.at(-1)).batch!.slice(-2).map(row => row.item);
+  assert.deepEqual(calls.map(item => item?.callId), ["143", "143"]);
+  assert.equal(calls[1]?.status, "failed");
+  assert.ok(!JSON.stringify(wire).includes("discard"));
+  row(145);
   sub(); await running;
   t.mock.timers.tick(50);
-  assert.equal(got.at(-1), 139);
+  assert.equal(got.at(-1), 144);
   dispose();
 });
 
@@ -951,4 +965,316 @@ test("navigation cancels outstanding reads and changed, stuck or wrong-agent cur
   search.cancel();
   assert.equal((await pending).kind, "cancelled");
   assert.equal(calls, 1);
+});
+
+test("card snapshots keep nonzero shell exits out of successful runs without sending their details", () => {
+  const entries = [2, 0, null, 2, 2].map((exitCode, i) => ({
+    seqEnd: i + 1, item: { type: "tool_call", name: "bash", status: i === 3 ? "running" : "completed",
+      detail: { type: i === 4 ? "other" : "shell", exitCode, command: "private command", output: "private result" } },
+  }));
+  for (const compact of [false, true]) {
+    const page = projectHistory({ agentId: "a", epoch: "e", startCursor: null, hasOlder: false, entries }, "cards", undefined, compact);
+    assert.deepEqual(page.entries.map(row => row.item.status), ["failed", "completed", "completed", "running", "completed"]);
+    assert.doesNotMatch(JSON.stringify(page), /private|exitCode/);
+  }
+});
+
+test("Resume keeps a terminal tool failure without transmitting command data or stale attempts", async () => {
+  const failed = (seq: number, turnId = "build"): Entry => ({ ...tool(seq), turnId, timestamp: "now",
+    item: { type: "tool_call", status: "failed", name: "private command", text: "private details" } });
+  const start = [prompt(1, "Start"), { ...reply(2, "Working"), turnId: "build" }, failed(3)];
+  const failures = async (entries: Entry[], running = false) => {
+    const { source } = history(entries);
+    const page = await readerHost(source).first([]);
+    assert.doesNotMatch(JSON.stringify(page), /private/);
+    const rows = [];
+    for (const raw of [true, false]) {
+      const result = await createResumeSearch({ async refetch(opts) {
+        return { ...(raw ? await source.refetch(opts) : page), running };
+      } }, "a").read();
+      assert.equal(result.kind, "ready");
+      rows.push(result.rows.filter(resultOnly).map(row => [row.kind, row.seq]));
+    }
+    assert.deepEqual(rows[1], rows[0]);
+    return rows[0];
+  };
+  assert.deepEqual(await failures(start), [["user", 1], ["failure", 3]]);
+  const bash = { seqEnd: 3, turnId: "build", item: { type: "tool_call", name: "bash", status: "completed",
+    detail: { type: "shell", exitCode: 2, command: "private command" } } };
+  assert.deepEqual(await failures([...start.slice(0, 2), bash]), [["user", 1], ["failure", 3]]);
+  assert.deepEqual(await failures(start, true), [["user", 1]]);
+  assert.deepEqual(await failures([...start, failed(4)]), [["user", 1], ["failure", 4]]);
+  assert.deepEqual(await failures([...start, { ...reply(4, "Done"), turnId: "build" }]), [["user", 1], ["reply", 4]]);
+  assert.deepEqual(await failures([...start, { seqEnd: 4, item: { type: "error", message: "Failed" }, turnId: "build" }]),
+    [["user", 1], ["error", 4]]);
+  const retry = Array.from({ length: 205 }, (_, i) => ({ ...tool(i + 4), turnId: "build" }));
+  assert.deepEqual(await failures([...start, ...retry]), [["user", 1]]);
+  assert.deepEqual(await failures([...start, ...retry, failed(209, "next")]), [["user", 1], ["failure", 209]]);
+});
+
+test("the on-demand question index returns bounded previews, reviews and photos without reply payloads", async () => {
+  const entries = [
+    prompt(1, "First"), prompt(2, 'Review:\n\n[1] On: "old"\nComment: "Try again"'), reply(3, "private answer"),
+    { seqEnd: 4, item: { type: "user_message", images: [{ path: "/private", fileName: "Photo" }] } },
+    prompt(5, "  A  question\n" + "💬".repeat(220)), reply(6, "private output"),
+  ];
+  const { source, calls } = history(entries);
+  const { paseo } = readerHost(source);
+  const read = async (cursor: { seq: number; epoch: string }) => historyPageRpc.output.parse(await historyPage(
+    historyPageRpc.input.parse({ agentId: "a", view: "reader", direction: "before", limit: 200, readerPages: 12, cursor,
+      questions: true }), { paseo }));
+  const page = await read({ seq: 7, epoch: "stable" });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(page.entries, []);
+  assert.doesNotMatch(JSON.stringify(page), /private/);
+  assert.deepEqual(page.questions?.map(q => q.seq), [5, 4, 2, 1]);
+  assert.match(page.questions![0].preview, /^A question /);
+  assert.ok(page.questions![0].preview.length <= 160);
+  assert.equal(page.questions![1].photos, 1);
+  assert.equal(page.questions![2].comments, 1);
+  assert.equal(page.questions![2].preview, "Try again");
+  assert.equal(page.hasOlder, false);
+  entries.push(...Array.from({ length: 40 }, (_, i) => prompt(i + 7, String(i))));
+  const many = await read({ seq: 47, epoch: "stable" });
+  assert.ok(many.hasOlder && many.startCursor && many.questions && many.questions.length <= 24);
+  const more = await read(many.startCursor);
+  assert.deepEqual([...many.questions, ...more.questions!].map(q => q.seq),
+    entries.filter(e => e.item.type === "user_message").map(e => e.seqEnd).reverse());
+  assert.equal((await read({ seq: 47, epoch: "other" })).staleCursor, true);
+});
+
+test("Resume groups seven images over successful tools and retains exact local anchors and barriers", async () => {
+  const { groupReaderRows, visibleInResults } = await import("../client/reader-tools.ts");
+  const photo = (seq: number, turnId = "demo"): Entry => ({ turnId, seqEnd: seq,
+    item: { type: "assistant_message", text: "![Same](./same.png)", messageId: "pic" + seq } });
+  const sequence = [prompt(1, "Show me"), photo(2), ...Array.from({ length: 205 }, (_, i) =>
+    ({ ...tool(3 + i), turnId: "demo" })), photo(208), photo(209), photo(210), photo(211), photo(212), photo(213)];
+  for (const raw of [true, false]) {
+    const { source } = history(sequence);
+    const block = await createResumeSearch(raw ? source : { refetch: () => readerHost(source).first([]) }, "a").read();
+    assert.equal(block.kind, "ready");
+    const cells = groupReaderRows(block.rows);
+    assert.equal(cells.length, 2);
+    const group = cells[1].gallery;
+    assert.equal(group?.images.length, 7);
+    assert.equal(group?.anchor(4)?.galleryId, "pic211");
+    const target = group?.anchor(4)?.target;
+    assert.equal(target?.kind, "image");
+    assert.equal(target.imageIndex, 0);
+    assert.deepEqual(visibleInResults(cells, block.rows), cells);
+  }
+  for (const separator of [
+    { ...tool(3), item: { type: "tool_call", status: "failed" } },
+    { ...tool(3), item: { type: "tool_call", status: "running" } },
+    { ...tool(3), item: { type: "notice" } },
+    { ...tool(3), item: { type: "tool_call", status: "completed", agentMessage: { event: "finished" } } },
+    reply(3, "This is separate"),
+  ]) {
+    const { source } = history([prompt(1, "show"), photo(2), { ...separator, turnId: "demo" }, photo(4), photo(5, "other")]);
+    const block = await createResumeSearch({ refetch: () => readerHost(source).first([]) }, "a").read();
+    assert.equal(block.kind, "ready");
+    assert.ok(groupReaderRows(block.rows).every(row => !row.gallery));
+  }
+});
+
+test("reader resources group exact destinations with distinct ranges and paragraph origins", async () => {
+  const { groupResources, resourceRange } = await import("../client/reader-tools.ts");
+  const rows: ReaderRow[] = [
+    { seq: 10, kind: "reply", text: "Intro\n\n[one](./balance.md#L7-L9) and [two](./balance.md#L7-L14)" },
+    { seq: 11, kind: "peer", text: "[another](balance.md#L7-L9)", sender: { id: "p" } },
+    { seq: 12, kind: "reply", text: "[repeat](./balance.md#L7-L9)" },
+  ];
+  const resources = groupResources(collectResources(rows, "this", "/work", new Map([["p", "/other"]])));
+  assert.equal(resources.length, 2);
+  assert.deepEqual(resources[0].map(resourceRange), ["7–9", "7–14"]);
+  assert.deepEqual(resources[0][0].sources.map(o => [o.seq, o.paragraph]), [[10, 1], [12, 0]]);
+  assert.equal(resources[1][0].sources[0].seq, 11);
+  assert.deepEqual(resources[0][0].sources.map(o => o.label), ["one", "repeat"]);
+  const same = collectResources([{ seq: 10, kind: "reply",
+    text: "[price](./bill.md#L7) and [deposit](./bill.md#L7)" }], "host", "/work");
+  assert.deepEqual(same[0].sources.map(o => o.label), ["price", "deposit"]);
+});
+
+test("send scope counts filtered messages separately from a different block", async () => {
+  const { pendingScope } = await import("../client/reader-tools.ts");
+  const rows: ReaderRow[] = [{ seq: 1, kind: "user", text: "ask" },
+    { seq: 2, kind: "reply", text: "work", messageId: "a" },
+    { seq: 3, kind: "reply", text: "ok", messageId: "b", result: true }];
+  const comments = ["a", "b", "c"].map(messageId => reviewCommentSchema.parse({ id: messageId, status: "pending",
+    agentId: "a", messageId, paragraphIndex: 0, paragraphText: "work", text: "fix", createdAt: "2026-12-01" }));
+  const counts = pendingScope(rows, rows.filter(resultOnly), comments);
+  assert.deepEqual([counts.visible.length, counts.hidden.length, counts.elsewhere.length], [1, 1, 1]);
+  assert.equal(counts.hidden[0], comments[0]);
+  assert.equal(pendingScope(rows, rows, comments).visible.length, 2);
+});
+
+test("temporary reading positions restore a paragraph and fall forward only when a filter hides it", async () => {
+  const { positionForView } = await import("../client/reader-mark.ts");
+  const rows: ReaderRow[] = [
+    { seq: 1, kind: "user", text: "question" },
+    { seq: 3, kind: "reply", text: "progress" },
+    { seq: 5, kind: "reply", text: "paragraph\n\ntwo", result: true },
+    { seq: 6, kind: "reply", text: "late progress" },
+  ];
+  const mark = (index: number) => ({ ...readingMark("host", "a", "e", rows[0], rows[index], 1), inset: -23 });
+  const visible = rows.filter(resultOnly);
+  assert.deepEqual(positionForView(mark(2), visible), mark(2));
+  assert.deepEqual(positionForView(mark(1), rows), mark(1));
+  assert.equal(positionForView(mark(1), visible)?.seq, 5);
+  assert.equal(positionForView(mark(1), visible)?.paragraph, 0);
+  assert.equal(positionForView(mark(3), visible)?.seq, 5);
+  assert.equal(positionForView(mark(2), [rows[0]]), undefined);
+  assert.equal(positionForView(mark(2), [{ ...rows[0], seq: 9 }, ...visible]), undefined);
+});
+
+test("since reading uses the saved snapshot boundary, classifies updates, skips repeated notices and old replies", async () => {
+  const { sinceReading } = await import("../client/reader-tools.ts");
+  const rows: ReaderRow[] = [
+    { seq: 1, kind: "user", text: "ask" },
+    { seq: 2, kind: "reply", text: "old", result: true },
+    { seq: 3, kind: "reply", text: "new", result: true },
+    { seq: 4, kind: "reply", text: "[System Error] Retry" },
+    { seq: 5, kind: "reply", text: "[System Error] Retry" },
+    { seq: 6, kind: "peer", text: "note" },
+    { seq: 7, kind: "reply", text: "![1](./1.png) ![2](./2.png)" },
+    { seq: 8, kind: "failure", text: "" },
+    { seq: 9, kind: "reply", text: "[report](./doc.md) [line](./doc.md#L4)" },
+  ];
+  const mark = readingMark("host", "a", "e", rows[0], rows[0], 0, 2);
+  assert.deepEqual(sinceReading(rows, mark, "host", "/root").map(m => [m.kind, m.count, m.seq]),
+    [["answers", 1, 3], ["peers", 1, 6], ["errors", 2, 5], ["photos", 2, 7], ["files", 1, 9]]);
+  assert.deepEqual(sinceReading(rows, { ...mark, through: 9 }, "host"), []);
+  assert.deepEqual(sinceReading(rows, { ...mark, prompt: 0 }, "host"), []);
+});
+
+test("update counts lead to the first new photo and only new file references, even in a growing gallery", async () => {
+  const { sinceReading } = await import("../client/reader-tools.ts");
+  const rows: ReaderRow[] = [
+    { seq: 1, kind: "user", text: "previous [plan](./previous.md)" },
+    { seq: 2, kind: "reply", text: "![1](./1.png)" },
+    { seq: 3, kind: "reply", text: "![2](./repeat.png)" },
+    { seq: 4, kind: "reply", text: "![3](./repeat.png)" },
+    { seq: 5, kind: "reply", text: "[report](./doc.md) [lines](./doc.md#L7-L9)" },
+  ];
+  const changes = sinceReading(rows, { prompt: 1, seq: 1, through: 2 }, "this", "/work");
+  const [photos, file] = changes;
+  assert.equal(photos.count, 2);
+  assert.equal(photos.seq, 3);
+  assert.equal(photos.image?.index, 0);
+  assert.equal(file.count, 1);
+  assert.deepEqual(file.files?.map(entry => entry.title), ["report", "lines"]);
+});
+
+test("reopening the index reuses question previews and pending loads only inside this snapshot", async () => {
+  const { questionPages } = await import("../client/reader-index.ts");
+  const entries = Array.from({ length: 10 }, (_, n) => [prompt(n * 2 + 1, "Q" + n), reply(n * 2 + 2, "A")]).flat();
+  const { calls, source } = history(entries);
+  const search = createResumeSearch(source, "a");
+  const latest = await search.read();
+  assert.equal(latest.kind, "ready");
+  const pages = questionPages(() => source, "a");
+  const start = pages.current(latest, search.recent());
+  const n = calls.length;
+  const [a, b] = await Promise.all([pages.load(start), pages.load(start)]);
+  assert.equal(calls.length, n + 1);
+  assert.deepEqual(a, b);
+  const jumped = await search.read({ prompt: 3 });
+  assert.equal(jumped.kind, "ready");
+  assert.deepEqual(pages.current(jumped, search.recent()).items.map(q => q.seq), [19, 17, 15, 13, 11, 9, 7, 5, 3, 1]);
+  assert.equal(pages.current(jumped, search.recent()).cursor, undefined);
+  const other = questionPages(() => source, "a");
+  assert.equal(other.current(latest, []).items.length, 1);
+});
+
+test("opening the conversation index is local, pages by snapshot and jumps directly into history", async () => {
+  const { questionIndex, moreQuestions } = await import("../client/reader-index.ts");
+  const entries = Array.from({ length: 10 }, (_, n) => [prompt(n * 2 + 1, "Question " + n), reply(n * 2 + 2, "Answer " + n)]).flat();
+  const { calls, source } = history(entries);
+  const { paseo, first } = readerHost(source);
+  const remote: HistorySource = { async refetch(options) {
+    return options.direction === "tail" ? first([]) :
+      historyPageRpc.output.parse(await historyPage({ view: "reader", agentId: "a", ...options }, { paseo }));
+  } };
+  const search = createResumeSearch(remote, "a");
+  await search.read();
+  const block = await search.read("previous");
+  assert.equal(block.kind, "ready");
+  const n = calls.length;
+  const index = questionIndex(block, search.recent());
+  assert.equal(calls.length, n);
+  assert.deepEqual(index.items.map(i => i.seq), [19, 17]);
+  assert.equal(index.cursor?.seq, 17);
+  entries.push(prompt(21, "Outside snapshot"));
+  const next = await moreQuestions(remote, "a", index);
+  assert.equal(calls.length, n + 1);
+  assert.deepEqual(next.items.map(i => i.seq), [19, 17, 15, 13, 11, 9, 7, 5, 3, 1]);
+  assert.equal(next.cursor, undefined);
+  const jump = await search.read({ prompt: 3 });
+  assert.equal(jump.kind, "ready");
+  assert.equal(jump.rows[0].seq, 3);
+  assert.equal(jump.position.next?.seq, 5);
+  assert.equal(calls.length, n + 2);
+  const fallback = await moreQuestions(source, "a", index);
+  assert.deepEqual(next.items, fallback.items);
+  await assert.rejects(moreQuestions(history(entries, "rewound").source, "a", index));
+});
+
+test("photos from Files can start a comment at the exact occurrence without borrowing another sender's message", async () => {
+  const { readerPhotos, photoAnchor } = await import("../client/reader-photos.ts");
+  const rows: ReaderRow[] = [
+    { seq: 1, kind: "user", text: "", images: [{ path: "/work/mine.jpg", alt: "Mine" }] },
+    { seq: 2, kind: "reply", messageId: "a", text: "Intro\n\n![One](./shot.png) ![Two](./other.png) ![One](./shot.png)" },
+    { seq: 3, kind: "peer", text: "![Foreign](/work/agent.png)", sender: { id: "p" } },
+    { seq: 4, kind: "reply", messageId: "b", text: "![Three][x]\n\n[x]: ./shot.png" },
+  ];
+  const photos = readerPhotos(collectResources(rows, "this", "/work"), rows);
+  assert.deepEqual(photos.map(p => p.image.alt), ["Mine", "One", "Two", "One", "Foreign", "Three"]);
+  assert.equal(photos[0].editable, false);
+  assert.equal(photos[4].editable, false);
+  const anchor = photoAnchor(photos[3].source, rows[1]);
+  assert.ok(anchor?.target?.kind === "image");
+  assert.equal(anchor.paragraphIndex, 1);
+  assert.equal(anchor.target.url, "./shot.png");
+  assert.equal(anchor.target.imageIndex, 2);
+  assert.equal(photoAnchor(photos[3].source, rows[3]), undefined);
+  const ref = photoAnchor(photos[5].source, rows[3]);
+  assert.equal(ref?.target?.kind, "image");
+});
+
+test("sent review jumps bind to the actual question and never infer resolution or reopen ambiguous receipts", async () => {
+  const { followup, reviewMatches } = await import("../client/review-followup.ts");
+  const { reviewPromptKey } = await import("../shared/history.ts");
+  const text = 'Review:\n\n[1] On: "Line"\nComment: "Try again"';
+  const review = { ...prompt(1, text), timestamp: "2026-07-12T10:00:00Z" };
+  const duplicate = { ...prompt(5, text), timestamp: "2026-07-12T11:00:00Z" };
+  const entries = [review, reply(2, "Working"), tool(3), reply(4, "Here is the result"),
+    duplicate, reply(6, "Unrelated"), prompt(7, "Next")];
+  const { source } = history(entries);
+  const { paseo, first } = readerHost(source);
+  const search = createResumeSearch({ async refetch(options) {
+    return options.direction === "tail" ? first([]) :
+      historyPageRpc.output.parse(await historyPage(historyPageRpc.input.parse({ ...options, view: "reader", agentId: "a" }), { paseo }));
+  } }, "a");
+  await search.read();
+  const key = reviewPromptKey(null, text, Date.parse(review.timestamp));
+  assert.doesNotMatch(key, /Line|Try again/);
+  const result = await search.read({ reviewKey: key });
+  assert.equal(result.kind, "ready");
+  assert.equal(result.rows[0].seq, 1);
+  assert.equal(followup(result.rows)?.seq, 4);
+  assert.equal(followup(result.rows.slice(0, -1)), undefined);
+  const record = reviewCommentSchema.parse({ id: "c", agentId: "a", messageId: "m", paragraphText: "Line", paragraphIndex: 1,
+    text: "Try again", status: "sent", createdAt: "2026-07-12T09:00:00Z", revision: 3 });
+  const targets = [{ quote: "Line", comment: "Try again" }];
+  assert.equal(reviewMatches(targets, [record])[0], record);
+  const reviewTime = Date.parse(review.timestamp);
+  assert.equal(reviewMatches(targets, [record], reviewTime)[0], record);
+  assert.equal(reviewMatches(targets, [{ ...record, createdAt: duplicate.timestamp }], reviewTime)[0], undefined);
+  assert.equal(reviewMatches(targets, [{ ...record, createdAt: "invalid date" }], reviewTime)[0], undefined);
+  assert.equal(reviewMatches(targets, [{ ...record, text: "Updated" }])[0], undefined);
+  assert.equal(reviewMatches(targets, [record, { ...record, id: "second" }])[0], undefined);
+  assert.equal(reviewMatches([...targets, ...targets], [record])[1], undefined);
+  assert.equal(reviewMatches(targets, [])[0], undefined);
+  assert.equal(reviewMatches(targets, [{ ...record, status: "pending" }])[0]?.status, "pending");
+  assert.equal((await search.read({ reviewKey: "unknown" })).kind, "missing");
 });

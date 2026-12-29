@@ -5,13 +5,18 @@ const pathSchema = z.array(z.number().int().nonnegative()).min(1).max(16);
 export const reviewTargetSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("response") }),
   z.object({ kind: z.literal("table-cell"), path: pathSchema, row: z.number().int().min(-1), column: z.number().int().nonnegative(), text: z.string(), header: z.array(z.string()), rowText: z.array(z.string()) }),
-  z.object({ kind: z.literal("image"), path: pathSchema, imageIndex: z.number().int().nonnegative(), url: z.string(), alt: z.string() }),
+  z.object({ kind: z.literal("image"), path: pathSchema, imageIndex: z.number().int().nonnegative(), url: z.string(), alt: z.string(),
+    // Display only. The message-local ordinal remains the anchor for duplicates.
+    galleryOffset: z.number().int().nonnegative().optional() }),
   z.object({ kind: z.literal("block"), path: pathSchema, blockKind: z.enum(["heading", "quote", "alert", "details", "footnote"]), text: z.string() }),
 ]);
 export type ReviewTarget = z.output<typeof reviewTargetSchema>;
 
 export function sameReviewTarget(a: ReviewTarget | null | undefined, b: ReviewTarget | null | undefined): boolean {
-  return a === b || (!a && !b) || JSON.stringify(a) === JSON.stringify(b);
+  if (a === b || (!a && !b)) return true;
+  if (a?.kind === "image" && b?.kind === "image") return a.imageIndex === b.imageIndex && a.url === b.url &&
+    a.alt === b.alt && isReviewTargetAtPath(a, b.path);
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 export function isReviewTargetAtPath(target: ReviewTarget, path: readonly number[]): boolean {
@@ -46,7 +51,7 @@ export function reviewTargetLabel(target: ReviewTarget): string {
   switch (target.kind) {
     case "response": return "Entire response";
     case "table-cell": return `${target.row === -1 ? "Table header" : `Table row ${target.row + 1}`} · ${target.header[target.column] || `Column ${target.column + 1}`}`;
-    case "image": return [`Image ${target.imageIndex + 1}`, descriptiveImageAlt(target.alt)].filter(Boolean).join(" · ");
+    case "image": return [`Image ${(target.galleryOffset ?? 0) + target.imageIndex + 1}`, descriptiveImageAlt(target.alt)].filter(Boolean).join(" · ");
     case "block": return ({ heading: "Heading", quote: "Quote", alert: "Callout", details: "Details", footnote: "Footnote" })[target.blockKind];
   }
 }
@@ -88,7 +93,11 @@ export function locateReviewTarget(text: string, target: ReviewTarget, reference
         for (const line of block.lines) {
           // Use the same inline parser and reference definitions as the renderer.
           for (const image of parseInline(line, refs).filter((token): token is Extract<InlineToken, { type: "image" }> => token.type === "image")) {
-            if (image.url === target.url && image.alt === target.alt) candidates.push(imageReviewTarget(image, path, imageIndex));
+            if (image.url === target.url && image.alt === target.alt) {
+              const candidate = imageReviewTarget(image, path, imageIndex);
+              if (target.galleryOffset !== undefined) candidate.galleryOffset = target.galleryOffset;
+              candidates.push(candidate);
+            }
             imageIndex++;
           }
         }

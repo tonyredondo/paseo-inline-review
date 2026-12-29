@@ -110,3 +110,35 @@ test("target identity survives store persistence, streaming relocation and devic
     assert.equal(getComments().find(comment => comment.id === response.id)?.target?.kind, "response");
   } finally { await unregister(); }
 });
+
+test("grouped photos keep the message-local anchor while the review displays the gallery number", () => {
+  const target = reviewTargetSchema.parse({ kind: "image", path: [0], imageIndex: 0, url: "five.png", alt: "Image", galleryOffset: 4 });
+  const located = locateReviewTarget("![Image](five.png)", target);
+  assert.ok(located?.kind === "image");
+  assert.equal(located.imageIndex, 0);
+  const review = formatReview([reviewCommentSchema.parse({ id: "c", agentId: "a", messageId: "fifth", paragraphIndex: 0,
+    paragraphText: "![Image](five.png)", text: "Adjust it", target: located, status: "pending", createdAt: "now" })]);
+  assert.equal(parseReviewMessage(review).entries[0].quote, "Image 5: five.png");
+});
+
+test("photo comparison carries proportional zoom and pan and forgets a removed photo", async () => {
+  const { relativeView, fitView, updateComparison, comparisonIndex } = await import("../client/compare.ts");
+  const frame = { width: 300, height: 600 }, screen = { width: 150, height: 600 };
+  const zoom = { scale: 4, x: -120, y: 450 };
+  const point = relativeView(zoom, screen);
+  assert.ok(point);
+  assert.deepEqual(fitView(point, screen, frame), zoom);
+  assert.deepEqual(fitView(point, { width: 300, height: 300 }, frame), { scale: 4, x: -240, y: 225 });
+  assert.equal(fitView(point, { width: 100, height: 60 }, frame).y, 0);
+  assert.equal(relativeView(zoom, { width: 0, height: 0 }), undefined);
+  const image = (id: string) => ({ type: "image" as const, sourceId: id, url: "same.png", alt: "" });
+  const photos = [image("a"), image("b"), image("c")];
+  const a = updateComparison(photos, 1);
+  assert.equal(comparisonIndex(a, photos, 1), undefined);
+  const pair = updateComparison(photos, 2, a);
+  assert.equal(comparisonIndex(pair, photos, 1), 2);
+  assert.equal(comparisonIndex(pair, photos, 2), 1);
+  assert.equal(comparisonIndex(pair, photos.slice(1), 1), undefined);
+  assert.equal(comparisonIndex(pair, [photos[0], photos[1], image("other")], 1), undefined);
+  assert.equal(comparisonIndex(updateComparison(photos, 0, pair), photos, 1), 0);
+});

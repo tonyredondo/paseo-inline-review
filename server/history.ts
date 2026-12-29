@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
 import type { PluginHandlerContext, PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import {
-  atDestination, checkHistoryPage, collectTurnEnd, HistoryChanged, readerChanged, readerPassage, READER_LIMIT, READER_PAGES,
-  type HistoryPage, type HistoryRequest, type HistoryScope, type HistoryUpdate,
+  appendReaderHints, atDestination, checkHistoryPage, collectReaderHint, collectTurnEnd, HistoryChanged,
+  readerChanged, readerPassage, READER_LIMIT, READER_PAGES, toolStatus,
+  type HistoryPage, type HistoryRequest, type HistoryScope, type HistoryUpdate, type ReaderHint, type ReaderQuestion,
 } from "../shared/history.ts";
+import { questionPreview } from "../shared/reader-question.ts";
 
 type Item = HistoryPage["entries"][number]["item"];
 
@@ -31,7 +33,7 @@ function projectItem(item: Item, reader: boolean, compact = false): Item | undef
     } };
   }
   if (type === "tool_call") return {
-    type, name: item.name, status,
+    type, name: item.name, status: toolStatus(item),
     callId: !compact || agentMessage?.event === "message" ? item.callId : undefined,
     agentMessage: agentMessage && { event: agentMessage.event },
   };
@@ -43,11 +45,15 @@ export function projectHistory(page: HistoryPage, view: HistoryRequest["view"], 
   const reader = view === "reader";
   const entries: HistoryPage["entries"] = [];
   const ends = reader ? new Map<string, number | null>() : undefined;
+  const hints: ReaderHint[] = [];
   let { startCursor, hasOlder } = page;
   for (let i = page.entries.length - 1; i >= 0; i--) {
     const { item, seqStart, seqEnd, timestamp, turnId } = page.entries[i];
     if (reader && cursor && seqEnd >= cursor.seq) continue;
-    if (ends) collectTurnEnd(ends, page.entries[i]);
+    if (ends) {
+      collectReaderHint(hints, ends, page.entries[i]);
+      collectTurnEnd(ends, page.entries[i]);
+    }
     const projected = projectItem(item, reader, compact);
     if (!projected) continue;
     if (compact && !reader && item.type === "tool_call" && item.status === "running" &&
@@ -71,6 +77,7 @@ export function projectHistory(page: HistoryPage, view: HistoryRequest["view"], 
   return {
     agentId, epoch, startCursor, hasOlder, reset, gap, staleCursor, entries,
     agent: !reader && page.agent ? { status: page.agent.status } : undefined,
+    ...(hints.length && { hints }),
     ...(ends && { ends: [...ends], running: !cursor && (status === "running" || status === "initializing") || undefined,
       through: tail !== entries.at(-1)?.seqEnd ? tail : undefined }),
   };
@@ -86,6 +93,7 @@ export async function historyPage(input: HistoryRequest, { paseo }: Pick<PluginH
   const { agentId, view, readerPages, direction, cursor } = input;
   if (view === "reader" && direction === "before" && cursor && readerPages && input.limit === READER_LIMIT) {
     try {
+      if (input.questions) return await questionPage(agentId, cursor, readerPages, paseo);
       if (input.find) return await locateBlock(agentId, input.find, cursor, readerPages, paseo);
       const page = await readerPage(agentId, undefined, paseo, () => false, cursor, readerPages);
       if (!page) throw new Error("Missing reader page");
@@ -98,6 +106,31 @@ export async function historyPage(input: HistoryRequest, { paseo }: Pick<PluginH
     }
   }
   return singlePage(input, paseo);
+}
+
+// Use the reader snapshot's upper bound. Never walk the full conversation
+// unless the user asks for successive pages of the index.
+async function questionPage(agentId: string, cursor: NonNullable<HistoryRequest["cursor"]>,
+  budget: number, paseo: PluginHandlerContext["paseo"]): Promise<HistoryPage> {
+  const timeline = paseo.agents.ref(agentId).timeline;
+  const questions: ReaderQuestion[] = [];
+  const { epoch } = cursor;
+  for (let pages = 1; ; pages++) {
+    const page = await timeline.refetch({ direction: "before", cursor, limit: READER_LIMIT, projection: "projected" });
+    checkHistoryPage(page, agentId, cursor);
+    for (let i = page.entries.length - 1; i >= 0; i--) {
+      const { item, seqEnd, timestamp } = page.entries[i];
+      if (seqEnd >= cursor.seq || item.type !== "user_message") continue;
+      if (questions.length === 24) return { agentId, epoch, entries: [], pages, questions,
+        startCursor: { epoch, seq: questions.at(-1)!.seq }, hasOlder: true };
+      questions.push(questionPreview(seqEnd, timestamp, item.text ?? "", item.images?.length));
+    }
+    if (!page.hasOlder || pages === budget || questions.length >= 24) return {
+      agentId, epoch, entries: [], pages, questions, startCursor: page.startCursor, hasOlder: page.hasOlder,
+    };
+    if (!page.startCursor) throw new HistoryChanged("Missing timeline cursor");
+    cursor = page.startCursor;
+  }
 }
 
 // A jump needs just the intervening prompt boundaries to reconstruct Forward.
@@ -136,7 +169,7 @@ async function locateBlock(agentId: string, find: NonNullable<HistoryRequest["fi
   }
 }
 
-async function singlePage({ agentId, view, receipt, readerPages, find, ...options }: HistoryRequest, paseo: PluginHandlerContext["paseo"]) {
+async function singlePage({ agentId, view, receipt, readerPages, find, questions, ...options }: HistoryRequest, paseo: PluginHandlerContext["paseo"]) {
   const page = await paseo.agents.ref(agentId).timeline.refetch({ ...options, projection: "projected" });
   if (page.agentId !== agentId) throw new HistoryChanged("Timeline agent changed");
   if (view === "reader") checkHistoryPage(page, agentId, options.cursor);
@@ -154,6 +187,7 @@ async function readerPage(agentId: string, known: HistoryScope["resume"],
   paseo: PluginHandlerContext["paseo"], cancelled: () => boolean,
   cursor?: HistoryRequest["cursor"], maxPages = READER_PAGES): Promise<HistoryUpdate["page"]> {
   const chunks: HistoryPage["entries"][] = [];
+  const hints: ReaderHint[] = [];
   const ends = new Map<string, number | null>();
   let running: boolean | undefined, through: number | undefined;
   let size = 0;
@@ -162,6 +196,7 @@ async function readerPage(agentId: string, known: HistoryScope["resume"],
       cursor, limit: READER_LIMIT }, paseo);
     if (cancelled()) return;
     if (!chunks.length) { running = page.running; through = page.through; }
+    appendReaderHints(hints, ends, page.hints);
     for (const [id, seq] of page.ends ?? []) if (!ends.has(id)) ends.set(id, seq);
     chunks.push(page.entries);
     for (const { item } of page.entries) size += item.text?.length ?? item.agentMessage?.text?.length ?? item.message?.length ?? 0;
@@ -172,8 +207,9 @@ async function readerPage(agentId: string, known: HistoryScope["resume"],
       // visible assistant/tool already identifies the outcome on the client.
       page.running = running;
       page.through = through;
+      page.hints = hints.length ? hints : undefined;
       page.ends = [...ends];
-      if (known && entries[0]?.item.type === "user_message" && ends.size <= 1) {
+      if (known && !hints.some(hint => hint.kind === "failure") && entries[0]?.item.type === "user_message" && ends.size <= 1) {
         const tail = entries.findLast(row => row.item.type === "assistant_message" || row.item.type === "tool_call" || row.item.type === "error");
         if (tail?.item.type !== "assistant_message" || ends.values().next().value === tail.seqEnd) page.ends = undefined;
       }
@@ -213,22 +249,24 @@ export async function publishHistory({ agentId, view, resume, batch }: HistorySc
   let pending: HistoryUpdate[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   let characters = 0;
-  // The initial snapshot might end in a photo. Once we see a message,
-  // only track calls after possible images, keeping text-only chats compact.
-  let afterImage: boolean | undefined;
+  // Only a gallery or an agent delivery can introduce a tool disclosure.
+  // Keep the rest of the stream free of tool IDs.
+  let trackCalls: boolean | undefined;
   const activeTools = new Map<string, string>();
   function liveItem(item: Item, seq: number) {
     const row = projectItem(item, false, batch);
     if (!batch || !row) return row;
-    if (row.type !== "tool_call") {
-      afterImage = row.type === "assistant_message" && !!row.text?.includes("![");
+    if (item.agentMessage?.event === "message") {
+      trackCalls = true;
+    } else if (row.type !== "tool_call" && row.type !== "reasoning") {
+      trackCalls = row.type === "assistant_message" && !!row.text?.includes("![");
     } else if (item.callId && !item.agentMessage) {
       // Correlate updates with a short local key instead of provider IDs.
       // No more calls can fit in the client's 100-event live window.
-      if (afterImage && item.status === "running" && !activeTools.has(item.callId) && activeTools.size < 100) {
+      if (trackCalls && item.status === "running" && !activeTools.has(item.callId) && activeTools.size < 100) {
         activeTools.set(item.callId, String(seq));
       }
-      row.callId = afterImage === undefined ? outstandingKey(item.callId) : activeTools.get(item.callId);
+      row.callId = trackCalls === undefined ? outstandingKey(item.callId) : activeTools.get(item.callId);
       if (item.status !== "running") activeTools.delete(item.callId);
     }
     return row;
@@ -250,7 +288,7 @@ export async function publishHistory({ agentId, view, resume, batch }: HistorySc
       if (pending.length) flush();
       if (row.type !== "timeline" && row.type !== "ready") {
         activeTools.clear();
-        afterImage = row.type === "turn_started" ? false : undefined;
+        trackCalls = row.type === "turn_started" ? false : undefined;
       }
       publish(row);
     }

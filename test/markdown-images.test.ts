@@ -979,6 +979,26 @@ test("gallery downloads match file-preview support and require a local target", 
   hooks.platform.OS = "web";
 });
 
+test("landscape comparison fits in one header and comments on the displayed shot", () => {
+  const fixture = new GalleryFixture(true);
+  try {
+    let selected: number | undefined;
+    fixture.props.onImageComment = (_: unknown, index: number) => { selected = index; };
+    fixture.press("Enlarge image");
+    const modal = () => descendants(fixture.tree).find(node => node.type === "SafeAreaView")!;
+    (modal().props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width: 568, height: 320 } } });
+    fixture.render();
+    fixture.press("Pin to compare");
+    fixture.press("Next image", modal());
+    const header = (modal().props.children as { props: { children: unknown[] } }[])[0];
+    assert.equal(header.props.children.filter(Boolean).length, 1);
+    fixture.press("Switch to A · Photo 1");
+    fixture.press("Switch to B · Photo 2");
+    fixture.press("Comment on photo 2 · B");
+    assert.equal(selected, 1);
+  } finally { fixture.dispose(); }
+});
+
 test("the viewer moves its controls to the sides on short screens without losing the selection", async () => {
   const fixture = new GalleryFixture(true);
   try {

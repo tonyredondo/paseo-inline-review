@@ -34,6 +34,7 @@ type MarkdownReviewProps = {
   streaming?: boolean;
   onTargetPress?: (target: ReviewTarget, event?: unknown, explicit?: boolean) => void;
   targetExtras?: (path: number[]) => ReactNode;
+  imageNotes?: (path: number[], offset: number) => { activeImage?: number; notes?: ReadonlySet<number> };
   blockPath?: number[];
   editingPath?: readonly number[];
   onBlocked?(): void;
@@ -1022,6 +1023,7 @@ export function MarkdownText({
   compiled: suppliedDocument,
   onTargetPress,
   targetExtras,
+  imageNotes,
   blockPath = [],
   editingPath,
   onBlocked,
@@ -1062,6 +1064,7 @@ export function MarkdownText({
   compiled?: CompiledMarkdown;
   onTargetPress?: MarkdownReviewProps["onTargetPress"];
   targetExtras?: MarkdownReviewProps["targetExtras"];
+  imageNotes?: MarkdownReviewProps["imageNotes"];
   blockPath?: number[];
   editingPath?: MarkdownReviewProps["editingPath"];
   onBlocked?: MarkdownReviewProps["onBlocked"];
@@ -1124,7 +1127,7 @@ export function MarkdownText({
           );
         }
         const blockPress = blockTarget ? (event?: unknown) => onTargetPress?.(blockTarget, event) : undefined;
-        const nestedReview = { streaming, onTargetPress, targetExtras, annotatedTargets, editingPath, onBlocked, blockPath: path };
+        const nestedReview = { streaming, onTargetPress, targetExtras, imageNotes, annotatedTargets, editingPath, onBlocked, blockPath: path };
         const markedCells = block.kind === "table" ? new Set((annotatedTargets ?? []).flatMap(target =>
           target.kind === "table-cell" && isReviewTargetAtPath(target, path) ? [`${target.row}:${target.column}`] : [],
         )) : null;
@@ -1385,6 +1388,7 @@ export function MarkdownText({
                     key={galleryKey}
                     images={gallery?.images ?? pendingImages}
                     position={gallery?.position}
+                    {...imageNotes?.(path, offset)}
                     theme={theme}
                     compact={compact}
                     resolveFile={localFileResolver}

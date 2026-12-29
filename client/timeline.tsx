@@ -9,8 +9,9 @@ import {
   Shortcut,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useAgent } from "@getpaseo/plugin/client";
+import { useAgent, useWorkspaceLayout } from "@getpaseo/plugin/client";
 import { useUserImageLoader } from "./use-user-images";
+import { reviewPromptKey } from "../shared/history";
 import { useHistorySource } from "./use-history-source";
 import { classifyLocalFileLink, compactQuotedImages, type LocalFileTarget } from "../shared/markdown-parse";
 import { CommentInput } from "./comment-input";
@@ -19,7 +20,7 @@ import { TimelinePeer, agentMessageSchema, LocalReport } from "./agent-message";
 import { MessageDisclosure, timestampLabel, useMessageDisclosure, type MessageCardProps } from "./message-disclosure";
 import { FileRequest } from "./panel";
 import { useCopy } from "./use-copy";
-import { useReviewAgent, useReviewReadStatus } from "./use-review";
+import { useReviewAgent, useReviewMatches, useReviewReadStatus } from "./use-review";
 import { readStatus, retryRead } from "./review-sync";
 import {
   getTurnFinalCardPosition,
@@ -71,27 +72,29 @@ import {
   subscribe as subscribeComments,
   relocateComment,
   removeComment,
+  reopenComment,
   subscribeCommentsForSource,
   editConflict,
   saveCommentEdit,
 } from "./review-store";
 import { compileMarkdown, completedSourceKey, type CompiledMarkdown } from "./markdown-compile";
 import { singleLineTokens } from "./markdown-line";
-import { buildReadingPlan, type ReadingRow } from "./reading-sections";
+import { buildReadingPlan, type ReaderSections, type ReadingRow } from "./reading-sections";
 import { useReading, type CommentLayouts } from "./reading";
 import { MarkdownText, renderReviewLine } from "./markdown";
 import { HtmlPreviewButton, isHtmlDocument } from "./html-preview";
 import { retainUserImages } from "./user-image-store";
 import { subscribeTimelineUsers, timelineUser } from "./timeline-users";
 import { UserImageAttachments } from "./user-image-attachments";
-import { bindGalleryTools, centerEditor, hasTouchInput, messageCardSpacing, useDisclosureHeader } from "./web";
+import { centerEditor, hasTouchInput, messageCardSpacing } from "./web";
 import { createStableParagraphs, locateDraft } from "./paragraph-stream";
 import { createStreamingTextCoalescer } from "./stream-text";
 import { HostCardController } from "./host-card-controller";
 import type { HostCardAnchorRef, WideFrameLease } from "./host-cards";
 import { isReviewTargetAtPath } from "../shared/review-target";
 import { finalCardHoverStore } from "./final-card-hover";
-import { gallerySource, type GalleryTools, type TimelineGallery } from "./timeline-gallery";
+import { ToolSummary } from "./tool-summary";
+import { gallerySource, type TimelineGallery } from "./timeline-gallery";
 
 /** Data for the dotted compaction divider replacing the host's hairline. */
 const compactionDividerSchema = z.object({
@@ -145,47 +148,6 @@ function useTimelineGallery(scope: string, id: string | null, text: string, para
     source ? subscribeTimelineGallery(scope, source, listener) : () => {}, [scope, source]);
   const read = useCallback(() => source && getTimelineGallery(scope, source), [scope, source]);
   return useSyncExternalStore(subscribe, read, read);
-}
-
-function GalleryToolSummary({ tools, theme, compact }: { tools: GalleryTools; theme: PluginTheme; compact: boolean }) {
-  const t = useReviewTranslation();
-  const [visible, setVisible] = useState(false);
-  const [open, setOpen] = useState<boolean>();
-  const [hovered, setHovered] = useState(false);
-  const { header, toggle } = useDisclosureHeader(!!open, setOpen);
-  useLayoutEffect(() => bindGalleryTools(header.current, tools, open, (show, preserve) => {
-    if (preserve) setOpen(true);
-    setVisible(show);
-  }), [header, tools, open]);
-  const counts = [
-    tools.commands && t("galleryCommands", { count: tools.commands }),
-    tools.others && t("galleryTools", { count: tools.others }),
-  ].filter(Boolean).join(" · ");
-  const label = tools.failed ? counts + " · " + t("galleryFailures", { count: tools.failed }) : counts;
-  const { colors } = theme;
-  const ink = readableInk(colors.foregroundMuted, colors.surface2);
-  const danger = readableInk(colors.statusDanger, colors.surface2);
-  const fontSize = theme.fontSize?.sm ?? 12;
-  return (
-    <Pressable ref={header} testID="inline-review-gallery-tools" accessibilityRole="button"
-      accessibilityLabel={label} aria-expanded={!!open} onPress={toggle}
-      onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
-      style={({ pressed }) => ({
-        display: visible ? "flex" : "none", flexDirection: "row", alignItems: "center",
-        alignSelf: "flex-start", maxWidth: "100%", gap: compact ? 5 : 8, minHeight: 44,
-        // The host and the measured photo markers still separate these rows.
-        marginBottom: -16, borderRadius: 10, paddingHorizontal: compact ? 5 : 10, paddingVertical: 6,
-        backgroundColor: pressed || hovered ? colors.surface2 : colors.surface1,
-      })}>
-      <Icon name="Wrench" size={15} color={ink} />
-      <Text style={{ color: ink, fontSize, flexShrink: 1 }}>{counts}</Text>
-      {tools.failed > 0 && <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-        <Icon name="TriangleAlert" size={14} color={danger} />
-        <Text style={{ color: danger, fontSize, fontWeight: "600" }}>{tools.failed}</Text>
-      </View>}
-      <Icon name={open ? "ChevronUp" : "ChevronDown"} size={16} color={ink} />
-    </Pressable>
-  );
 }
 
 let nextMessageSourceKey = 1;
@@ -497,6 +459,19 @@ function ParagraphWithBlocks({
   };
   const markdown = gallery && gallery.owner.id !== messageId ? targetExtras([0]) : (
     <MarkdownText
+      imageNotes={activeTarget?.kind === "image" || resolvedTargets.length ? (path, offset) => {
+        const imageAt = (id: string | null | undefined, index: number) =>
+          (gallery?.byId.get(id ?? "")?.offset ?? 0) + index - offset;
+        const notes = new Set<number>();
+        for (const { comment, target } of resolvedTargets) {
+          if (comment.status === "pending" && target.kind === "image" && isReviewTargetAtPath(target, path)) {
+            notes.add(imageAt(comment.messageId, target.imageIndex));
+          }
+        }
+        const activeImage = activeTarget?.kind === "image" && isReviewTargetAtPath(activeTarget, path)
+          ? imageAt(editing?.galleryId ?? editing?.original?.messageId ?? messageId, activeTarget.imageIndex) : undefined;
+        return { activeImage, notes };
+      } : undefined}
       gallery={gallery && { images: gallery.images, position: gallery.position, comment: selected => {
         const anchor = gallery.anchor(selected);
         if (anchor) onSetEditing({ ...anchor, draft: "" });
@@ -879,11 +854,42 @@ function UserMessageCard({
   );
 }
 
-export function SentReviewCard(props: MessageCardProps<SentReviewData>) {
+type SentProps = MessageCardProps<SentReviewData> & { after?: () => void; startOpen?: boolean };
+
+function ChatFollowup({ props, color }: { props: SentProps; color: string }) {
+  const workspaceId = useAgent(props.agentId, agent => agent.workspaceId);
+  return workspaceId ? <ReviewLink {...{ props, color, workspaceId }} /> : null;
+}
+
+function ReviewLink({ props, color, workspaceId }: { props: SentProps; color: string; workspaceId: string }) {
+  const workspace = useWorkspaceLayout(workspaceId);
+  const t = useReviewTranslation();
+  const toast = useToast();
+  function open() {
+    const { messageId, text } = props.item.data;
+    const reviewKey = reviewPromptKey(messageId, text, props.timestamp.getTime());
+    try {
+      workspace.open({ panelId: "resume", params: { agentId: props.agentId, reviewKey } }, { placement: { type: "focused" } });
+    } catch { toast.error(t("historyError")); }
+  }
+  return <FollowupButton color={color} after={open} />;
+}
+
+function FollowupButton({ after, color }: { after?: () => void; color: string }) {
+  const t = useReviewTranslation();
+  return after ? <Pressable accessibilityRole="button" onPress={after}
+    style={{ flexDirection: "row", alignItems: "center", gap: 7, minHeight: 44 }}>
+    <Icon name="ArrowDownRight" color={color} size={16} />
+    <Text style={{ color, fontWeight: "500", flexShrink: 1 }}>{t("afterReview")}</Text>
+  </Pressable> : <Text style={{ color, paddingVertical: 8 }}>{t("noResult")}</Text>;
+}
+
+export function SentReviewCard(props: SentProps) {
   const { item, theme } = props;
   const t = useReviewTranslation();
   const parsed = useMemo(() => parseReviewMessage(item.data.text), [item.data.text]);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(!!props.startOpen);
+  const matches = useReviewMatches(open ? props.agentId : undefined, parsed.entries, props.timestamp.getTime());
   const row = useMessageDisclosure("review", props, item.data.messageId, open, setOpen);
   const { ink, muted, background, border, quote } = row;
   const content = theme.fontSize?.content ?? 14;
@@ -955,9 +961,12 @@ export function SentReviewCard(props: MessageCardProps<SentReviewData>) {
     <MessageDisclosure row={row} title={t("commentCount", { count })}>
       {open || count === 0 ? (
         <>
+          {count > 0 && (props.inReader ? <FollowupButton color={ink} after={props.after} /> :
+            <ChatFollowup props={props} color={ink} />)}
           {parsed.note.length > 0 && passage(parsed.note, [styles.comment, { paddingVertical: 11 }])}
           {parsed.entries.map((entry, index) => {
             const codeQuote = parseCodeReviewQuote(entry.quote);
+            const record = matches?.[index];
             return (
               <View key={index} style={[styles.entry, index > 0 || parsed.note ? styles.entryBorder : null]}>
                 {codeQuote ? (
@@ -996,6 +1005,14 @@ export function SentReviewCard(props: MessageCardProps<SentReviewData>) {
                   </View>
                 )}
                 {passage(entry.comment, styles.comment)}
+                {matches && (record?.status === "sent" ? <Pressable accessibilityRole="button"
+                  accessibilityLabel={t("reopenNote", { index: index + 1 })} onPress={() => {
+                    if (readStatus(props.agentId) === "ready") reopenComment(record);
+                  }} style={{ flexDirection: "row", gap: 6, alignItems: "center", alignSelf: "flex-start", minHeight: 40 }}>
+                    <Icon name="RotateCcw" size={14} color={ink} /><Text style={{ color: ink }}>{t("reopen")}</Text>
+                  </Pressable> : <Text style={{ color: record ? ink : muted, fontSize: quoteSize }}>
+                    {t(record ? "reopened" : "unavailableReview")}
+                  </Text>)}
               </View>
             );
           })}
@@ -1230,7 +1247,7 @@ function ReviewAssistantMessage({
         ) : null}
         {review.body}
         {layout.platform === "web" && !follower && gallery?.tools && (
-          <GalleryToolSummary key={gallery.tools.turnId} tools={gallery.tools} theme={theme} compact={layout.compact} />
+          <ToolSummary key={gallery.tools.turnId} tools={gallery.tools} theme={theme} compact={layout.compact} />
         )}
       {reading.footer ? (
         <View pointerEvents="box-none" style={{ position: "absolute", bottom: 0, left: spacing.padding, right: 136,
@@ -1278,6 +1295,9 @@ function DraftFields({ draft, children }: {
 // Keep the draft with this panel's slice, never with the global chat index.
 export type ReviewSlice = {
   offset: number;
+  sections?: ReaderSections;
+  comment?: (anchor: CommentAnchor & { galleryId?: string }) => void;
+  mounted?: boolean;
   paragraphs?: string[];
   groups?: WeakMap<ReviewComment[], CommentGroups>;
   editor?: Editor | null;
@@ -1384,11 +1404,12 @@ export function useReplyReview({
   // If the passage vanishes, keep one editable copy below the answer. Save
   // still quotes the original passage, never the text now occupying its slot.
   const editing = resolved ?? anchor;
-  const plan = useMemo(() => canSection && finalCardText !== null && matchesFinalText(data.text, finalCardText)
-    ? buildReadingPlan(all, refs, data.messageId ?? commentKey, data.text) : null,
-    [canSection, finalCardText, data.text, all, refs, data.messageId, commentKey]);
+  const plan = useMemo(() => slice?.sections?.plan ?? (canSection && finalCardText !== null && matchesFinalText(data.text, finalCardText)
+    ? buildReadingPlan(all, refs, data.messageId ?? commentKey, data.text) : null),
+    [slice, canSection, finalCardText, data.text, all, refs, data.messageId, commentKey]);
   const reading = useReading(plan, turnScopeId, plan ? JSON.stringify([data.messageId, commentKey]) : "",
-    byParagraph, resolved, { theme, compact: layout.compact });
+    byParagraph, resolved, { theme, compact: layout.compact }, slice?.sections);
+  useLayoutEffect(() => { slice?.sections?.edit(slice.offset, resolved); }, [slice, resolved]);
   const toast = useToast();
   const conflict = editing?.original ? editConflict(editing.original) : false;
   const editorView = useRef<View | null>(null);
@@ -1414,6 +1435,11 @@ export function useReplyReview({
     setFocusEditor(true);
     setEditor({ id: ++nextEditorId, anchor, atOpen: stream.text, draft: createCommentDraft(draft), trigger });
   }, [conflict, onBlocked, stream]);
+  useLayoutEffect(() => {
+    if (!slice) return;
+    slice.comment = anchor => openEditor({ ...anchor, draft: "" });
+    return () => { slice.comment = undefined; };
+  }, [slice, openEditor]);
   function closeEditor() {
     // Paragraph gestures have no button, and a moved or deleted card can unmount its own.
     if (layout.platform === "web") editor?.trigger?.current?.focus();
@@ -1526,7 +1552,8 @@ export function useReplyReview({
         paragraphIndex: editing.paragraphIndex,
         itemIndex: editing.itemIndex ?? null,
         codeAnchor: editing.codeAnchor ?? null,
-        target: editing.target ?? null,
+        target: editing.target?.kind === "image" && editingSource?.offset
+          ? { ...editing.target, galleryOffset: editingSource.offset } : editing.target ?? null,
         paragraphText: editing.paragraphText,
         text: draft.trim(),
         sourceKey: data.messageId === null || (fragmentRole !== "only" && data.phase === "complete") ? commentKey : null,
@@ -1608,7 +1635,7 @@ export function useReplyReview({
         <ReviewParagraph
           key={index}
           paragraph={paragraph}
-          reading={reading.rows?.[index]}
+          reading={reading.rows?.[index + offset]}
           onToggleSection={reading.rows ? reading.toggle : undefined}
           commentLayouts={anchors ?? (byParagraph.has(index + offset) ? reading.commentLayouts : undefined)}
           gallery={gallery}

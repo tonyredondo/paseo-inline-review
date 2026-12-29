@@ -1,6 +1,6 @@
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode, type RefObject } from "react";
 import { Pressable, Text, View } from "react-native";
 import { readerRowMargins, useActivityMargins } from "./card-spacing";
 import { messageColors, readableInk, withAlpha } from "./colors";
@@ -8,7 +8,10 @@ import { turnFinalScopeKey } from "./turn-final-store";
 import { useReviewTranslation } from "./translations";
 import { messageCardSpacing, useDisclosureHeader } from "./web";
 
-export type MessageCardProps<Data = unknown> = PluginTimelineItemProps<Data> & { inReader?: boolean };
+export type MessageCardProps<Data = unknown> = PluginTimelineItemProps<Data> & {
+  inReader?: boolean;
+  rowRef?: RefObject<View | null>;
+};
 
 export function timestampLabel(timestamp: Date): string {
   return timestamp.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -17,7 +20,7 @@ export function timestampLabel(timestamp: Date): string {
 // Callers own expansion so a change in sender lookup cannot close the message.
 export function useMessageDisclosure(
   kind: "peer" | "review",
-  { theme, layout, timestamp, host, agentId, inReader }: MessageCardProps,
+  { theme, layout, timestamp, host, agentId, inReader, rowRef }: MessageCardProps,
   id: string | null,
   open: boolean,
   setOpen: (open: boolean) => void,
@@ -32,7 +35,7 @@ export function useMessageDisclosure(
     const colors = messageColors(kind, surface0);
     return { ...colors, muted: readableInk(foregroundMuted, colors.badge) };
   }, [kind, surface0, foregroundMuted]);
-  return { kind, theme, layout, timestamp, margins, open, header, toggle, ...palette };
+  return { kind, theme, layout, timestamp, margins, open, header, toggle, rowRef: inReader ? undefined : rowRef, ...palette };
 }
 
 export function MessageDisclosure({ row, title, children, peers }: {
@@ -58,7 +61,7 @@ export function MessageDisclosure({ row, title, children, peers }: {
   const showLabel = !(review || peers) || textWidth >= 16 * small;
   const label = review ? t(textWidth < 20 * small ? "review" : "sentCard") : t(peers ? "peerGroup" : "peerAgent");
   return (
-    <View testID={review ? "inline-review-sent" : "inline-review-agent-message"} style={{
+    <View ref={row.rowRef} testID={review ? "inline-review-sent" : "inline-review-agent-message"} style={{
       alignSelf: "stretch", ...row.margins,
       minWidth: 0, borderRadius: 10, backgroundColor: background,
       borderWidth: 1, borderColor: focused ? ink : border,

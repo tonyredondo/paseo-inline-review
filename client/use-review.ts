@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import { useAgent, usePaseo, type PluginWorkspaceLayout } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
-import { orderReviewComments } from "../shared/review";
+import { orderReviewComments, type ParsedReview, type ReviewComment } from "../shared/review";
+import { reviewMatches } from "./review-followup";
 import { readStatus, retainReviewAgent, subscribeReviewSync } from "./review-sync";
 import { getCommentsForAgent, getPendingCount, subscribe } from "./review-store";
 import { isReviewBusy, sendReview, subscribeReviewBusy } from "./review-actions";
@@ -11,8 +12,8 @@ export function openReview(layout: PluginWorkspaceLayout, agentId: string) {
   layout.open({ panelId: "review", params: { agentId } }, { placement: { type: "beside" } });
 }
 
-export function useReviewAgent(agentId: string) {
-  useEffect(() => retainReviewAgent(agentId), [agentId]);
+export function useReviewAgent(agentId?: string) {
+  useEffect(() => agentId ? retainReviewAgent(agentId) : undefined, [agentId]);
 }
 
 // Timeline rows without an active edit need no subscription to read status.
@@ -25,6 +26,16 @@ export function useReviewReadStatus(agentId?: string) {
 function useReviewSubscription(agentId: string) {
   useReviewAgent(agentId);
   return useCallback((listener: () => void) => subscribe(agentId, listener), [agentId]);
+}
+
+const empty: ReviewComment[] = [];
+export function useReviewMatches(agentId: string | undefined, entries: ParsedReview["entries"], sentAt: number) {
+  useReviewAgent(agentId);
+  const status = useReviewReadStatus(agentId);
+  const listen = useCallback((listener: () => void) => agentId ? subscribe(agentId, listener) : () => {}, [agentId]);
+  const comments = useSyncExternalStore(listen, () => agentId ? getCommentsForAgent(agentId) : empty);
+  return useMemo(() => agentId && status === "ready" ? reviewMatches(entries, comments, sentAt) : undefined,
+    [agentId, status, entries, comments, sentAt]);
 }
 
 export function usePendingCount(agentId: string) {

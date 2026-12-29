@@ -2,10 +2,10 @@ import { useReviewTranslation } from "./translations";
 import { useStepFocus } from "./web";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Image, PanResponder, Platform, Pressable, Text, View, type GestureResponderEvent, type ViewStyle } from "react-native";
 
-type Position = { scale: number; x: number; y: number };
+import { fitView, relativeView, type SharedZoom, type ZoomPosition as Position } from "./compare";
 type Size = { width: number; height: number };
 type Point = { x: number; y: number };
 type Gesture = { position: Position; point: Point; distance: number; touches: number; pinched: boolean };
@@ -24,14 +24,15 @@ function contact(event: GestureResponderEvent): { point: Point; distance: number
   };
 }
 
-/** One loaded image owns its zoom. Navigation/remount resets it to fit. */
-export function ZoomableImage({ uri, label, theme, onError, onNavigate, sideControlWidth }: {
+/** Only an explicitly pinned comparison shares a point across navigation. */
+export function ZoomableImage({ uri, label, theme, onError, onNavigate, sideControlWidth, zoom }: {
   uri: string;
   label: string;
   theme: PluginTheme;
   onError(): void;
   onNavigate?(direction: -1 | 1): void;
   sideControlWidth?: number;
+  zoom?: SharedZoom;
 }) {
   const t = useReviewTranslation();
   const [frame, setFrame] = useState<Size>({ width: 0, height: 0 });
@@ -50,6 +51,13 @@ export function ZoomableImage({ uri, label, theme, onError, onNavigate, sideCont
   }, [uri, onError]);
   const ratio = source ? Math.min(frame.width / source.width, frame.height / source.height) : 1;
   const fitted = source ? { width: source.width * ratio, height: source.height * ratio } : frame;
+  useLayoutEffect(() => {
+    if (!source || !frame.width || !frame.height) return;
+    const value = zoom?.current ? fitView(zoom.current, fitted, frame) : FIT;
+    current.current = value;
+    setPosition(value);
+    gesture.current = null;
+  }, [zoom, source?.width, source?.height, frame.width, frame.height]);
   const update = (next: Position): void => {
     const scale = Math.max(1, Math.min(MAX_ZOOM, next.scale));
     const value = {
@@ -58,6 +66,7 @@ export function ZoomableImage({ uri, label, theme, onError, onNavigate, sideCont
       y: clamp(next.y, Math.max(0, (fitted.height * scale - frame.height) / 2)),
     };
     current.current = value;
+    if (zoom) zoom.current = relativeView(value, fitted);
     setPosition(value);
   };
   const rebase = (event: GestureResponderEvent): void => {
@@ -108,7 +117,7 @@ export function ZoomableImage({ uri, label, theme, onError, onNavigate, sideCont
     },
     onPanResponderTerminate: () => { gesture.current = null; },
     onPanResponderTerminationRequest: () => false,
-  }), [frame.width, frame.height, fitted.width, fitted.height, onNavigate]);
+  }), [frame.width, frame.height, fitted.width, fitted.height, onNavigate, zoom]);
   const buttonStyle = { width: 44, height: 44, borderRadius: 8, alignItems: "center" as const, justifyContent: "center" as const, backgroundColor: theme.colors.surface2 };
   const zoomButton = (step: 1 | -1) => {
     const disabled = position.scale === (step === 1 ? MAX_ZOOM : 1);
@@ -133,9 +142,6 @@ export function ZoomableImage({ uri, label, theme, onError, onNavigate, sideCont
         onLayout={(event) => {
           const { width, height } = event.nativeEvent.layout;
           setFrame({ width, height });
-          current.current = FIT;
-          setPosition(FIT);
-          gesture.current = null;
         }}
         style={[{ flex: 1, overflow: "hidden" }, Platform.OS === "web" ? { touchAction: "none" } as ViewStyle : null]}
       >

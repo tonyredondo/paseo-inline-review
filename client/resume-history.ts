@@ -1,7 +1,7 @@
 import type { UserImageResult } from "../shared/review.ts";
 import {
-  atDestination, checkHistoryPage, collectTurnEnd, HistoryChanged, READER_LIMIT, READER_PAGES,
-  type HistoryPage, type ReaderDestination,
+  appendReaderHints, atDestination, checkHistoryPage, collectReaderHint, collectTurnEnd, HistoryChanged, READER_LIMIT, READER_PAGES, reviewPromptKey,
+  type HistoryPage, type ReaderDestination, type ReaderHint,
 } from "../shared/history.ts";
 import { completedSourceKey, visibleReplyText } from "../shared/assistant.ts";
 
@@ -23,9 +23,10 @@ type Entry = {
 };
 export type HistorySource = {
   refetch(input: { direction: "tail" | "before"; cursor?: Cursor; projection: "projected"; limit: number;
-    readerPages?: number; find?: ReaderDestination }): Promise<{
+    readerPages?: number; find?: ReaderDestination; questions?: boolean }): Promise<{
     agentId: string; epoch: string; hasOlder: boolean; startCursor: Cursor | null;
     reset?: boolean; gap?: boolean; staleCursor?: boolean; entries: Entry[]; pages?: number;
+    hints?: HistoryPage["hints"]; questions?: HistoryPage["questions"];
     ends?: HistoryPage["ends"]; running?: boolean; through?: number; agent?: HistoryPage["agent"]; route?: HistoryPage["route"];
   }>;
 };
@@ -34,7 +35,8 @@ export type ReaderRow = {
   seq: number;
   timestamp?: string;
   text: string;
-  kind: "user" | "reply" | "peer" | "error";
+  kind: "user" | "reply" | "peer" | "error" | "failure";
+  photoGroup?: string;
   result?: boolean;
   images?: UserImageResult["images"];
   messageId?: string;
@@ -47,6 +49,10 @@ export type ReaderDirection = "previous" | "next";
 export type ReaderStep = ReaderDirection | ReaderDestination;
 type Block = { kind: "ready"; epoch: string; rows: ReaderRow[]; position: ReaderPosition; hasPrevious: boolean };
 export type SearchResult = { kind: "empty" | "older" | "cancelled" | "missing" } | Block;
+
+export function reviewKey(row: ReaderRow) {
+  return reviewPromptKey(row.messageId, row.text, Date.parse(row.timestamp ?? ""));
+}
 
 export function matchesReply(row: ReaderRow, target: { messageId?: string | null; sourceKey?: string | null }) {
   return row.kind === "reply" && (target.messageId != null ? row.messageId === target.messageId
@@ -70,6 +76,27 @@ function message({ seqEnd: seq, timestamp, item }: Entry): ReaderRow | null {
   return null;
 }
 
+// Both streams are newest first. Hints contain no message text and never
+// replace the identities used to save or locate comments.
+function applyHints(rows: ReaderRow[], hints: ReaderHint[], active?: string) {
+  if (!hints.length) return rows;
+  const output: ReaderRow[] = [];
+  let i = 0, group = 0;
+  for (const row of rows) {
+    while (i < hints.length && hints[i].seq >= row.seq) {
+      const { kind, seq, turnId, timestamp } = hints[i++];
+      if (kind === "photo") {
+        if (row.seq === seq && turnId) row.photoGroup = group + "/" + turnId;
+      } else {
+        group++;
+        if (kind === "failure" && (turnId || "") !== active) output.push({ kind, seq, timestamp, text: "" });
+      }
+    }
+    output.push(row);
+  }
+  return output;
+}
+
 /**
  * One search belongs to one open panel and one host-bound timeline handle.
  * Walk backwards until a real user row, retaining no tool output or reasoning.
@@ -90,7 +117,7 @@ export function createResumeSearch(timeline: HistorySource, agentId: string, res
     const cursor = target ? { epoch: target.epoch, seq: target.until }
       : next ? { epoch: next.epoch, seq: next.seq } : undefined;
     return { direction, cursor, until: cursor?.seq, next, target: find ? undefined : target, find, rows: [] as ReaderRow[],
-      ends: new Map<string, number | null>(), running: target?.running ?? false };
+      hints: [] as ReaderHint[], ends: new Map<string, number | null>(), running: target?.running ?? false };
   }
   // Keep the last few small blocks in this panel only. Never cache mounted
   // cells, editors or image data. Large reports can be read by cursor again.
@@ -107,7 +134,7 @@ export function createResumeSearch(timeline: HistorySource, agentId: string, res
     if (recent.size > 4) recent.delete(recent.keys().next().value!);
   }
   async function scan(request: ReturnType<typeof start>): Promise<SearchResult> {
-    const { rows, target, ends } = request;
+    const { rows, target, ends, hints } = request;
     let remaining = READER_PAGES;
     while (remaining > 0) {
       if (cancelled) return { kind: "cancelled" };
@@ -116,7 +143,8 @@ export function createResumeSearch(timeline: HistorySource, agentId: string, res
       if (cached && !find) return cached;
       if (find) {
         for (const block of recent.values()) {
-          if ("prompt" in find ? block.position.seq === find.prompt : block.rows.some(row => matchesReply(row, find))) return block;
+          if ("prompt" in find ? block.position.seq === find.prompt : "reviewKey" in find
+            ? reviewKey(block.rows[0]) === find.reviewKey : block.rows.some(row => matchesReply(row, find))) return block;
         }
       }
       const page = await timeline.refetch({
@@ -161,10 +189,12 @@ export function createResumeSearch(timeline: HistorySource, agentId: string, res
         const tail = page.through ?? page.entries.at(-1)?.seqEnd;
         if (tail !== undefined) request.until = tail + 1;
       }
+      appendReaderHints(hints, ends, page.hints);
       if (page.ends) for (const [id, seq] of page.ends) if (!ends.has(id)) ends.set(id, seq);
       for (let i = page.entries.length - 1; i >= 0; i--) {
         const entry = page.entries[i];
         if (cursor && entry.seqEnd >= cursor.seq) continue;
+        if (!page.ends && !page.hints) collectReaderHint(hints, ends, entry);
         if (!page.ends) collectTurnEnd(ends, entry);
         const row = message(entry);
         if (!row) continue;
@@ -181,7 +211,8 @@ export function createResumeSearch(timeline: HistorySource, agentId: string, res
           const outcomes = new Set(ends.values());
           if (request.running) outcomes.delete(ends.values().next().value ?? null);
           for (const reply of rows) if (reply.kind === "reply" && outcomes.has(reply.seq)) reply.result = true;
-          return { kind: "ready", epoch, rows: rows.reverse(), hasPrevious, position: location };
+          const active = request.running ? ends.keys().next().value : undefined;
+          return { kind: "ready", epoch, rows: applyHints(rows, hints, active).reverse(), hasPrevious, position: location };
         }
       }
       if (!page.hasOlder) {
@@ -212,5 +243,5 @@ export function createResumeSearch(timeline: HistorySource, agentId: string, res
       return result;
     } finally { reading = false; }
   }
-  return { read, cancel() { cancelled = true; recent.clear(); pending = undefined; } };
+  return { read, recent: () => [...recent.values()], cancel() { cancelled = true; recent.clear(); pending = undefined; } };
 }

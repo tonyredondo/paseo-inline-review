@@ -121,3 +121,33 @@ test("comments retain their original block, list and code positions across adjac
   assert.deepEqual(editing.slice(5), [null, null, null]);
   assert.deepEqual(cell.target && "path" in cell.target && cell.target.path, [7]);
 });
+
+test("Resume slices share section expansion, comment jumps and the current editor without changing other answers", async () => {
+  const { readerSections } = await import("../client/reading-sections.ts");
+  const document = plan("## One\n\n" + "report ".repeat(600) + "\n\n## Two\n\nHere.\n\n## Three\n\nNotes.")!;
+  const a = readerSections(document, true);
+  const b = readerSections(document, true);
+  let changes = 0;
+  const stop = a.subscribe(() => changes++);
+  a.reveal(3);
+  assert.deepEqual([...a.current().expanded], [1]);
+  assert.equal(changes, 1);
+  assert.equal(b.current().expanded.size, 0);
+  const comments = new Map<number, ReviewComment[]>();
+  const first = a.project(comments);
+  assert.equal(first[1][0], "hidden");
+  assert.equal(first[3][0], null);
+  assert.equal(a.project(comments), first);
+  const edit = { paragraphIndex: 5, paragraphText: "Notes." };
+  a.edit(4, edit);
+  assert.equal(a.project(comments)[5][0], null);
+  a.edit(2, null);
+  assert.equal(a.project(comments)[5][0], null);
+  a.edit(4, null);
+  assert.ok(a.current().expanded.has(2));
+  stop();
+  a.choose(false, new Set());
+  a.reveal(1);
+  assert.equal(a.current().parts, false);
+  assert.equal(changes, 3);
+});

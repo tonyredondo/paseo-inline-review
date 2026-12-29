@@ -5,6 +5,7 @@ import { encodeBytes } from "./bytes";
 import { MAX_DOWNLOAD_BYTES } from "../shared/review";
 import { DownloadCancelledError } from "./file-download";
 import type { GalleryTools } from "./timeline-gallery";
+import type { PeerActivity, PeerSlot } from "./peer-groups";
 
 /** Use the device for hints and as a fallback for clicks without pointer metadata. */
 export function hasTouchInput(layout: PluginHostProps["layout"]) {
@@ -35,8 +36,27 @@ type Header = {
   scrollIntoView(options: { block: string; behavior: string }): void;
 };
 
-export function centerEditor(view: View | Text, block = "center") {
-  (view as unknown as Partial<Header>).scrollIntoView?.({ block, behavior: "instant" });
+export function centerEditor(view: View | Text, block = "center", inset?: number) {
+  const element = view as unknown as Partial<Header> & { style?: { scrollMarginTop: string } };
+  const style = inset !== undefined ? element.style : undefined;
+  const previous = style?.scrollMarginTop;
+  if (style) style.scrollMarginTop = inset + "px";
+  try { element.scrollIntoView?.({ block, behavior: "instant" }); }
+  finally { if (style) style.scrollMarginTop = previous ?? ""; }
+}
+
+// On mobile web a keyboard can resize the panel after the initial reveal.
+// Read bounds only on shrink, and never move a draft the user has left.
+export function revealClippedEditor(frame: View, editor: View) {
+  type Bounds = { getBoundingClientRect(): { top: number; bottom: number } };
+  const element = editor as unknown as Bounds & { ownerDocument?: { activeElement?: unknown }; contains(node: unknown): boolean };
+  const focused = element.ownerDocument?.activeElement;
+  if (!focused || !element.contains(focused)) return;
+  const panel = (frame as unknown as Bounds).getBoundingClientRect();
+  const box = element.getBoundingClientRect();
+  if (box.bottom > panel.bottom || box.top < panel.top) {
+    centerEditor(editor, box.bottom - box.top > panel.bottom - panel.top ? "end" : "center");
+  }
 }
 
 function chatPane(header: Header) {
@@ -57,7 +77,7 @@ type HostRow = {
   childElementCount: number;
   style: { display: string; minHeight: string };
 };
-type GalleryHeader = {
+type HostView = {
   closest(selector: string): HostRow | null;
   ownerDocument: { defaultView?: { MutationObserver?: new (update: () => void) => {
     observe(target: HostRow, options: object): void;
@@ -65,21 +85,115 @@ type GalleryHeader = {
   } } };
 };
 
+// Peers have their own virtualized host rows. Watch only direct insertions
+// and removals, once per pane, never the body of a streaming reply.
+const peerPanes = new WeakMap<HostRow, { listeners: Map<() => void, number>; disconnect(): void }>();
+
+export function peerSlot(view: unknown, callId: string): PeerSlot | undefined {
+  if (Platform.OS !== "web" || !view) return;
+  const header = view as HostView;
+  const Observer = header.ownerDocument.defaultView?.MutationObserver;
+  const row = header.closest("[data-message-id]");
+  const parent = row?.parentElement;
+  if (!Observer || !row || !parent || !header.closest('[data-testid="agent-chat-scroll"]')) return;
+  const id = row.getAttribute("data-message-id");
+  if (!id?.startsWith("agent_tool_turn:") || !id.endsWith("/" + encodeURIComponent(callId))) return;
+  return {
+    // Check both ends of a link. The list can reuse the last host before
+    // React has unsubscribed the corresponding card.
+    get row() {
+      return row.parentElement === parent && row.childElementCount === 1 && row.getAttribute("data-message-id") === id
+        ? row : null;
+    },
+    next: () => row.nextElementSibling,
+    watch(changed) {
+      let pane = peerPanes.get(parent);
+      if (!pane) {
+        const listeners = new Map<() => void, number>();
+        const observer = new Observer(() => { for (const listener of listeners.keys()) listener(); });
+        observer.observe(parent, { childList: true });
+        pane = { listeners, disconnect: () => observer.disconnect() };
+        peerPanes.set(parent, pane);
+      }
+      const { listeners } = pane;
+      listeners.set(changed, (listeners.get(changed) ?? 0) + 1);
+      let active = true;
+      return () => {
+        if (!active) return;
+        active = false;
+        const remaining = listeners.get(changed)! - 1;
+        if (remaining) listeners.set(changed, remaining);
+        else listeners.delete(changed);
+        if (!listeners.size) {
+          pane.disconnect();
+          peerPanes.delete(parent);
+        }
+      };
+    },
+  };
+}
+
+type Control = { testID: string; nested?: boolean; thought?: boolean };
+const badge: Control = { testID: "tool-call-badge" };
+const group: Control = { testID: "tool-call-group" };
+const summary: Control = { testID: "turn-summary" };
+
+// Paseo uses the first step's ID for a run. Even one command can render
+// as a group when the run also contains a thinking step.
+function peerControls({ steps }: PeerActivity) {
+  const grouped: Control[] = [], collapsed = [summary], detailed = [summary];
+  for (let i = 0; i < steps.length;) {
+    if (steps[i] === "finished") {
+      grouped.push(badge);
+      collapsed.push(badge);
+      detailed.push(badge);
+      i++;
+      continue;
+    }
+    const start = i;
+    while (i < steps.length && steps[i] !== "finished") {
+      detailed.push({ ...badge, nested: true, thought: steps[i++] === "thought" });
+    }
+    grouped.push(steps[start] === "thought" ? { ...group, thought: true } : i - start === 1 ? badge : group);
+  }
+  return { grouped, collapsed, detailed };
+}
+
+function nativeControl(body: HostRow, control: Control) {
+  const child = body.firstElementChild;
+  if (!child) return;
+  if (body.childElementCount !== 1) {
+    // Narrow layouts mount a sheet provider. An open turn summary has
+    // a spacer. Don't hide either sibling if it contains another action.
+    const extra = child.nextElementSibling;
+    if (body.childElementCount !== 2 || !extra) return;
+    if (control === summary) {
+      if (extra.style.display || !extra.matches("div:empty:not([role]):not([tabindex]):not([data-testid])")) return;
+    } else if (extra.style.display !== "contents" || !extra.matches(":empty")) return;
+  }
+  if (control.nested && (child.childElementCount !== 1 || child.getAttribute("data-testid") !== null)) return;
+  const tool = control.nested ? child.firstElementChild : child;
+  if (tool?.getAttribute("data-testid") === control.testID) return tool;
+}
+
 /** Paseo owns command details. Keep its actual rows mounted, and restore
  * them together if the virtual list recycles even one message boundary. */
-export function bindGalleryTools(
-  view: unknown, tools: GalleryTools, expanded: boolean | undefined,
+export function bindToolRows(
+  view: unknown, tools: GalleryTools | PeerActivity, expanded: boolean | undefined,
   update: (visible: boolean, preserveOpen: boolean) => void,
 ) {
   if (Platform.OS !== "web" || !view) return;
-  const header = view as GalleryHeader;
+  const header = view as HostView;
   const Observer = header.ownerDocument.defaultView?.MutationObserver;
   const anchor = header.closest("[data-message-id]");
   const parent = anchor?.parentElement;
   if (!Observer || !anchor || !parent || !header.closest('[data-testid="agent-chat-scroll"]')) return;
   const hidden = new Map<HostRow, HostRow>();
+  const anchorId = anchor.getAttribute("data-message-id");
+  const prefix = "agent_tool_turn:" + tools.turnId + "/";
+  const peer = "after" in tools ? peerControls(tools) : undefined;
   const observer = new Observer(refresh);
-  const changes = { childList: true, attributes: true, attributeFilter: ["data-message-id", "data-testid"] };
+  const changes = { childList: true, attributes: true, attributeFilter: ["data-message-id", "data-testid", "role", "tabindex"] };
   function restore() {
     for (const [row, body] of hidden) {
       if (body.style.display === "none") body.style.display = "";
@@ -90,29 +204,53 @@ export function bindGalleryTools(
   function match(row: HostRow | null) {
     const matched = new Map<HostRow, HostRow>();
     let preserve = false;
-    for (const [i, expected] of tools.rows.entries()) {
+    let rows: (string | number | Control)[];
+    if ("after" in tools) {
+      // Start after the last peer in this group, not after an arbitrary
+      // tool row. A collapsed Overview projects all commands into one row
+      // before the finish badges. The detailed view interleaves them.
+      const last = prefix + encodeURIComponent(tools.after);
+      do {
+        row = row?.nextElementSibling ?? null;
+        if (!row) return;
+        observer.observe(row, { ...changes, subtree: true });
+        if (row.childElementCount !== 1 || !row.querySelector('[data-testid="inline-review-peer-continuation"]')) return;
+      } while (row.getAttribute("data-message-id") !== last);
+      row = row.nextElementSibling;
+      const id = row?.getAttribute("data-message-id");
+      if (row && id?.startsWith("turn-summary:")) {
+        observer.observe(row, { ...changes, subtree: true });
+        if (!tools.end || !tools.commands && !tools.others ||
+            id !== "turn-summary:" + JSON.stringify(["inline-review", last, last + "/0"])) return;
+        // Opening Overview adds a spacer and a wrapped badge per call.
+        // Keep the outer disclosure available across both layouts.
+        const detailed = row.firstElementChild?.childElementCount === 2;
+        rows = detailed ? peer!.detailed : peer!.collapsed;
+        preserve = detailed && expanded === undefined;
+      } else rows = peer!.grouped;
+    } else rows = tools.rows;
+    for (const [i, expected] of rows.entries()) {
       if (!row) return;
       const id: string | null = row.getAttribute("data-message-id");
-      observer.observe(row, { ...changes, subtree: i !== 0 && i < tools.rows.length - 1 });
+      observer.observe(row, { ...changes, subtree: typeof expected !== "string" || (i !== 0 && i < rows.length - 1) });
       if (typeof expected === "string") {
-        if (id !== expected || (i > 0 && i < tools.rows.length - 1 &&
+        if (id !== expected || (i > 0 && i < rows.length - 1 &&
             !row.querySelector('[data-testid="inline-review-gallery-continuation"]'))) return;
       } else {
-        const body = row.firstElementChild, tool = body?.firstElementChild;
-        // On compact web the native group has an empty sheet provider.
-        // A populated sibling could contain an action and must stay visible.
-        const sheet = tool?.nextElementSibling;
-        if (!id?.startsWith("agent_tool_turn:" + tools.turnId + "/") || row.childElementCount !== 1 ||
-            !body || !tool || (hidden.get(row) !== body && (body.style.display || row.style.minHeight)) ||
-            (body.childElementCount !== 1 && !(body.childElementCount === 2 &&
-              sheet?.style.display === "contents" && sheet.matches(":empty"))) ||
-            tool.getAttribute("data-testid") !== (expected === 1 ? "tool-call-badge" : "tool-call-group")) {
-          return;
-        }
+        const control = typeof expected === "number" ? (expected > 1 ? group : badge) : expected;
+        if (control !== summary && !id?.startsWith(control.thought ? "thought_" : prefix)) return;
+        const body = row.firstElementChild;
+        if (row.childElementCount !== 1 || !body || (hidden.get(row) !== body && (body.style.display || row.style.minHeight))) return;
+        const tool = nativeControl(body, control);
+        if (!tool) return;
         if (expanded === undefined && (tool.childElementCount > 1 || row.matches(":focus-within"))) preserve = true;
         matched.set(row, body);
       }
       row = row.nextElementSibling;
+    }
+    if ("after" in tools) {
+      if (row) observer.observe(row, changes);
+      if (tools.end ? row?.getAttribute("data-message-id") !== tools.end : row) return;
     }
     return { matched, preserve };
   }
@@ -120,7 +258,9 @@ export function bindGalleryTools(
     observer.disconnect();
     // Observe sibling insertions, never the full chat subtree or its text.
     observer.observe(parent!, { childList: true });
-    const found = match(anchor);
+    observer.observe(anchor!, { attributes: true, attributeFilter: ["data-message-id"] });
+    const found = anchor!.parentElement === parent && anchor!.getAttribute("data-message-id") === anchorId
+      ? match(anchor) : undefined;
     if (!found || expanded || found.preserve) restore();
     else {
       for (const [host, body] of hidden) {

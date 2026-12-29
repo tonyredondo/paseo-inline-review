@@ -21,7 +21,7 @@ export function useHistorySource(agentId: string, view: HistoryRequest["view"] =
         receive(page) { first = page; },
       }),
       async refetch(options: Options): Promise<HistoryPage> {
-        const { direction, limit, cursor, wholeTurns, readerPages, find } = options;
+        const { direction, limit, cursor, wholeTurns, readerPages, find, questions } = options;
         if (reader && direction === "tail") {
           // Old servers acknowledge membership without an initial snapshot.
           const page = first;
@@ -31,7 +31,7 @@ export function useHistorySource(agentId: string, view: HistoryRequest["view"] =
         }
         let page: HistoryPage;
         try {
-          page = await read({ agentId, view, direction, limit, cursor, wholeTurns, readerPages, find, ...(view === "cards" && { receipt: true }) });
+          page = await read({ agentId, view, direction, limit, cursor, wholeTurns, readerPages, find, questions, ...(view === "cards" && { receipt: true }) });
         } catch (error) {
           if (!missingRpc(error, historyPageRpc.name)) throw error;
           page = await timeline.refetch({ direction, limit, cursor, wholeTurns, projection: options.projection });

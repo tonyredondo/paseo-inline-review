@@ -3,12 +3,47 @@ import {
   classifyLocalFileLink, extractRefDefs, isMediaPath, parseBlocks, parseInline,
   type InlineToken, type LocalFileResolver, type LocalFileTarget,
 } from "../shared/markdown-parse.ts";
-import type { ReviewComment } from "../shared/review.ts";
+import { splitParagraphs, type ReviewComment } from "../shared/review.ts";
 import { linkRuns, linkTarget } from "./link-targets.ts";
 import type { PeerDelivery } from "./peer-groups.ts";
+import { combine, gallerySource, type GallerySource, type TimelineGallery } from "./timeline-gallery.ts";
 import type { ReaderRow } from "./resume-history.ts";
 
-type GroupedRow = ReaderRow & { deliveries?: PeerDelivery[] };
+export type GroupedRow = ReaderRow & { deliveries?: PeerDelivery[]; gallery?: TimelineGallery; members?: ReaderRow[] };
+
+// Match the chat's eligibility rules. Never guess adjacency from the
+// filtered results, or a filename from which message to comment on.
+export function groupReaderRows(rows: ReaderRow[]): GroupedRow[] {
+  const peers = groupPeers(rows);
+  if (!peers.some(row => row.photoGroup)) return peers;
+  const seen = new Set<string>(), repeated = new Set<string>();
+  for (const { messageId } of peers) if (messageId) {
+    if (seen.has(messageId)) repeated.add(messageId);
+    seen.add(messageId);
+  }
+  const groups: GroupedRow[] = [];
+  let sources: GallerySource[] = [], members: ReaderRow[] = [];
+  function flush() {
+    if (!sources.length) return;
+    if (sources.length === 1) groups.push(members[0]);
+    else groups.push({ ...members[0], members, gallery: combine(sources, sources[0], { reveal: {} }) });
+    sources = [];
+    members = [];
+  }
+  for (const row of peers) {
+    const source = row.photoGroup && row.messageId && !repeated.has(row.messageId) && gallerySource(row.messageId, row.text);
+    if (!source || members[0]?.photoGroup !== row.photoGroup) flush();
+    if (source) { sources.push(source); members.push(row); }
+    else groups.push(row);
+  }
+  flush();
+  return groups;
+}
+
+export function visibleInResults<T extends GroupedRow>(rows: T[], messages: ReaderRow[]) {
+  const visible = new Set(messages.filter(resultOnly).map(row => row.seq));
+  return rows.filter(row => visible.has(row.seq) || row.members?.some(m => visible.has(m.seq)));
+}
 
 // Only Retomar owns the complete list. Hidden tools do not break a visible
 // run here, whereas the native chat must prove adjacency before grouping.
@@ -39,7 +74,7 @@ export function resultOnly(row: ReaderRow, index: number, rows: readonly ReaderR
     const next = rows[index + 1];
     return next?.kind !== "reply" || next.messageId != null || next.text !== row.text;
   }
-  return row.kind === "user" || row.kind === "error" || !!row.result;
+  return row.kind === "user" || row.kind === "error" || row.kind === "failure" || !!row.result;
 }
 
 export function splitPending(rows: ReaderRow[], comments: readonly ReviewComment[]) {
@@ -60,7 +95,34 @@ export function splitPending(rows: ReaderRow[], comments: readonly ReviewComment
   return { here, elsewhere };
 }
 
-export type Resource = { kind: "image" | "media" | "file" | "link"; target: LocalFileTarget | string; title: string };
+export function pendingScope(messages: ReaderRow[], items: GroupedRow[], comments: readonly ReviewComment[]) {
+  const { here, elsewhere } = splitPending(messages, comments);
+  const local = splitPending(items.flatMap(item => item.members ?? [item]), here);
+  return { visible: local.here, hidden: local.elsewhere, elsewhere };
+}
+
+export type ResourceSource = {
+  seq: number; paragraph: number; label?: string; image?: { url: string; alt: string; index: number };
+};
+export type Resource = { sources: ResourceSource[]; kind: "image" | "media" | "file" | "link"; target: LocalFileTarget | string; title: string };
+
+// The list already belongs to one installation. Group only resolved local
+// destinations on it. Keep different ranges and their source paragraphs.
+export function groupResources(files: Resource[]) {
+  const groups = new Map<string, Resource[]>();
+  for (const item of files) {
+    const key = typeof item.target === "string" ? "url:" + item.target : "path:" + item.target.path;
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
+  }
+  return [...groups.values()];
+}
+
+export function resourceRange({ target }: Resource) {
+  if (typeof target === "string" || !target.lineStart) return "";
+  return String(target.lineStart) + (target.lineEnd && target.lineEnd !== target.lineStart ? "–" + target.lineEnd : "");
+}
 
 const embeddedPhoto = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp);base64,[a-z0-9+/]+={0,2}$/i;
 const loopback = /^https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|\[::1\]|0\.0\.0\.0)(?:[/:?#]|$)/i;
@@ -69,19 +131,28 @@ const loopback = /^https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|\[::1\]|0\.0\.0\.
 // Use exactly the renderer's link recognizer, including its code exclusions.
 export function collectResources(rows: ReaderRow[], host: string, root?: string | null, senders?: Map<string, string>) {
   const resources = new Map<string, Resource>();
-  function add(target: Resource["target"] | null, title: string, photo = false) {
+  let seq = 0, paragraph = 0, imageIndex = 0;
+  function add(target: Resource["target"] | null, title: string, photo = false, original?: string) {
     if (!target) return;
     const link = typeof target === "string";
     const path = link ? target : target.path;
     const key = link ? path : JSON.stringify([path, target.lineStart, target.lineEnd]);
     const image = photo || (!link && !target.lineStart && /\.(?:avif|bmp|gif|heic|jpe?g|png|tiff?|webp)$/i.test(path));
     const previous = resources.get(key);
+    const sources = previous?.sources ?? [];
+    const last = sources.at(-1);
+    if (original || last?.seq !== seq || last.paragraph !== paragraph || last.label !== title) {
+      sources.push({ seq, paragraph, label: title, ...(original && { image: { url: original, alt: title, index: imageIndex } }) });
+    }
     if (previous && (!image || previous.kind === "image")) return;
     const kind = image ? "image" : link ? "link" : isMediaPath(path) ? "media" : "file";
     const name = title.trim() || (link && /^data:/i.test(path) ? "" : path.split(/[\\/]/).pop() || path);
-    resources.set(key, { kind, title: name, target });
+    resources.set(key, { kind, title: name, target, sources });
   }
-  for (const { text, sender, images } of rows) {
+  for (const row of rows) {
+    const { text, sender, images } = row;
+    seq = row.seq;
+    paragraph = 0;
     const remote = sender?.serverId && sender.serverId !== host;
     const workspaceRoot = sender ? senders?.get(sender.id) : root;
     const resolve: LocalFileResolver | undefined = remote ? undefined
@@ -89,21 +160,22 @@ export function collectResources(rows: ReaderRow[], host: string, root?: string 
     if (images && !remote) for (const { path, alt } of images) add({ path }, alt, true);
     if (!text || !/[./\\@:~]|!\[|Makefile|Dockerfile|README|LICENSE/.test(text)) continue;
     const refs = extractRefDefs(text);
-    function link(target: Resource["target"] | null, title: string, photo = false) {
+    function link(target: Resource["target"] | null, title: string, original?: string) {
       // Paseo forwards loopback URLs through the active host. A remote
       // sender's localhost would otherwise open an unrelated service.
       if (remote && typeof target === "string" && loopback.test(target)) return;
-      add(target, title, photo);
+      add(target, title, !!original, original);
     }
     function inline(tokens: InlineToken[]) {
       for (const token of linkRuns(tokens, resolve)) {
         if (token.type === "link") link(token.destination, token.text);
         else if (token.type === "image") {
-          if (embeddedPhoto.test(token.url)) add(token.url, token.alt, true);
+          if (embeddedPhoto.test(token.url)) add(token.url, token.alt, true, token.url);
           else {
             const target = resolve?.(token.url, { image: true }) ?? linkTarget(token.url);
-            if (typeof target !== "string" || /^https?:\/\//i.test(target)) link(target, token.alt, true);
+            if (typeof target !== "string" || /^https?:\/\//i.test(target)) link(target, token.alt, token.url);
           }
+          imageIndex++;
           if (token.linkUrl) link(linkTarget(token.linkUrl, resolve), token.alt);
         } else if ("tokens" in token) inline(token.tokens);
       }
@@ -124,7 +196,38 @@ export function collectResources(rows: ReaderRow[], host: string, root?: string 
         }
       }
     }
-    visit(text);
+    const chunks = row.kind === "reply" ? splitParagraphs(text) : [text];
+    for (const chunk of chunks) {
+      imageIndex = 0;
+      visit(chunk);
+      paragraph++;
+    }
   }
   return [...resources.values()];
+}
+
+export type UpdateKind = "answers" | "peers" | "errors" | "photos" | "files";
+
+export function sinceReading(messages: ReaderRow[], mark: { prompt: number; through: number; seq: number },
+  host: string, root?: string | null) {
+  if (messages[0]?.seq !== mark.prompt) return [];
+  const changed = messages.filter(row => row.seq > Math.max(mark.seq, mark.through));
+  if (!changed.length) return [];
+  const updates: (ResourceSource & { kind: UpdateKind; count: number; files?: Resource[] })[] = [];
+  function add(kind: UpdateKind, entries: ReaderRow[]) {
+    if (entries.length) updates.push({ kind, count: entries.length, seq: entries[0].seq, paragraph: 0 });
+  }
+  const notice = (row: ReaderRow) => row.kind === "reply" && row.messageId == null && row.text.startsWith("[System Error] ");
+  add("answers", changed.filter(row => row.result && !notice(row)));
+  add("peers", changed.filter(row => row.kind === "peer"));
+  add("errors", changed.filter(resultOnly).filter(row => row.kind === "error" || row.kind === "failure" || notice(row)));
+  // Count occurrences just like the gallery, including repeated URLs.
+  // Limit the file shortcut to the same references that its count covers.
+  const resources = collectResources(changed, host, root);
+  const photos = resources.filter(r => r.kind === "image");
+  if (photos.length) updates.push({ ...photos[0].sources[0], kind: "photos",
+    count: photos.reduce((count, item) => count + item.sources.length, 0) });
+  const files = resources.filter(r => r.kind === "file" || r.kind === "media");
+  if (files.length) updates.push({ ...files[0].sources[0], kind: "files", count: groupResources(files).length, files });
+  return updates;
 }

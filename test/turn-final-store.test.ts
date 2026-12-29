@@ -3,6 +3,7 @@ import { createPeerGroups } from "../client/peer-groups.ts";
 import { afterEach, test, type TestContext } from "node:test";
 import {
   disposeTurnIndexes,
+  getPeerGroup,
   getReadingChoice,
   getTimelineGallery,
   getTurnFinalCardPosition,
@@ -15,6 +16,7 @@ import {
   retainTurnFinalFragment,
   retainTurnIndex,
   reviewFragmentRole,
+  subscribePeerGroup,
   subscribeTurnFinalFragments,
   subscribeTurnIndex,
   subscribeTimelineGallery,
@@ -30,6 +32,232 @@ import { gallerySource, type GallerySource } from "../client/timeline-gallery.ts
 
 afterEach(() => disposeTurnIndexes());
 
+const delivery = (callId: string, time: number) => ({ callId, text: "Report " + callId, sender: { id: callId }, time });
+const incoming = (seqEnd: number, callId: string) => ({
+  seqEnd, timestamp: new Date(seqEnd).toISOString(), turnId: "t",
+  item: { type: "tool_call", name: "agent_message", callId, status: "completed", agentMessage: { event: "message" } },
+});
+
+test("the chat folds blank replies and separators between peers but never jumps a missing or visible row", async () => {
+  const a = delivery("a", 1), b = delivery("b", 3);
+  for (const [middle, group] of [
+    [{ type: "assistant_message", text: "  \n " }, true],
+    [{ type: "assistant_message", text: "---" }, true],
+    [{ type: "assistant_message", text: "An update" }, false],
+    [{ type: "user_message", text: "Wait" }, false],
+    [{ type: "tool_call", name: "shell", status: "failed" }, false],
+    [{ type: "tool_call", name: "agent_needs_permission", status: "completed" }, false],
+    [{ type: "reasoning", text: "Check" }, false],
+    [{ type: "error" }, false],
+    [null, false],
+  ] as const) {
+    const entries = [incoming(1, "a"), ...(middle ? [{ seqEnd: 2, turnId: "t", item: middle }] : []), incoming(3, "b")];
+    const release = retainTurnIndex("peers", {
+      subscribe() { return () => {}; }, async refetch() { return { entries, hasOlder: false }; },
+    }, 0);
+    const stops = [a, b].map(row => subscribePeerGroup("peers", row, () => {}));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(getPeerGroup("peers", a)?.deliveries, group ? [a, b] : undefined, JSON.stringify(middle));
+    assert.equal(getPeerGroup("peers", b), group ? null : undefined);
+    stops.forEach(stop => stop());
+    release();
+  }
+});
+
+test("visual peer runs follow each chat pane and release recycled rows even outside the last page", async () => {
+  const groups = createPeerGroups(() => []);
+  const a = delivery("a", 1), b = delivery("b", 2), copy = { ...a }, other = { ...b };
+  let between = false;
+  const observers = new Set<() => void>();
+  const stop = [b, a, copy, other].map(row => groups.subscribe(row, () => {}, {
+    row, next: () => row === a && !between ? b : row === copy ? other : null,
+    watch(fn: () => void) { observers.add(fn); return () => observers.delete(fn); },
+  }));
+  await Promise.resolve();
+  assert.deepEqual(groups.get(a)?.deliveries, [a, b]);
+  assert.equal(groups.get(copy)?.deliveries[1], other);
+  assert.equal(groups.get(b), null);
+  const untouched = groups.get(copy);
+  between = true;
+  for (const notify of observers) notify();
+  await Promise.resolve();
+  assert.equal(groups.get(a), undefined);
+  assert.equal(groups.get(b), undefined);
+  assert.equal(groups.get(copy), untouched);
+  stop[2]();
+  await Promise.resolve();
+  assert.equal(groups.get(other), undefined);
+  stop.forEach(off => off());
+  assert.equal(observers.size, 0);
+});
+
+test("recycled or repeated host rows cannot hide a peer or duplicate a disclosure key", async () => {
+  const rows = [delivery("a", 1), delivery("b", 2), delivery("a", 3)];
+  for (const duplicateHost of [true, false]) {
+    const peers = createPeerGroups(() => []);
+    const off = rows.map((row, i) => peers.subscribe(row, () => {}, {
+      row: duplicateHost && i === 2 ? rows[1] : row,
+      next: () => rows[i + 1] ?? null, watch: () => () => {},
+    }));
+    await Promise.resolve();
+    assert.ok(rows.every(row => peers.get(row) === undefined));
+    off.pop()!();
+    await Promise.resolve();
+    assert.deepEqual(peers.get(rows[0])?.deliveries, rows.slice(0, 2));
+    off.forEach(stop => stop());
+  }
+});
+
+test("peer activity counts only successful work after the last delivery, including legacy finish notices", async () => {
+  const a = delivery("a", 1), b = delivery("b", 2);
+  const tool = (seqEnd: number, name: string, status = "completed", event?: string) => ({
+    seqEnd, turnId: "t", item: { type: "tool_call", name, status, ...(event && { agentMessage: { event } }) },
+  });
+  const done = tool(3, "agent_finished");
+  const bash = tool(3, "bash");
+  const nonzero = { ...bash, item: { ...bash.item, detail: { type: "shell", exitCode: 2 } } };
+  const end = { seqEnd: 9, turnId: "t", item: { type: "assistant_message", text: "Done", messageId: "end" } };
+  for (const marker of [done, tool(3, "agent_needs_permission"), tool(3, "agent_errored"), tool(3, "heartbeat"),
+    tool(3, "shell", "running"), tool(3, "shell", "failed"), tool(3, "shell", "canceled"), nonzero,
+    { ...done, turnId: "other" }, null, tool(3, "agent_message", "completed", "errored")]) {
+    const entries = [incoming(1, "a"), incoming(2, "b"), ...(marker ? [marker] : []), tool(4, "exec_command"), tool(5, "send_message"),
+      tool(6, "send_message"), tool(7, "agent_message", "completed", "finished"), tool(8, "shell"), end];
+    const release = retainTurnIndex("activity", {
+      subscribe() { return () => {}; }, async refetch() { return { entries, hasOlder: false }; },
+    }, 0);
+    const stops = [a, b].map(row => subscribePeerGroup("activity", row, () => {}, {
+      row, next: () => row === a ? b : null, watch: () => () => {},
+    }));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const group = getPeerGroup("activity", a);
+    assert.deepEqual(group?.deliveries, [a, b]);
+    assert.deepEqual(group.activity, marker === done ? {
+      turnId: "t", after: "b", end: "end", commands: 2, others: 2, finished: 2,
+      steps: ["finished", "call", "call", "call", "finished", "call"],
+    } : undefined, JSON.stringify(marker));
+    stops.forEach(stop => stop());
+    release();
+  }
+});
+
+test("Paseo can group a thinking step before or after a single command without adding another tool", async () => {
+  const a = delivery("a", 1), b = delivery("b", 2);
+  const notice = { type: "tool_call", name: "agent_finished", status: "completed" };
+  const call = { type: "tool_call", name: "shell", status: "completed" };
+  const thought = { type: "reasoning" };
+  for (const [run, expected] of [
+    [[thought, call], ["thought", "call"]],
+    [[call, thought], ["call", "thought"]],
+    [[thought], null],
+    [[thought, { ...call, status: "failed" }], null],
+    [[thought, { ...call, status: "running" }], null],
+  ] as const) {
+    const body = [notice, call, notice, ...run, { type: "assistant_message", text: "Done", messageId: "end" }];
+    const entries = [incoming(1, "a"), incoming(2, "b"),
+      ...body.map((item, i) => ({ seqEnd: 3 + i, turnId: "t", item }))];
+    const release = retainTurnIndex("thought", {
+      subscribe() { return () => {}; }, async refetch() { return { entries, hasOlder: false }; },
+    }, 0);
+    const stops = [a, b].map(row => subscribePeerGroup("thought", row, () => {}, {
+      row, next: () => row === a ? b : null, watch: () => () => {},
+    }));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const plan = getPeerGroup("thought", a)?.activity;
+    assert.equal(plan?.commands, expected ? 2 : undefined);
+    assert.deepEqual(plan?.steps, expected ? ["finished", "call", "finished", ...expected] : undefined);
+    stops.forEach(stop => stop());
+    release();
+  }
+});
+
+test("live peer activity waits for the matching success, releases on failure and resets on rewind", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let push!: (message: unknown) => void;
+  let reads = 0;
+  const scope = "live-peers", a = delivery("a", 1), b = delivery("b", 3);
+  const release = retainTurnIndex(scope, {
+    subscribe(fn) { push = fn; return () => {}; },
+    async refetch() { reads++; return { entries: [], startCursor: { epoch: "e", seq: 1 }, hasOlder: false }; },
+  }, 0);
+  const stops = [a, b].map(row => subscribePeerGroup(scope, row, () => {}, {
+    row, next: () => row === a ? b : null, watch: () => () => {},
+  }));
+  const activity = () => getPeerGroup(scope, a)?.activity;
+  const send = (seq: number, item: unknown) => push({
+    epoch: "e", seq, timestamp: new Date(seq).toISOString(), event: { type: "timeline", turnId: "t", item },
+  });
+  const tool = (callId: string, status = "completed", name = "shell") => ({ type: "tool_call", callId, status, name });
+  await advance(t, 0);
+  push({ event: { type: "turn_started" } });
+  send(1, incoming(1, "a").item);
+  send(2, { type: "assistant_message", text: " " });
+  send(3, incoming(3, "b").item);
+  send(4, tool("notice", "completed", "agent_finished"));
+  send(5, tool("x", "running"));
+  send(6, tool("y"));
+  await advance(t, 50);
+  assert.deepEqual(getPeerGroup(scope, a)?.deliveries, [a, b]);
+  assert.equal(activity(), undefined, "a different command finished");
+  send(7, tool("x"));
+  await advance(t, 50);
+  assert.deepEqual(activity()?.steps, ["finished", "call", "call"]);
+  send(8, tool("other", "running"));
+  await advance(t, 50);
+  assert.equal(activity(), undefined, "an outstanding request must remain visible");
+  send(9, tool("other", "failed"));
+  send(10, { type: "assistant_message", messageId: "end", text: "Done" });
+  push({ event: { type: "turn_completed" } });
+  await advance(t, 50);
+  assert.equal(activity(), undefined);
+  assert.equal(reads, 1, "no extra snapshot for the group");
+  push({ event: { type: "rewind", epoch: "e" } });
+  await advance(t, 0);
+  assert.equal(activity(), undefined);
+  stops.forEach(stop => stop());
+  release();
+});
+
+test("mounted peer groups survive live window eviction without fetching more history", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const web of [false, true]) {
+    let send!: (message: unknown) => void;
+    let reads = 0;
+    const scope = "rollover-" + web, a = delivery("a", 1), b = delivery("b", 2);
+    const entries = [incoming(1, "a"), incoming(2, "b"),
+      { seqEnd: 3, turnId: "t", item: { type: "tool_call", name: "agent_finished", status: "completed" } },
+      { seqEnd: 4, turnId: "t", item: { type: "tool_call", name: "shell", status: "completed" } },
+      photo("end", 5, "t", "Reply")];
+    const release = retainTurnIndex(scope, {
+      subscribe(fn) { send = fn; return () => {}; },
+      async refetch() { reads++; return { entries: reads === 1 ? entries : [], startCursor: { epoch: "e", seq: 1 }, hasOlder: false }; },
+    }, 0);
+    const stops = [a, b].map(row => subscribePeerGroup(scope, row, () => {}, web ? {
+      row, next: () => row === a ? b : null, watch: () => () => {},
+    } : undefined));
+    await advance(t, 0);
+    const first = getPeerGroup(scope, a);
+    assert.deepEqual(first?.deliveries, [a, b]);
+    assert.equal(first.activity?.end, web ? "end" : undefined);
+    for (let seq = 6; seq <= 120; seq++) {
+      send({ epoch: "e", seq, event: { type: "timeline", turnId: "later", item: photo("reply" + seq, seq).item } });
+      if (seq >= 101 && seq <= 105) {
+        await advance(t, 50);
+        assert.equal(getPeerGroup(scope, a), first, "history eviction must not expand the group");
+      }
+    }
+    await advance(t, 50);
+    assert.equal(getPeerGroup(scope, a), first);
+    assert.equal(turnIndexDiagnostics(scope)?.tailEntries, 100);
+    assert.equal(reads, 1);
+    send({ event: { type: "rewind", epoch: "e" } });
+    await advance(t, 0);
+    assert.equal(getPeerGroup(scope, a)?.activity, undefined);
+    if (!web) assert.equal(getPeerGroup(scope, a), undefined);
+    stops.forEach(stop => stop());
+    release();
+  }
+});
+
 test("peer groups use only mounted, unique, adjacent deliveries and dissolve on recycle or a gap", async () => {
   const peer = (id: string, seq: number) => ({ callId: id, text: id, sender: { id }, time: seq });
   const a = peer("a", 1), b = peer("b", 2), c = peer("c", 3);
@@ -43,13 +271,13 @@ test("peer groups use only mounted, unique, adjacent deliveries and dissolve on 
   const off = peers.subscribe(b, () => {});
   await Promise.resolve();
   const group = peers.get(a);
-  assert.deepEqual(group, [a, b, c]);
+  assert.deepEqual(group?.deliveries, [a, b, c]);
   assert.equal(peers.get(c), null);
   peers.publish();
   assert.equal(peers.get(a), group);
   stop();
   await Promise.resolve();
-  assert.deepEqual(peers.get(b), [b, c]);
+  assert.deepEqual(peers.get(b)?.deliveries, [b, c]);
   entries.push({ ...entries[2], seq: 4, seqStart: 4 });
   peers.publish();
   assert.equal(peers.get(b), undefined);
@@ -69,7 +297,7 @@ test("peer groups use only mounted, unique, adjacent deliveries and dissolve on 
   assert.equal(peers.get(b), undefined);
   duplicate();
   await Promise.resolve();
-  assert.deepEqual(peers.get(b), [b, c]);
+  assert.deepEqual(peers.get(b)?.deliveries, [b, c]);
   release(); off();
   await Promise.resolve();
   assert.equal(peers.get(b), undefined);
@@ -85,7 +313,7 @@ test("a batch of peer rows publishes once and cannot notify a recycled cell", as
   stop.pop()!();
   await Promise.resolve();
   assert.equal(published, rows.length - 1);
-  assert.equal(peers.get(rows[0])?.length, rows.length - 1);
+  assert.equal(peers.get(rows[0])?.deliveries.length, rows.length - 1);
   for (const unsubscribe of stop) unsubscribe();
   await Promise.resolve();
   assert.equal(published, rows.length - 1);

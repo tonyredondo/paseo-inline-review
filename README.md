@@ -9,10 +9,23 @@ each app where you want to use it.
 Your messages appear in blue on the right, sized to fit their text. Sent
 reviews start collapsed in a full-width blue row with the comment count
 and send time. Expand a review to see each passage above your comment.
+Choose **See what happened next** to read the first final answer in that
+block, then **Back to review** to return. You can reopen a comment if
+the plugin can still match it to one saved record. Reopening makes it
+pending again. It won't send anything until you send the review.
+
 Replies from the agent you’re chatting with keep the usual review controls. Messages
 from other agents start collapsed in a violet row. In chat and **Resume**,
-open **Agents** to see a group of consecutive messages. Select a sender
-to read the full message, copy it or collapse it again.
+open **Agents** to see consecutive reports together, even when an empty
+reply separates them. Select a sender to read the full message, copy it
+or collapse it again.
+
+On web and desktop, the chat can fold completion notices and successful
+tool calls below **Agents** into a second row. Select the counts to see
+Paseo’s original controls. You can close the row and reopen it without
+losing the details you expanded. Failures, permission requests and work
+in progress keep their usual controls. The native mobile apps keep
+Paseo’s activity rows.
 
 ## Review a response
 
@@ -66,26 +79,41 @@ starts with a message you sent, including a review or a photo, and ends
 just before your next message. Messages from other agents stay collapsed
 inside the block. The reader skips tool output and reasoning.
 
-Use the arrows at the top to move one block back or forward. **Latest**
-returns to your most recent message. New replies wait until you choose
-**Read updates**, so you can keep your place. Use **Back to chat** to reply.
+Use the arrows at the top to move one block back or forward. Hold an
+active arrow or choose **Reading options → Conversation index** to jump
+to a question by date. The index starts with recent blocks. **Load earlier
+questions** fetches short previews on demand. **Latest** takes you back
+to your most recent message. New replies wait until you choose **Read
+updates**, so you can keep your place. Use **Back to chat** to reply.
 
 After you scroll into a reply and pause, the reader remembers your place.
 Next time, choose **Continue reading from** to return to the paragraph,
 even if you’ve since sent another message. The new message count covers
-only the latest block. Each device keeps up to 32 positions, scoped to
-the host and conversation. Positions contain no message text.
+only the latest block. If that block has changed, **Since your last visit**
+lets you jump to new answers, messages from other agents, errors, photos
+and files. The photo count selects the first new shot, even in a gallery
+you started earlier. The file count lists only the newly mentioned files.
+Each device keeps up to 32 positions, scoped to the host and conversation.
+Positions contain no message text.
 
-**Reading options** in the top bar gives you three shortcuts.
+Use **Reading options** in the top bar to find a passage or a file.
 
 - Turn on **Results only** to keep your message, final answers and errors
   visible while skipping progress updates and messages from other agents.
   When Paseo repeats the same system notice in a row, you see only the
-  last occurrence. Turn the filter off to see the full block again.
+  last occurrence. If the last tool failed, the reader shows a warning
+  without the command output. Hidden photos stay available through **View
+  photos**. When the filter hides your paragraph, the reader moves to a
+  nearby result. Turn it off to return to the original passage.
+- For a reply with **Sections**, select a heading to open that section.
 - Choose **Files and links** to browse the whole block, including hidden
   messages. Opening the list uses the text already loaded. Select a
-  file to open it or a photo to browse the gallery.
-- Jump to a pending comment in **This block** or **Other blocks**.
+  file to open it or a photo to browse the gallery. If several links
+  point to the same file, expand the filename to choose a line range.
+  The message icon beside a link takes you to its source. If another
+  agent sent the link, the reader opens that agent’s message inside the
+  group. Use **Show earlier messages** to read the preceding reports.
+- Jump to a pending comment in **This block**, **Filtered out** or **Other blocks**.
   If the filter hides the reply, the reader switches back to the full
   block so you can see your note in context.
 
@@ -97,8 +125,9 @@ Double-tap a passage in an assistant reply to comment, or use the speech
 bubble beside **Assistant** for the whole reply. The chat and reader share
 saved comments. **Send** appears at the top when you have pending comments
 and queues them all for this conversation, including those on earlier
-replies. Your messages, sent reviews and messages from other agents stay
-read-only.
+replies. When some comments are out of view, tap the counts under the
+toolbar to see which ones the filter hid and which belong to other blocks.
+You can add comments to direct replies, including photos.
 
 Save or cancel your draft before changing blocks. If the connection drops
 while you type, choose **Retry** in the same reader. Your draft returns
@@ -208,12 +237,17 @@ stay in the editor while you wait.
 - On the web and desktop, select **View gallery** next to a message with
   two or more attached images to browse them together. You can still open
   individual attachments in Paseo’s viewer.
-- Image-only messages in the same turn share a gallery even when the agent
-  runs commands between photos. You can still expand the tool summaries.
+- In chat and **Resume**, image-only messages in the same turn share a
+  gallery even when the agent runs commands between photos. In chat,
+  you can still expand the tool summaries.
   Text, messages from other agents, notices and unfinished or unsuccessful
   calls separate galleries. On compact screens, select **Load previews**
   to see the photos. Each comment stays with the selected image in its
-  original message.
+  original message. A speech bubble marks photos with pending feedback.
+- To compare screenshots, enlarge a photo and select **Pin to compare**.
+  Choose a second photo, then switch between **A** and **B**. Zoom and
+  pan carry over, within each image's bounds. The comment button applies
+  to the photo on screen.
 - For missing attachments, the plugin checks the public timeline first.
   For Codex, it can recover an image from the local session on the daemon
   when there is a unique match. Older or ambiguous images may be unavailable.

@@ -1,5 +1,6 @@
 import { ASSISTANT_EDGE_SEPARATOR, hasNonSeparatorLine, stripTrailingHiddenAssistantMetadata } from "../shared/assistant.ts";
-import { createPeerGroups, type PeerDelivery } from "./peer-groups.ts";
+import { toolStatus } from "../shared/history.ts";
+import { createPeerGroups, type PeerActivity, type PeerDelivery, type PeerSlot } from "./peer-groups.ts";
 import { disposeTimelineUsers, forgetTimelineUsers, hasTimelineUser, publishTimelineUsers, type TimelineUser } from "./timeline-users.ts";
 import { createTimelineGalleries, type GallerySource, type GalleryTools } from "./timeline-gallery.ts";
 import { hasTextPrefix } from "./stream-text.ts";
@@ -70,6 +71,8 @@ type Entry = {
   kind: "user" | "assistant" | "tool" | "notice" | "reasoning";
   user?: TimelineUser;
   promptKey?: string;
+  peerStart?: number;
+  finished?: boolean;
   work?: "tool" | "trigger" | "progress";
   completedTool?: boolean;
   toolKind?: "command" | "other";
@@ -310,9 +313,9 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
   const tailEntries = new TimelineWindow<Entry>();
   const galleries = createTimelineGalleries(previousGalleryMessage, galleryTools);
   let publishedMessages = new Map<string, Entry | null>();
-  let galleryOrder: Entry[] | undefined;
+  let projection: Entry[] | undefined;
   let liveTools: Map<string, Entry> | undefined;
-  const peers = createPeerGroups(allEntries);
+  const peers = createPeerGroups(allEntries, peerActivity);
   const liveEntries = new TimelineWindow<Entry | null>();
   let orderedEntries: Entry[] | null = null;
   let knownAssistantIds = new Set<string>();
@@ -369,7 +372,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     const { type } = item;
     // Keep only the position of Paseo's thinking row, never its content.
     if (type === "reasoning") return {
-      kind: "reasoning", work: "progress", turnId: turnId ?? null, seqStart: seq, seq, previousSeq: null,
+      kind: "reasoning", work: "progress", turnId: turnId ?? null, seqStart: seq, seq, previousSeq: seq - 1,
       id: null, idSafe: false, text: null,
     };
     const notice = type === "notification" || type === "plugin";
@@ -384,7 +387,8 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       promptKey: type === "user_message" ? timelineCardKey("user", id ?? item.clientMessageId, time)
         : delivery ? timelineCardKey("peer", item.callId, time) : undefined,
       work,
-      completedTool: work === "tool" && item.status === "completed",
+      finished: work === "trigger" && (item.agentMessage ? item.agentMessage.event === "finished" : item.name === "agent_finished"),
+      completedTool: work === "tool" && toolStatus(item) === "completed",
       toolKind: work === "tool" && (item.status === "completed" || item.status === "failed")
         ? /^(?:shell|[Bb]ash|exec|exec_command|command)$/.test(item.name ?? "") ? "command" : "other"
         : undefined,
@@ -412,7 +416,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     next: Entry | null | undefined,
   ): Entry | null {
     if (previous?.kind === "reasoning" && next?.kind === "reasoning" && previous.turnId === next.turnId) {
-      return { ...next, seqStart: previous.seqStart };
+      return { ...next, seqStart: previous.seqStart, previousSeq: previous.previousSeq };
     }
     if (
       previous?.kind !== "assistant" || next?.kind !== "assistant" ||
@@ -450,14 +454,25 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
 
   function parseEntries(page: TimelinePage): Entry[] {
     const entries: Entry[] = [];
+    let blankStart: number | undefined;
     for (const [i, entry] of page.entries.entries()) {
+      const start = entry.seqStart ?? entry.seqEnd;
+      const previous = page.entries[i - 1];
+      if (!previous || previous.seqEnd + 1 !== start) blankStart = undefined;
       const parsed = parseEntry(entry.item, entry.turnId, entry.seqEnd, entry.timestamp);
-      if (!parsed) continue;
-      parsed.seqStart = entry.seqStart ?? entry.seqEnd;
+      if (!parsed) {
+        blankStart = entry.item.type === "assistant_message" && entry.item.text?.trim() === ""
+          ? blankStart ?? start : undefined;
+        continue;
+      }
+      parsed.seqStart = start;
+      // Whitespace has no host row. Keep this proof separate from actual
+      // sequence numbers used by streaming, galleries and turn boundaries.
+      if (blankStart !== undefined) parsed.peerStart = blankStart;
+      blankStart = undefined;
       // A projected tool can finish later than the images below it. Read
       // neighbors before filtering or sorting. At a page boundary only
       // contiguous sequence numbers can establish adjacency.
-      const previous = page.entries[i - 1];
       parsed.previousSeq = !previous ? parsed.seqStart - 1 : previous.seqEnd;
       entries.push(parsed);
     }
@@ -490,16 +505,61 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       ? rows.slice().sort((a, b) => a.seqStart - b.seqStart) : rows;
   }
 
-  // Only fold complete intervals between identified messages. An open tail
-  // can acquire more commands or a permission request in the same host row.
-  function galleryTools(startSeq: number, sources: GallerySource[]): GalleryTools | undefined {
-    const rows = galleryOrder ??= projectedRows();
+  function projectionIndex(rows: Entry[], startSeq: number) {
     let start = 0, end = rows.length;
     while (start < end) {
       const mid = (start + end) >>> 1;
       if (rows[mid].seqStart < startSeq) start = mid + 1;
       else end = mid;
     }
+    return start;
+  }
+
+  // The host may show the calls individually or as a turn summary. Keep
+  // the native controls whenever a notice or a call needs attention.
+  function peerActivity(last: PeerDelivery, seq: number) {
+    const rows = projection ??= projectedRows();
+    const start = projectionIndex(rows, seq), peer = rows[start];
+    if (!peer?.turnId || peer.seq !== seq || peer.promptKey !== "peer:" + last.callId) return;
+    const plan: PeerActivity = { turnId: peer.turnId, after: last.callId, commands: 0, others: 0, finished: 0, steps: [] };
+    let through = seq, pending = seq;
+    for (let i = start + 1; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.turnId !== peer.turnId || row.seqStart > through + 1 || row.previousSeq !== rows[i - 1].seq) return;
+      if (row.kind === "assistant") {
+        if (!row.id || !row.text?.trim() || pending >= row.seqStart) return;
+        plan.end = row.id;
+        through = row.seq;
+        break;
+      }
+      through = Math.max(through, row.seq);
+      if (row.finished) {
+        plan.steps.push("finished");
+        plan.finished++;
+      } else if (row.kind === "reasoning") {
+        plan.steps.push("thought");
+      } else if (row.work === "progress" && row.liveToolId) {
+        const done = liveTools?.get(row.liveToolId);
+        if (!done?.completedTool || done.turnId !== peer.turnId || done.seq <= row.seq) return;
+        pending = Math.max(pending, done.seq);
+      } else if (row.completedTool && row.toolKind) {
+        if (row.toolKind === "command") plan.commands++;
+        else plan.others++;
+        plan.steps.push("call");
+      } else return;
+    }
+    if (!plan.finished || plan.finished + plan.commands + plan.others < 2 || through < pending) return;
+    // A standalone or still streaming thought stays in the chat.
+    if (plan.steps.some((step, i, steps) => step === "thought" &&
+        (!plan.end || (steps[i - 1] !== "call" && steps[i + 1] !== "call")))) return;
+    return { activity: plan, through };
+  }
+
+  // Only fold complete intervals between identified messages. An open tail
+  // can acquire more commands or a permission request in the same host row.
+  function galleryTools(startSeq: number, sources: GallerySource[]): GalleryTools | undefined {
+    const rows = projection ??= projectedRows();
+    const start = projectionIndex(rows, startSeq);
     const first = rows[start];
     if (!first?.turnId || first.seqStart !== startSeq || first.id !== sources[0].id) return;
     const result: GalleryTools = { turnId: first.turnId, commands: 0, others: 0, failed: 0, rows: [first.id] };
@@ -599,7 +659,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
 
   function invalidateEntries(): void {
     orderedEntries = null;
-    galleryOrder = undefined;
+    projection = undefined;
     knownAssistantIds = new Set();
     // Keep the exact snapshot, including shadowed rows from older pages.
     // Hash long replies only when an anonymous row actually asks for one.
@@ -851,9 +911,9 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
         for (const seq of olderEntries.keys()) {
           if (seq >= olderCursor.seq) olderEntries.delete(seq);
         }
-        // A shorter refresh can leave a mounted gallery just outside it.
+        // A shorter refresh can leave a mounted group just outside it.
         for (const [seq, entry] of tailEntries) {
-          if (seq < olderCursor.seq && galleries.covers(entry.seqStart)) olderEntries.set(seq, entry);
+          if (seq < olderCursor.seq && (galleries.covers(entry.seqStart) || peers.covers(seq))) olderEntries.set(seq, entry);
         }
       }
       discardIncrementalPublication();
@@ -993,7 +1053,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       const oldest = tailEntries.oldest();
       if (!Number.isFinite(oldest)) break;
       const row = tailEntries.get(oldest)!;
-      if (galleries.covers(row.seqStart)) olderEntries.set(oldest, row);
+      if (galleries.covers(row.seqStart) || peers.covers(oldest)) olderEntries.set(oldest, row);
       else tailTrimmed = true;
       tailEntries.delete(oldest);
     }
@@ -1658,8 +1718,8 @@ export function getTimelineGallery(scope: string, source: GallerySource) {
   return stores.get(scope)?.index.galleries.get(source);
 }
 
-export function subscribePeerGroup(scope: string, row: PeerDelivery, listener: () => void) {
-  return stores.get(scope)?.index.peers.subscribe(row, listener) ?? (() => {});
+export function subscribePeerGroup(scope: string, row: PeerDelivery, listener: () => void, slot?: PeerSlot) {
+  return stores.get(scope)?.index.peers.subscribe(row, listener, slot) ?? (() => {});
 }
 
 export function getPeerGroup(scope: string, row: PeerDelivery) {

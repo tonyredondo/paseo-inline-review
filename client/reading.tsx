@@ -5,7 +5,7 @@ import { Dimensions, Platform, Pressable, Text, View, type LayoutChangeEvent } f
 import type { CommentAnchor, ReviewComment } from "../shared/review";
 import { readableInk, readingColors } from "./colors";
 import { defaultPreferences, usePreferences } from "./preferences";
-import { needsReadingControl, projectSections, sectionsForAnchor, type ReadingPlan, type SectionHeader } from "./reading-sections";
+import { needsReadingControl, projectSections, sectionsForAnchor, type ReadingPlan, type ReaderSections, type SectionHeader } from "./reading-sections";
 import { useReviewTranslation } from "./translations";
 import { getReadingChoice, rememberReadingChoice, type ReadingChoice } from "./turn-final-store";
 import { useDisclosureHeader } from "./web";
@@ -19,6 +19,7 @@ export type CommentLayouts = {
 const closed = new Set<number>();
 const noSubscription = () => () => {};
 const noHeight = () => 0;
+const noReader = () => undefined;
 const windowHeight = () => Dimensions.get("window").height;
 function subscribeHeight(changed: () => void) {
   const sub = Dimensions.addEventListener("change", changed);
@@ -34,21 +35,23 @@ export function useReading(
   comments: Map<number, ReviewComment[]>,
   editor: CommentAnchor | null,
   appearance: Appearance,
+  reader?: ReaderSections,
 ) {
+  const shared = useSyncExternalStore(reader?.subscribe ?? noSubscription, reader?.current ?? noReader);
   const height = useSyncExternalStore(plan ? subscribeHeight : noSubscription, plan ? windowHeight : noHeight);
   const [size, setSize] = useState<Measurement>();
   const [choice, setChoice] = useState<{ plan: ReadingPlan; value: ReadingChoice }>();
   const [preferred, setPreferred] = useState(defaultPreferences.readInParts);
   const sectionsButton = useRef<View>(null);
   const fontSize = appearance.theme.fontSize?.content ?? 15;
-  const eligible = plan && size?.plan === plan && size.fontSize === fontSize && needsReadingControl(size.height, height);
+  const eligible = plan && (reader?.sliced || (size?.plan === plan && size.fontSize === fontSize && needsReadingControl(size.height, height)));
   const current = choice?.plan === plan ? choice.value : plan ? getReadingChoice(scope, sourceKey) : undefined;
-  const parts = !!eligible && (current?.parts ?? preferred);
-  const expanded = current?.expanded ?? closed;
+  const parts = !!eligible && (shared?.parts ?? current?.parts ?? shared?.preferred ?? preferred);
+  const expanded = shared?.expanded ?? current?.expanded ?? closed;
   // Layout events can arrive in either order. Subtract the mounted notes
   // only. A note inside a closed <details> has no layout until it opens.
   const measurements = useMemo(() => {
-    if (!plan) return null;
+    if (!plan || reader?.sliced) return null;
     const notes = new Map<string, number | undefined>();
     let box: { width: number; height: number } | undefined;
     const publish = () => {
@@ -78,7 +81,7 @@ export function useReading(
       measure(layout: LayoutChangeEvent["nativeEvent"]["layout"]) { box = layout; publish(); },
       reset() { box = undefined; setSize(undefined); },
     };
-  }, [plan, fontSize]);
+  }, [plan, fontSize, reader]);
   const measure = useCallback(({ nativeEvent: { layout } }: LayoutChangeEvent) => {
     if (!measurements || !layout.width || !layout.height || editor) return;
     if (parts) {
@@ -89,21 +92,23 @@ export function useReading(
     measurements.measure(layout);
   }, [measurements, editor, parts, size]);
 
-  const rows = useMemo(() => plan && parts ? projectSections(plan, expanded, comments, editor) : null,
-    [plan, parts, expanded, comments, editor]);
+  const rows = useMemo(() => plan && parts
+    ? reader ? reader.project(comments) : projectSections(plan, expanded, comments, editor) : null,
+    [plan, parts, expanded, comments, editor, reader, shared]);
   const choose = useCallback((parts: boolean, expanded: ReadonlySet<number>) => {
     if (!plan) return;
     const value = { parts, expanded };
     rememberReadingChoice(scope, sourceKey, value);
-    setChoice({ plan, value });
-  }, [plan, scope, sourceKey]);
+    if (reader) reader.choose(parts, expanded);
+    else setChoice({ plan, value });
+  }, [plan, scope, sourceKey, reader]);
   // An editor can come from Full mode or a keyboard shortcut on a closed
   // heading. Keep its section visible after saving the comment.
   useLayoutEffect(() => {
-    if (!plan || !parts || !editor) return;
+    if (!plan || !parts || !editor || reader) return;
     const ids = sectionsForAnchor(plan, editor).filter(id => id >= 0);
     if (ids.some(id => !expanded.has(id))) choose(true, new Set([...expanded, ...ids]));
-  }, [plan, parts, editor, expanded, choose]);
+  }, [plan, parts, editor, expanded, choose, reader]);
   const toggle = useCallback((id: number) => {
     const next = new Set(expanded);
     if (!next.delete(id)) next.add(id);
@@ -111,12 +116,12 @@ export function useReading(
   }, [choose, expanded]);
 
   return {
-    onLayout: plan ? measure : undefined,
+    onLayout: measurements ? measure : undefined,
     commentLayouts: !parts && !editor ? measurements?.comments : undefined,
     rows,
-    shortLabel: eligible && size.width < (appearance.theme.fontSize?.sm ?? 12) * 23 + 58,
+    shortLabel: eligible && !!size && size.width < (appearance.theme.fontSize?.sm ?? 12) * 23 + 58,
     toggle,
-    selector: eligible ? <ReadingSelector {...appearance} parts={parts} sectionsButton={sectionsButton} onDefault={setPreferred}
+    selector: eligible ? <ReadingSelector {...appearance} parts={parts} sectionsButton={sectionsButton} onDefault={reader?.prefer ?? setPreferred}
       onSelect={parts => choose(parts, expanded)} /> : null,
     footer: eligible ? <ReadingFooter theme={appearance.theme} total={plan.sections.length}
       open={parts ? expanded.size : null} onRead={() => {

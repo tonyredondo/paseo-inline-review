@@ -51,7 +51,10 @@ type Selection = { id: string; text: string; local: number; enabled: boolean; op
 // Only carry the modal and preview opt-in across that brief handoff.
 const HANDOFF_MS = 500;
 
-function combine(sources: GallerySource[], owner: GallerySource, selection: { current?: Selection }) {
+export function combine(sources: GallerySource[], owner: GallerySource, selection: {
+  current?: Selection;
+  reveal?: { current?: (index: number) => void };
+}) {
   const images: GalleryImage[] = [];
   const byId = new Map<string, GallerySource & { offset: number }>();
   for (const source of sources) {
@@ -64,6 +67,8 @@ function combine(sources: GallerySource[], owner: GallerySource, selection: { cu
     // Paseo can move the gallery to a new row when a turn ends. Save the
     // source and local index, since even two identical photos can be distinct.
     position: {
+      // Only the reader can jump to an image from outside the card.
+      reveal: selection.reveal,
       read() {
         const saved = selection.current;
         if (!saved) return;

@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { PluginCleanup } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { FilePreviewPanel, ReviewPanel } from "./panel";
@@ -70,6 +71,7 @@ export default function contribute(client: PluginClientContext) {
     cleanups.push(client.addCommandCenterItem({ id: "open", action: "open", keywords: ["review", "comments", "revisión"] }));
     cleanups.push(client.addAgentPanel({
       id: "resume", title: catalog.message("resume"), icon: "BookOpen", Component: ResumePanel,
+      params: z.object({ reviewKey: z.string().min(1).optional() }),
     }));
     cleanups.push(client.addAction({
       id: "resume", context: "agent", title: catalog.message("resumeReading"), icon: "BookOpen",
