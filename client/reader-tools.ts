@@ -32,7 +32,13 @@ export function groupPeers(rows: ReaderRow[]): GroupedRow[] {
   return groups ?? rows;
 }
 
-export function resultOnly(row: ReaderRow) {
+export function resultOnly(row: ReaderRow, index: number, rows: readonly ReaderRow[]) {
+  // Paseo also reports provider failures as anonymous assistant messages.
+  // Retries can leave the same notice between tools. Keep the last timestamp.
+  if (row.kind === "reply" && row.messageId == null && row.text.startsWith("[System Error] ")) {
+    const next = rows[index + 1];
+    return next?.kind !== "reply" || next.messageId != null || next.text !== row.text;
+  }
   return row.kind === "user" || row.kind === "error" || !!row.result;
 }
 

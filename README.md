@@ -80,7 +80,8 @@ the host and conversation. Positions contain no message text.
 
 - Turn on **Results only** to keep your message, final answers and errors
   visible while skipping progress updates and messages from other agents.
-  Turn it off to see the full block again.
+  When Paseo repeats the same system notice in a row, you see only the
+  last occurrence. Turn the filter off to see the full block again.
 - Choose **Files and links** to browse the whole block, including hidden
   messages. Opening the list uses the text already loaded. Select a
   file to open it or a photo to browse the gallery.

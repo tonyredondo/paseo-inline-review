@@ -283,9 +283,7 @@ function Reader(props: PluginAgentPanelProps) {
   }, []);
   const measured = useCallback(() => {
     if (seeking.current !== null) seek(seeking.current);
-    const align = realign.current;
-    realign.current = null;
-    align?.();
+    realign.current?.();
   }, [seek]);
   const cancelSeek = useCallback(() => {
     seekVersion.current++;
@@ -325,8 +323,24 @@ function Reader(props: PluginAgentPanelProps) {
         }
       });
     }
-    if (slice.anchors?.size) reveal();
-    else {
+    // Even a mounted paragraph can be clamped to the first batch. Its
+    // initial size event can arrive after the jump, before the list grows.
+    const align = () => {
+      if (version !== seekVersion.current) return;
+      const deadline = Date.now() + 1000;
+      realign.current = () => {
+        const retry = Date.now() < deadline && slice.anchors?.has(key);
+        // Comments get one correction. Bookmarks follow later batches
+        // until the user takes over or the initial layout window ends.
+        if (!marked || !retry) realign.current = null;
+        if (retry) reveal();
+      };
+      reveal();
+    };
+    if (slice.anchors?.size) {
+      if (marked) align();
+      else reveal();
+    } else {
       let scheduled = false;
       progress.current = () => {
         if (scheduled || seeking.current === null) return;
@@ -341,14 +355,7 @@ function Reader(props: PluginAgentPanelProps) {
       slice.onMount = () => {
         progress.current = null;
         seeking.current = null;
-        requestAnimationFrame(() => requestAnimationFrame(() => {
-          if (version !== seekVersion.current) return;
-          // A virtualized list can clamp the first scroll to the end of the
-          // mounted batch. Re-align once when it measures the next batch.
-          const started = Date.now();
-          realign.current = () => { if (Date.now() - started < 1000 && slice.anchors?.has(key)) reveal(); };
-          reveal();
-        }));
+        requestAnimationFrame(() => requestAnimationFrame(align));
       };
       seek(index);
     }

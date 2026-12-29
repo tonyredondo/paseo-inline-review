@@ -165,6 +165,40 @@ test("results ignore invisible separators and never promote a progress note befo
   }
 });
 
+test("results keep the last Paseo system notice in each run, even across pages of tools", async () => {
+  const notice = "[System Error] Weekly limit reached\n\ncode: rate_limit";
+  const entries = [
+    prompt(1, "ask"), reply(2, notice), ...Array.from({ length: 205 }, (_, i) => tool(i + 3)),
+    ...Array.from({ length: 20 }, (_, i) => reply(208 + i, notice)), tool(228),
+    reply(229, "[System Error] Connection failed"), reply(230, notice), tool(231),
+    reply(232, "retrying"), reply(233, notice), tool(234),
+  ];
+  const { source } = history(entries);
+  const { first } = readerHost(source);
+  for (const data of [source, { refetch: () => first([]) }]) {
+    const block = await createResumeSearch(data, "a").read();
+    assert.equal(block.kind, "ready");
+    assert.deepEqual(block.rows.filter(resultOnly).map(row => row.seq), [1, 227, 229, 230, 233]);
+    assert.equal(block.rows.filter(row => row.text === notice).length, 23);
+  }
+});
+
+test("a quoted notice, peer delivery or normal repeated result is not a run of system errors", () => {
+  const text = "[System Error] Try again";
+  const rows: ReaderRow[] = [
+    { seq: 1, kind: "user", text },
+    { seq: 2, kind: "reply", text, result: true },
+    { seq: 3, kind: "reply", text, messageId: "example" },
+    { seq: 4, kind: "reply", text: "Example: " + text },
+    { seq: 5, kind: "peer", text },
+    { seq: 6, kind: "reply", text: "OK", result: true },
+    { seq: 7, kind: "reply", text: "OK", result: true },
+    { seq: 8, kind: "reply", text, result: true },
+    { seq: 9, kind: "reply", text, result: true },
+  ];
+  assert.deepEqual(rows.filter(resultOnly).map(row => row.seq), [1, 2, 6, 7, 9]);
+});
+
 test("a forward jump to an evicted block keeps its original tool and running boundaries", async () => {
   for (const running of [false, true]) {
     const entries = [prompt(1, "first"), prompt(2, "next"), reply(3, "a".repeat(132 * 1024))];

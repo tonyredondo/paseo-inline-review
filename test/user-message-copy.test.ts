@@ -485,6 +485,60 @@ test("a bookmark can land in a prior block, measuring the actual paragraph after
   assert.equal(f.list()!.props.ListHeaderComponent, null);
 });
 
+test("a bookmark in an already mounted row realigns when later cells extend the list", async t => {
+  const prompt = { seq: 4, kind: "user" as const, text: "Last" };
+  const reply = { seq: 5, kind: "reply" as const, text: "Answer", messageId: "reply-5" };
+  bridge.settings = { marks: [readingMark("host", "reader-blocks", "e", prompt, reply, 0)] };
+  const f = readerFixture();
+  t.after(() => { f.dispose(); bridge.settings = undefined; });
+  f.messages.push({ type: "assistant_message", text: reply.text, messageId: reply.messageId });
+  await f.settle();
+  const list = f.list()!.props;
+  const item = (list.data as { slice: { anchors: Map<number, object> } }[])[1];
+  const jumps: number[] = [];
+  let maximum = 23;
+  (list.innerViewRef as { current: object }).current = {};
+  (list.ref as { current: object }).current = {
+    scrollToOffset: ({ offset }: { offset: number }) => jumps.push(Math.min(offset, maximum)),
+  };
+  item.slice.anchors = new Map([[0, {
+    measureLayout: (_: object, read: (x: number, y: number) => void) => read(0, 293),
+  }]]);
+  const jump = (list.ListHeaderComponent as Element).props.onPress as () => void;
+  jump(); f.render();
+  assert.deepEqual(jumps, [23]);
+  // The initial size notification can arrive *after* the first jump.
+  const measured = list.onContentSizeChange as (width: number, height: number) => void;
+  measured(393, 767);
+  assert.equal(jumps.at(-1), 23);
+  maximum = 285;
+  measured(393, 1029);
+  assert.equal(jumps.at(-1), 285);
+  jump(); f.render();
+  const count = jumps.length;
+  (list.onScrollBeginDrag as Card)({});
+  measured(393, 1300);
+  assert.equal(jumps.length, count, "do not override a manual scroll");
+});
+
+test("the results switch exposes its checked state on web and native", async t => {
+  const f = readerFixture();
+  t.after(f.dispose);
+  await f.settle();
+  for (const checked of [false, true]) {
+    await f.press("Reading options");
+    const panel = f.render().find(node => typeof node.props.toggle === "function" && node.props.locate)!;
+    const child = new HookScope().renderCard(panel.type as Card, panel.props).props.children as Element;
+    const content = new HookScope().renderCard(child.type as Card, child.props);
+    const option = descendants(content).find(node => node.props.title === "Results only")!;
+    const control = new HookScope().renderCard(option.type as Card, option.props).props;
+    assert.equal(control.accessibilityRole, "switch");
+    assert.equal((control.accessibilityState as { checked: boolean }).checked, checked);
+    assert.equal(control["aria-checked"], checked);
+    (control.onPress as () => void)();
+  }
+});
+
 test("reader options hide progress on demand, restore the right response for pending notes and keep the latest block", async t => {
   const f = readerFixture();
   t.after(() => { f.dispose(); bridge.notices.length = 0; });

@@ -29,7 +29,7 @@ function Option({ theme, icon, title, detail, press, checked }: {
 }) {
   const { colors, fontSize } = theme;
   const ink = readableInk(colors.accent, colors.surface1);
-  return <Pressable accessibilityRole={checked === undefined ? "button" : "switch"}
+  return <Pressable accessibilityRole={checked === undefined ? "button" : "switch"} aria-checked={checked}
     accessibilityState={checked === undefined ? undefined : { checked }} onPress={press}
     style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 12, padding: 12, minHeight: 52,
       backgroundColor: pressed || checked ? withAlpha(ink, 0.1) : colors.surface1, borderRadius: 10 })}>
