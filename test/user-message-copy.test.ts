@@ -67,7 +67,7 @@ const bundle = await build({
     export { UserMessageCard, SentReviewCard, FinalCardControls, DraftFields, registerTimeline } from "./client/timeline";
     export { publishTimelineUsers } from "./client/timeline-users";
     export { disposeTurnIndexes, retainTurnIndex } from "./client/turn-final-store";
-    export { revealExpandedHeader } from "./client/web";
+    export { bindGalleryTools, revealExpandedHeader } from "./client/web";
   `, resolveDir: process.cwd(), loader: "tsx" },
   bundle: true, write: false, format: "cjs", platform: "node", jsx: "automatic",
   plugins: [{ name: "user-copy-host", setup(builder) {
@@ -101,6 +101,7 @@ const module = { exports: {} as {
   UserMessageCard: Card;
   SentReviewCard: Card;
   revealExpandedHeader(view: unknown): (() => void) | undefined;
+  bindGalleryTools: typeof import("../client/web.ts").bindGalleryTools;
   publishTimelineUsers(scope: string, rows: unknown[]): void;
   retainTurnIndex: typeof import("../client/turn-final-store.ts").retainTurnIndex;
   disposeTurnIndexes(): void;
@@ -2085,6 +2086,112 @@ test("expanding a sent review reveals its header once and collapsing stops follo
     pane.dispatchEvent(new Event("scroll"));
     assert.equal(reveals, 1);
   } finally { fixture.dispose(); }
+});
+
+test("compact gallery tool rows leave the photo editor below saved comments in a bottom-aligned chat", () => {
+  const fixture = draftFixture(true);
+  const target = { kind: "image", path: [0], imageIndex: 0, url: "one.png", alt: "One" };
+  const comments = ["first", "second"].map(id => ({ id, messageId: "reply", target }));
+  try {
+    const chunk = fixture.elements().find(node => node.props.onSetEditing)!;
+    for (const [platform, compact, grouped] of [
+      ["web", true, true], ["web", false, true], ["ios", true, true], ["web", true, false],
+    ] as const) {
+      const scope = new HookScope();
+      try {
+        const row = scope.renderCard(chunk.type as Card, {
+          ...chunk.props, platform, compact, comments, editing: { target }, editorNode: { type: "Editor", props: {} },
+          gallery: { owner: { id: "reply" }, byId: new Map(), tools: grouped ? { turnId: "t" } : undefined },
+        });
+        const extras = descendants(row).find(node => node.props.targetExtras)!.props.targetExtras as (path: number[]) => Element;
+        const children = descendants(extras([0])).filter(n => n.type === "Editor" || n.props.onEdit);
+        const order = children.map(n => n.type === "Editor" ? "editor" : (n.props.comment as { id: string }).id);
+        assert.deepEqual(order, platform === "web" && compact && grouped
+          ? ["first", "second", "editor"] : ["editor", "first", "second"]);
+        assert.equal(descendants(extras([1])).filter(n => n.type === "Editor").length, 0);
+      } finally { scope.dispose(); }
+    }
+  } finally { fixture.dispose(); }
+});
+
+test("gallery disclosure binds only the matching siblings and releases all host styles on recycle", () => {
+  let notify!: () => void, connected = false;
+  class Observer {
+    constructor(update: () => void) { notify = update; }
+    observe() { connected = true; }
+    disconnect() { connected = false; }
+  }
+  const group = "tool-call-group", badge = "tool-call-badge";
+  const parent = {};
+  const rows = ["a", "agent_tool_turn:t/first", "b", "agent_tool_turn:t/second", "c"].map((id, i) => {
+    const tool = { childElementCount: 1, getAttribute: () => i === 1 ? group : badge,
+      nextElementSibling: null as null | { style: { display: string }; matches(selector: string): boolean } };
+    const inner = { style: { display: "" }, childElementCount: 1, firstElementChild: tool };
+    return {
+      id, getAttribute: () => rows[i].id, childElementCount: 1, firstElementChild: inner,
+      parentElement: parent, style: { minHeight: "" }, querySelector: () => i === 2 ? {} : null,
+      matches: () => false, nextElementSibling: null as unknown,
+    };
+  });
+  rows.forEach((row, i) => { row.nextElementSibling = rows[i + 1]; });
+  const header = {
+    closest: (selector: string) => selector === "[data-message-id]" ? rows[0] : {},
+    ownerDocument: { defaultView: { MutationObserver: Observer } },
+  };
+  const plan = { turnId: "t", commands: 2, others: 1, failed: 1, rows: ["a", 2, "b", 1, "c"] };
+  const display = () => rows.map(row => row.firstElementChild.style.display);
+  const plain = ["", "", "", "", ""];
+  const folded = ["", "none", "", "none", ""];
+  let visible = false, expanded = false;
+  const update = (show: boolean, preserve: boolean) => { visible = show; expanded = preserve; };
+  const bind = module.exports.bindGalleryTools;
+  bridge.platform.OS = "ios";
+  assert.equal(bind(header, plan, false, update), undefined);
+  assert.deepEqual(display(), plain);
+  bridge.platform.OS = "web";
+  const stop = bind(header, plan, undefined, update)!;
+  assert(visible && connected);
+  assert.deepEqual(display(), folded);
+  assert.deepEqual(rows.map(row => row.style.minHeight), ["", "1px", "", "1px", ""]);
+  const body = rows[1].firstElementChild;
+  body.childElementCount = 2;
+  body.firstElementChild.nextElementSibling = { style: { display: "contents" }, matches: s => s === ":empty" };
+  notify();
+  assert.deepEqual(display(), folded, "Paseo adds an empty sheet provider on narrow screens");
+  body.firstElementChild.nextElementSibling.matches = () => false;
+  notify();
+  assert.deepEqual(display(), plain, "a populated sibling is not safe to fold");
+  body.firstElementChild.nextElementSibling = null;
+  body.childElementCount = 1;
+  for (const [i, id] of [[2, "replaced"], [3, "agent_tool_turn:other/second"], [4, "different"]] as const) {
+    const old = rows[i].id;
+    rows[i].id = id;
+    notify();
+    assert(!visible);
+    assert.deepEqual(display(), plain);
+    rows[i].id = old;
+    notify();
+    assert.deepEqual(display(), folded);
+  }
+  rows[1].childElementCount = 2;
+  notify();
+  assert(!visible, "a sibling control must stay accessible");
+  assert.deepEqual(display(), plain);
+  rows[1].childElementCount = 1;
+  rows[1].firstElementChild.firstElementChild.childElementCount = 2;
+  notify();
+  assert(visible && expanded, "keep a detail that was opened before grouping");
+  assert.deepEqual(display(), plain);
+  stop();
+  const close = bind(header, plan, false, update)!;
+  assert.deepEqual(display(), folded);
+  close();
+  assert(!connected);
+  assert.deepEqual(display(), plain);
+  assert.deepEqual(rows.map(row => row.style.minHeight), plain);
+  const open = bind(header, plan, true, update)!;
+  assert.deepEqual(display(), plain);
+  open();
 });
 
 test("a late bottom alignment cannot hide the beginning of a report opened at the bottom", () => {

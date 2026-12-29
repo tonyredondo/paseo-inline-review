@@ -7,6 +7,13 @@ import {
 
 type Item = HistoryPage["entries"][number]["item"];
 
+// A subscription can start between a command's launch and completion.
+// The snapshot and the first live events then need the same opaque key,
+// even though this subscriber never saw the original sequence number.
+function outstandingKey(callId: string): string {
+  return "@" + createHash("sha256").update(callId).digest("base64url").slice(0, 12);
+}
+
 function projectItem(item: Item, reader: boolean, compact = false): Item | undefined {
   const { type, messageId, text, agentMessage, status } = item;
   if (type === "user_message") return {
@@ -43,6 +50,8 @@ export function projectHistory(page: HistoryPage, view: HistoryRequest["view"], 
     if (ends) collectTurnEnd(ends, page.entries[i]);
     const projected = projectItem(item, reader, compact);
     if (!projected) continue;
+    if (compact && !reader && item.type === "tool_call" && item.status === "running" &&
+        item.callId && !item.agentMessage) projected.callId = outstandingKey(item.callId);
     entries.push(reader ? { seqEnd, timestamp, item: projected } : {
       seqStart: compact && seqStart === seqEnd ? undefined : seqStart, seqEnd, timestamp, turnId, item: projected,
     });
@@ -206,7 +215,7 @@ export async function publishHistory({ agentId, view, resume, batch }: HistorySc
   let characters = 0;
   // The initial snapshot might end in a photo. Once we see a message,
   // only track calls after possible images, keeping text-only chats compact.
-  let afterImage = true;
+  let afterImage: boolean | undefined;
   const activeTools = new Map<string, string>();
   function liveItem(item: Item, seq: number) {
     const row = projectItem(item, false, batch);
@@ -219,7 +228,7 @@ export async function publishHistory({ agentId, view, resume, batch }: HistorySc
       if (afterImage && item.status === "running" && !activeTools.has(item.callId) && activeTools.size < 100) {
         activeTools.set(item.callId, String(seq));
       }
-      row.callId = activeTools.get(item.callId);
+      row.callId = afterImage === undefined ? outstandingKey(item.callId) : activeTools.get(item.callId);
       if (item.status !== "running") activeTools.delete(item.callId);
     }
     return row;
@@ -241,7 +250,7 @@ export async function publishHistory({ agentId, view, resume, batch }: HistorySc
       if (pending.length) flush();
       if (row.type !== "timeline" && row.type !== "ready") {
         activeTools.clear();
-        afterImage = row.type !== "turn_started";
+        afterImage = row.type === "turn_started" ? false : undefined;
       }
       publish(row);
     }

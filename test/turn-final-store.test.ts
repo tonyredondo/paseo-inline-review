@@ -206,6 +206,244 @@ test("one gallery spans eight and four completed tools and retains all seven com
   release();
 });
 
+test("gallery tools count sealed groups, including the last failure, without counting photos", async () => {
+  const rows = [1, 2, 5, 6, 10, 11, 15].map((seq, i) => photo("p" + i, seq));
+  const entries = [
+    rows[0], rows[1], command(3, 3, "completed", "read"), command(4), rows[2], rows[3],
+    command(7, 7, "completed", "Bash"), command(8, 8, "completed", "edit"), command(9), rows[4], rows[5],
+    command(12), command(13, 13, "completed", "search"), command(14), rows[6],
+    command(16, 16, "completed", "verify_step"), command(17), command(18, 19, "completed", "exec_command"),
+    command(20, 21, "failed"), command(22), photo("end", 23, "turn", "Here is the report"),
+    command(24), command(25, 25, "failed"),
+  ];
+  const scope = "gallery-tool-rows";
+  const release = retainTurnIndex(scope, {
+    subscribe: () => () => {},
+    refetch: async () => ({ entries, agent: { status: "running" } }),
+  }, 0);
+  const sources = rows.map(imageSource);
+  const stops = sources.map(source => subscribeTimelineGallery(scope, source, () => {}));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const gallery = getTimelineGallery(scope, sources[0])!;
+  assert.deepEqual(gallery.tools, {
+    turnId: "turn", commands: 9, others: 4, failed: 1,
+    rows: ["p0", "p1", 2, "p2", "p3", 3, "p4", "p5", 3, "p6", 5, "end"],
+  });
+  assert.equal(gallery.anchor(6)?.galleryId, "p6");
+  stops[2]();
+  assert.equal(getTimelineGallery(scope, sources[0])?.tools, undefined, "a recycled photo interrupts the run");
+  stops.forEach(stop => stop());
+  release();
+});
+
+for (const mode of ["live", "snapshot"]) {
+  test("gallery tools survive a long turn until rewind: " + mode, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const a = photo("a", 1), b = photo("b", 3);
+    const prefix = [a, command(2), b, command(4, 4, "failed"), photo("end", 5, "turn", "Report")];
+    const rest = Array.from({ length: 210 }, (_, i) => photo("text" + i, 6 + i, "turn", "More progress"));
+    let send!: (message: unknown) => void;
+    let reads = 0;
+    const release = retainTurnIndex(mode, {
+      subscribe(cb) { send = cb; return () => {}; },
+      async refetch() {
+        reads++;
+        return {
+          entries: reads > 1 ? rest : mode === "live" ? prefix : [...prefix, ...rest],
+          agent: { status: "running" }, startCursor: { epoch: "e", seq: 1 }, hasOlder: false,
+        };
+      },
+    }, 0);
+    const first = imageSource(a);
+    const stops = [first, imageSource(b)].map(row => subscribeTimelineGallery(mode, row, () => {}));
+    await advance(t, 0);
+    const get = () => getTimelineGallery(mode, first);
+    const before = get();
+    if (mode === "live") {
+      for (const { seqEnd: seq, item } of rest) {
+        send({ epoch: "e", seq, event: { type: "timeline", turnId: "turn", item } });
+        if (seq >= 101 && seq <= 105) {
+          await advance(t, 50);
+          assert.equal(get(), before, "a partial eviction must not reopen any rows");
+        }
+      }
+      await advance(t, 50);
+    }
+    assert.equal(get()?.images.length, 2, mode);
+    assert.equal(get()?.tools?.failed, 1, mode);
+    assert.equal(get()?.tools?.commands, 2, mode);
+    assert.equal(turnIndexDiagnostics(mode)?.tailEntries, 100);
+    assert.equal(reads, 1);
+    send({ event: { type: "rewind", epoch: "e" } });
+    await advance(t, 0);
+    assert.equal(get(), undefined);
+    stops.forEach(stop => stop());
+    release();
+  });
+}
+
+test("scrolling back to known photos and replies in a running turn does not reload the turn", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const agentId = "gallery-remount";
+  const a = photo("a", 1), b = photo("b", 3);
+  const report = photo("report", 5, "turn", "Report");
+  const last = photo("latest", 6, "turn", "Next step");
+  let calls = 0;
+  const release = retainTurnIndex(agentId, {
+    subscribe: () => () => {},
+    async refetch() {
+      calls++;
+      return {
+        entries: [a, command(2), b, command(4), report, last],
+        agent: { status: "running" }, hasOlder: false,
+      };
+    },
+  }, 0);
+  const show = async ({ item, seqEnd }: ReturnType<typeof photo>) => {
+    const fragment = mountTurnFinalFragment({
+      agentId, sourceKey: "render" + seqEnd, timestamp: seqEnd, phase: "complete",
+      messageId: item.messageId, text: item.text,
+    });
+    await advance(t, 0);
+    fragment.release();
+  };
+  await advance(t, 0);
+  for (const row of [report, b, a, b, report]) await show(row);
+  assert.equal(calls, 1);
+  await show(last);
+  assert.equal(calls, 2, "still check a possible final reply");
+  await show(photo("report", 5, "turn", "Revised report"));
+  assert.equal(calls, 3, "a changed message can be a new final reply");
+  release();
+});
+
+test("a tool summary never absorbs a live tail, a permission, an interruption or a different turn", async () => {
+  const a = photo("a", 1), b = photo("b", 3), end = photo("end", 5, "turn", "Done");
+  const call = command(4);
+  for (const [scope, suffix] of Object.entries({
+    normal: [call, end],
+    pending: [command(4, 4, "running"), end],
+    canceled: [command(4, 4, "canceled"), end],
+    permission: [command(4, 4, "completed", "agent_needs_permission"), end],
+    peer: [{ ...call, item: { ...call.item, agentMessage: { event: "message" } } }, end],
+    tail: [call], interrupted: [call, { ...end, item: { type: "user_message", messageId: "prompt" } }],
+    other: [call, { ...end, turnId: "other" }],
+    missing: [call, { ...end, item: { type: "notification" } }, photo("z", 6, "turn", "Done")],
+    ambiguous: [call, end, photo("end", 6, "turn", "Another message")],
+  })) {
+    const release = retainTurnIndex(scope, {
+      subscribe: () => () => {},
+      refetch: async () => ({ entries: [a, command(2), b, ...suffix], agent: { status: "running" } }),
+    }, 0);
+    const first = imageSource(a);
+    const stops = [first, imageSource(b)].map(source => subscribeTimelineGallery(scope, source, () => {}));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const gallery = getTimelineGallery(scope, first)!;
+    assert.deepEqual(gallery.tools?.rows, scope === "normal" ? ["a", 1, "b", 1, "end"] : undefined, scope);
+    stops.forEach(stop => stop());
+    release();
+  }
+});
+
+test("a tool already running on entry stays visible until its own terminal event and a closing message", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let send!: (message: unknown) => void;
+  const scope = "gallery-join";
+  const [a, b, c] = [photo("a", 1), photo("b", 3), photo("c", 5)];
+  const tool = (status: string, callId: string) => ({ ...command(6, 6, status).item, callId });
+  const entries = [a, command(2), b, command(4), c, { ...command(6), item: tool("running", "busy") }];
+  const release = retainTurnIndex(scope, {
+    subscribe(cb) { send = cb; return () => {}; },
+    refetch: async () => ({ entries, agent: { status: "running" } }),
+  }, 0);
+  const sources = [a, b, c].map(imageSource);
+  const stop = sources.map(row => subscribeTimelineGallery(scope, row, () => {}));
+  const group = () => getTimelineGallery(scope, sources[0])!;
+  const emit = (seq: number, item: object) => send({ seq, event: { type: "timeline", turnId: "turn", item } });
+  await advance(t, 0);
+  const before = group();
+  assert.equal(before.tools?.commands, 2);
+  emit(7, tool("completed", "another"));
+  emit(8, tool("failed", "busy"));
+  await advance(t, 50);
+  assert.equal(group(), before, "the native tail can still grow");
+  emit(9, photo("done", 9, "turn", "Here is the report").item);
+  await advance(t, 50);
+  assert.equal(group().images, before.images);
+  assert.deepEqual(group().tools, {
+    turnId: "turn", commands: 4, others: 0, failed: 1, rows: ["a", 1, "b", 1, "c", 2, "done"],
+  });
+  const sealed = group();
+  emit(10, photo("done", 10, "turn", " with the full report").item);
+  await advance(t, 50);
+  assert.equal(group(), sealed, "streaming the next paragraph must not reopen the last command group");
+  stop.forEach(dispose => dispose());
+  release();
+});
+
+test("a refreshed long turn replaces the running projection of a late command", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const agentId = "late-command-refresh";
+  const a = photo("a", 11), b = photo("b", 14), c = photo("c", 16);
+  const rest = Array.from({ length: 103 }, (_, i) => photo("tail" + i, 18 + i, "turn", "Report"));
+  let calls = 0;
+  const release = retainTurnIndex(agentId, {
+    subscribe: () => () => {},
+    async refetch() {
+      const late = ++calls === 1 ? command(12, 12, "running") : command(12, 17);
+      return {
+        entries: [a, late, command(13), b, command(15), c, ...rest],
+        startCursor: { epoch: "e", seq: 11 }, hasOlder: true, agent: { status: "running" },
+      };
+    },
+  }, 0);
+  const sources = [a, b, c].map(imageSource);
+  const stops = sources.map(source => subscribeTimelineGallery(agentId, source, () => {}));
+  await advance(t, 0);
+  assert.equal(getTimelineGallery(agentId, sources[0]), undefined);
+  const last = rest.at(-1)!;
+  const fragment = mountTurnFinalFragment({
+    agentId, sourceKey: "last", phase: "complete", timestamp: last.seqEnd,
+    messageId: last.item.messageId, text: last.item.text,
+  });
+  await advance(t, 0);
+  assert.equal(calls, 2);
+  assert.deepEqual(getTimelineGallery(agentId, sources[0])?.tools?.rows, ["a", 2, "b", 1, "c"]);
+  fragment.release();
+  stops.forEach(stop => stop());
+  release();
+});
+
+test("parallel commands keep their projected groups when history is reopened and the live window moves", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const agentId = "parallel-gallery";
+  const a = photo("a", 1), b = photo("b", 6), c = photo("c", 11);
+  let send!: (message: unknown) => void;
+  const release = retainTurnIndex(agentId, {
+    subscribe(cb) { send = cb; return () => {}; },
+    refetch: async () => ({
+      entries: [a, command(2, 15), command(3, 4), b, command(7, 10), command(8, 9), c,
+        command(12, 12, "failed"), command(13), photo("end", 14, "turn", "Report")],
+      agent: { status: "running" }, hasOlder: false,
+    }),
+  }, 0);
+  const sources = [a, b, c].map(imageSource);
+  const stops = sources.map(source => subscribeTimelineGallery(agentId, source, () => {}));
+  await advance(t, 0);
+  const group = getTimelineGallery(agentId, sources[0]);
+  assert.deepEqual(group?.tools, {
+    turnId: "turn", commands: 6, others: 0, failed: 1, rows: ["a", 2, "b", 2, "c", 2, "end"],
+  });
+  for (let seq = 16; seq < 116; seq++) {
+    const { item } = photo("progress" + seq, seq, "turn", "More");
+    send({ seq, event: { type: "timeline", turnId: "turn", item } });
+  }
+  await advance(t, 50);
+  assert.equal(getTimelineGallery(agentId, sources[0]), group, "keep calls launched before the final anchor");
+  stops.forEach(stop => stop());
+  release();
+});
+
 test("a collapsed final gallery follows projected tool order even when a command finishes late", async () => {
   const first = photo("first", 1, "turn", "![a](/one.png) ![b](/two.png)");
   const last = photo("last", 7);
@@ -289,9 +527,13 @@ test("live galleries cross matching tool updates only after completion and split
   await advance(t, 50);
   assert.equal(group()?.images.length, 3);
   assert.equal(group()?.owner, rows[0]);
+  assert.deepEqual(group()?.tools, {
+    turnId: "turn", commands: 2, others: 0, failed: 0, rows: ["a", 1, "b", 1, "c"],
+  }, "a running event and its completion count as one command");
   tool(5, "failed", "two");
   await advance(t, 50);
   assert.equal(group()?.images.length, 2);
+  assert.equal(group()?.tools?.failed, 1, "a failure splits the galleries but remains in the summary");
   assert.equal(getTimelineGallery(scope, rows[2]), undefined);
   stop.forEach(dispose => dispose());
   release();

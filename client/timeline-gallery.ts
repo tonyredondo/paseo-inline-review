@@ -23,11 +23,28 @@ export function gallerySource(
 
 type Entry = {
   id: string | null;
+  seqStart?: number;
   seq: number;
   turnId: string | null;
   text: string | null;
   idSafe: boolean;
 };
+
+export type GalleryTools = {
+  turnId: string;
+  commands: number;
+  others: number;
+  failed: number;
+  // Message IDs bracket each group. A number is the call count of one
+  // native row, not an instruction to hide that many timeline entries.
+  rows: (string | number)[];
+};
+
+function sameTools(a?: GalleryTools, b?: GalleryTools) {
+  return a === b || !!a && !!b && a.turnId === b.turnId && a.commands === b.commands &&
+    a.others === b.others && a.failed === b.failed &&
+    a.rows.length === b.rows.length && a.rows.every((row, i) => row === b.rows[i]);
+}
 
 type Selection = { id: string; text: string; local: number; enabled: boolean; open: boolean; until?: number };
 // Host row replacement can span multiple renders and a 50 ms index update.
@@ -77,19 +94,24 @@ function combine(sources: GallerySource[], owner: GallerySource, selection: { cu
   };
 }
 
-export type TimelineGallery = ReturnType<typeof combine>;
+export type TimelineGallery = ReturnType<typeof combine> & { tools?: GalleryTools };
 
 /** One per host/agent. Intermediate galleries always have a mounted owner.
  * The final answer stays outside Paseo's collapsible turn details. */
-export function createTimelineGalleries(previousMessage: (seq: number) => Entry | undefined) {
+export function createTimelineGalleries(
+  previousMessage: (seq: number) => Entry | undefined,
+  toolsFor?: (start: number, sources: GallerySource[]) => GalleryTools | undefined,
+) {
   const listeners = new Map<GallerySource, () => void>();
   const selection: { current?: Selection } = {};
+  const spans: Array<{ start: number; end: number }> = [];
   let groups = new Map<GallerySource, TimelineGallery>();
   let entries: ReadonlyMap<string, Entry | null> = new Map();
   let finals: ReadonlyMap<string, string> = new Map();
   const collapsed = new WeakMap<Entry, GallerySource | null>();
 
   function refresh() {
+    spans.length = 0;
     if (!listeners.size) {
       groups.clear();
       return;
@@ -133,8 +155,21 @@ export function createTimelineGalleries(previousMessage: (seq: number) => Entry 
       const owner = finals.has(last.id) ? last : run[0];
       if (!listeners.has(owner)) return;
       const old = groups.get(owner);
-      const group = old?.owner === owner && old.sources.length === run.length &&
+      let group: TimelineGallery = old?.owner === owner && old.sources.length === run.length &&
         old.sources.every((row, i) => row === run[i]) ? old : combine(run, owner, selection);
+      // When a photo ends a turn, Paseo already folds the preceding work.
+      let tools: GalleryTools | undefined;
+      if (run.length > 1) {
+        const first = entries.get(run[0].id)!;
+        const start = first.seqStart ?? first.seq;
+        if (owner === run[0]) tools = toolsFor?.(start, run);
+        const id = tools?.rows.at(-1);
+        const boundary = typeof id === "string" ? entries.get(id) : undefined;
+        if (!boundary) tools = undefined;
+        // Include the message sealing the last group, but no later replies.
+        spans.push({ start, end: Math.max(entries.get(last.id)!.seq, boundary?.seq ?? 0) });
+      }
+      if (!sameTools(group.tools, tools)) group = { ...group, tools };
       for (const row of run) next.set(row, group);
     }
     let previous: Entry | undefined;
@@ -158,6 +193,14 @@ export function createTimelineGalleries(previousMessage: (seq: number) => Entry 
   }
 
   return {
+    // A projected command may finish after the run that contains it.
+    covers(seqStart: number) {
+      for (const span of spans) {
+        if (span.start > seqStart) return false;
+        if (span.end >= seqStart) return true;
+      }
+      return false;
+    },
     publish(messages: ReadonlyMap<string, Entry | null>, completed: ReadonlyMap<string, string>) {
       entries = messages;
       finals = completed;

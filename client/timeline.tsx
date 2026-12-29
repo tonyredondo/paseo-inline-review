@@ -84,14 +84,14 @@ import { HtmlPreviewButton, isHtmlDocument } from "./html-preview";
 import { retainUserImages } from "./user-image-store";
 import { subscribeTimelineUsers, timelineUser } from "./timeline-users";
 import { UserImageAttachments } from "./user-image-attachments";
-import { centerEditor, hasTouchInput, messageCardSpacing } from "./web";
+import { bindGalleryTools, centerEditor, hasTouchInput, messageCardSpacing, useDisclosureHeader } from "./web";
 import { createStableParagraphs, locateDraft } from "./paragraph-stream";
 import { createStreamingTextCoalescer } from "./stream-text";
 import { HostCardController } from "./host-card-controller";
 import type { HostCardAnchorRef, WideFrameLease } from "./host-cards";
 import { isReviewTargetAtPath } from "../shared/review-target";
 import { finalCardHoverStore } from "./final-card-hover";
-import { gallerySource, type TimelineGallery } from "./timeline-gallery";
+import { gallerySource, type GalleryTools, type TimelineGallery } from "./timeline-gallery";
 
 /** Data for the dotted compaction divider replacing the host's hairline. */
 const compactionDividerSchema = z.object({
@@ -145,6 +145,47 @@ function useTimelineGallery(scope: string, id: string | null, text: string, para
     source ? subscribeTimelineGallery(scope, source, listener) : () => {}, [scope, source]);
   const read = useCallback(() => source && getTimelineGallery(scope, source), [scope, source]);
   return useSyncExternalStore(subscribe, read, read);
+}
+
+function GalleryToolSummary({ tools, theme, compact }: { tools: GalleryTools; theme: PluginTheme; compact: boolean }) {
+  const t = useReviewTranslation();
+  const [visible, setVisible] = useState(false);
+  const [open, setOpen] = useState<boolean>();
+  const [hovered, setHovered] = useState(false);
+  const { header, toggle } = useDisclosureHeader(!!open, setOpen);
+  useLayoutEffect(() => bindGalleryTools(header.current, tools, open, (show, preserve) => {
+    if (preserve) setOpen(true);
+    setVisible(show);
+  }), [header, tools, open]);
+  const counts = [
+    tools.commands && t("galleryCommands", { count: tools.commands }),
+    tools.others && t("galleryTools", { count: tools.others }),
+  ].filter(Boolean).join(" · ");
+  const label = tools.failed ? counts + " · " + t("galleryFailures", { count: tools.failed }) : counts;
+  const { colors } = theme;
+  const ink = readableInk(colors.foregroundMuted, colors.surface2);
+  const danger = readableInk(colors.statusDanger, colors.surface2);
+  const fontSize = theme.fontSize?.sm ?? 12;
+  return (
+    <Pressable ref={header} testID="inline-review-gallery-tools" accessibilityRole="button"
+      accessibilityLabel={label} aria-expanded={!!open} onPress={toggle}
+      onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
+      style={({ pressed }) => ({
+        display: visible ? "flex" : "none", flexDirection: "row", alignItems: "center",
+        alignSelf: "flex-start", maxWidth: "100%", gap: compact ? 5 : 8, minHeight: 44,
+        // The host and the measured photo markers still separate these rows.
+        marginBottom: -16, borderRadius: 10, paddingHorizontal: compact ? 5 : 10, paddingVertical: 6,
+        backgroundColor: pressed || hovered ? colors.surface2 : colors.surface1,
+      })}>
+      <Icon name="Wrench" size={15} color={ink} />
+      <Text style={{ color: ink, fontSize, flexShrink: 1 }}>{counts}</Text>
+      {tools.failed > 0 && <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        <Icon name="TriangleAlert" size={14} color={danger} />
+        <Text style={{ color: danger, fontSize, fontWeight: "600" }}>{tools.failed}</Text>
+      </View>}
+      <Icon name={open ? "ChevronUp" : "ChevronDown"} size={16} color={ink} />
+    </Pressable>
+  );
 }
 
 let nextMessageSourceKey = 1;
@@ -363,17 +404,24 @@ function ParagraphWithBlocks({
     comment.target ? [{ comment, target: comment.target }] : [],
   ), [comments]);
   const activeTarget = editing?.target;
-  const targetExtras = (path: number[]): ReactNode => (
-    <>
-      {activeTarget && isReviewTargetAtPath(activeTarget, path) ? editorNode : null}
-      {resolvedTargets.filter(entry => isReviewTargetAtPath(entry.target, path)).map(({ comment, target }) => (
-        <CommentCard key={comment.id} comment={comment} theme={theme} targetLabel={targetLabel(target, t, gallery?.byId.get(comment.messageId ?? "")?.offset)}
-          commentLayouts={commentLayouts}
-          onEdit={trigger => onSetEditing({ paragraphIndex: index, paragraphText: gallery ? comment.paragraphText : paragraph, target, draft: comment.text, original: comment, trigger })}
-          onRemove={onRemove} />
-      ))}
-    </>
-  );
+  const targetExtras = (path: number[]): ReactNode => {
+    const field = activeTarget && isReviewTargetAtPath(activeTarget, path) ? editorNode : null;
+    // On compact web the live chat keeps following the bottom. Avoid pushing
+    // the editor behind the header when the tool rows below it are expanded.
+    const editorLast = platform === "web" && compact && gallery?.tools;
+    return (
+      <>
+        {!editorLast && field}
+        {resolvedTargets.filter(entry => isReviewTargetAtPath(entry.target, path)).map(({ comment, target }) => (
+          <CommentCard key={comment.id} comment={comment} theme={theme} targetLabel={targetLabel(target, t, gallery?.byId.get(comment.messageId ?? "")?.offset)}
+            commentLayouts={commentLayouts}
+            onEdit={trigger => onSetEditing({ paragraphIndex: index, paragraphText: gallery ? comment.paragraphText : paragraph, target, draft: comment.text, original: comment, trigger })}
+            onRemove={onRemove} />
+        ))}
+        {editorLast && field}
+      </>
+    );
+  };
   const openTargetEditor = (target: ReviewTarget, event?: unknown, explicit = false): void => {
     onCommentPress({ paragraphIndex: index, paragraphText: paragraph, target }, event, explicit);
   };
@@ -1181,6 +1229,9 @@ function ReviewAssistantMessage({
           </View>
         ) : null}
         {review.body}
+        {layout.platform === "web" && !follower && gallery?.tools && (
+          <GalleryToolSummary key={gallery.tools.turnId} tools={gallery.tools} theme={theme} compact={layout.compact} />
+        )}
       {reading.footer ? (
         <View pointerEvents="box-none" style={{ position: "absolute", bottom: 0, left: spacing.padding, right: 136,
           minHeight: 28, alignItems: "flex-start", justifyContent: "center" }}>
@@ -1487,7 +1538,7 @@ export function useReplyReview({
   // The inline editor renders either at chunk level (paragraph comments) or
   // inside the tapped list item (per-item comments).
   const editorNode = editor && editing && styles ? (
-    <View ref={editorRef} style={styles.editor}>
+    <View key={gallery ? "photo-editor" : undefined} ref={editorRef} style={styles.editor}>
       {!resolved && <Text style={styles.cancelText} numberOfLines={3}>
         {t("sourceChanged")} · {shortenQuote(editing.codeAnchor?.lineText ?? editing.paragraphText)}
       </Text>}

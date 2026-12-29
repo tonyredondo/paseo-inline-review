@@ -70,12 +70,17 @@ function stylesheet(colors: UserCardStyleColors): string {
   const pluginRow = ':has(> * > * > * > :is([data-testid="inline-review-root"], [data-testid="inline-review-agent-message"], [data-testid="inline-review-sent"]))';
   const images = '[data-inline-review-user-images="1"]';
   const gallery = '[data-inline-review-gallery="1"]';
+  // Match only the marker behind Paseo's two display:contents providers.
+  // Opening an editor on a source photo restores the normal row spacing.
+  const continuation = '> :only-child > :only-child > [data-testid="inline-review-gallery-continuation"]:only-child';
+  const beforeHiddenPhoto = `${messageRow}:has(+ ${messageRow} > :only-child ${continuation})`;
   const plain = `${card}:not(:has(${images}))`;
   const grouped = `${plain}:has(${gallery})`;
   const footer = `${card} [data-testid="user-message-trailing-row"]`;
-  // The host wraps each plugin row in two display:contents providers.
-  // Drop the detail gutter only while the marker is the entire row.
-  return `[data-testid="agent-chat-scroll"] div:has(> :only-child > :only-child > [data-testid="inline-review-gallery-continuation"]:only-child) {
+  // Keep the 1px marker for the virtual list. Live messages add a margin,
+  // expanded turns add padding. Neither should accumulate per photo.
+  return `${chat} div:has(${continuation}) {
+  margin-bottom: 0 !important;
   padding-bottom: 0 !important;
 }
 ${chat} div:has(> :only-child > :only-child > [data-testid="inline-review-peer-continuation"]:only-child) {
@@ -288,6 +293,9 @@ ${card}:focus-within [data-testid="user-message-trailing-row"] {
     margin-right: -12px !important;
     padding-left: 2px !important;
   }
+}
+${chat} ${beforeHiddenPhoto} > :only-child:has(> ${tool}) {
+  margin-bottom: 8px !important;
 }`;
 }
 

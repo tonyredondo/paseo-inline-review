@@ -44,6 +44,27 @@ function fakeDocument() {
   };
 }
 
+test("grouped photos leave no host gutters and tighten only the tool before a hidden row", () => {
+  const document = fakeDocument();
+  const host = { document };
+  const owner = retainUserCardStyles("You", host);
+  try {
+    const css = document.head.children[0].textContent;
+    const rule = (selector: string) =>
+      css.split(`[data-testid="agent-chat-scroll"] ${selector} {`)[1]?.split("}")[0].trim() ?? "";
+    const marker = '> :only-child > :only-child > [data-testid="inline-review-gallery-continuation"]:only-child';
+    const hidden = rule(`div:has(${marker})`);
+    assert.match(hidden, /margin-bottom: 0 !important/, "live messages have an outer margin");
+    assert.match(hidden, /padding-bottom: 0 !important/, "expanded turns have inner padding");
+    assert.doesNotMatch(hidden, /display:|height:/, "the host still measures each source");
+
+    const row = ":where([data-message-id])";
+    const tools = ':is([data-testid="tool-call-badge"], [data-testid="tool-call-group"])';
+    const before = rule(`${row}:has(+ ${row} > :only-child ${marker}) > :only-child:has(> ${tools})`);
+    assert.equal(before, "margin-bottom: 8px !important;");
+  } finally { releaseUserCardStyles(owner, host); }
+});
+
 test("a peer continuation removes only its own host gutter until the last stylesheet releases", () => {
   const document = fakeDocument();
   const host = { document };

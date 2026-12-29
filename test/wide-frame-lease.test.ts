@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { defineTranslations } from "@getpaseo/plugin/client";
+import { PluginTranslationRuntime } from "@getpaseo/plugin/client/host";
 
+import { registerWideFrameOwner } from "../client/wide-frame-owner.ts";
 import {
   acquireWideFrameLease,
   releaseWideFrameCleanupLease,
@@ -301,6 +304,67 @@ test("stale cleanup cannot stop the selected runtime", () => {
     },
   }), false);
   assert.equal(preparations, 0);
+});
+
+test("late React ref detaches cannot reactivate a stopped translator during reload", () => {
+  const scheduler = new FakeScheduler();
+  const window = Object.assign(host(), { location: { href: "paseo://app/h/A/workspace/shared" } });
+  const root = { clientWidth: 390, clientHeight: 800 };
+  const translations = new PluginTranslationRuntime({ getLocale: () => "en", subscribe: () => () => {} });
+  const labels = defineTranslations({ resources: { en: { you: "You" } } });
+  const lease = acquireWideFrameLease(window);
+  const other = acquireWideFrameLease(window);
+  const events: string[] = [];
+  const mount = () => registerWideFrameOwner(root, "A", active => {
+    events.push(active ? translations.t(labels, "you") : "suspended");
+  }, window, { lease, agentId: "chat" });
+  const first = mount();
+  const second = mount();
+  const peer = registerWideFrameOwner(root, "B", active => {
+    if (active) events.push("B");
+  }, window, { lease: other, agentId: "chat" });
+
+  // Paseo stops a bundle before React detaches each row's anchor.
+  releaseWideFrameCleanupLease(lease, () => {}, { host: window, scheduler });
+  translations.dispose();
+  first.setRoot(null);
+  first.release();
+  second.reconcile();
+  second.release();
+  assert.deepEqual(events, ["You", "suspended"]);
+  window.location.href = "paseo://app/h/B/workspace/shared";
+  peer.reconcile();
+  assert.deepEqual(events, ["You", "suspended", "B"]);
+  peer.release();
+  releaseWideFrameCleanupLease(other, () => {}, { host: window, scheduler });
+});
+
+test("replacing a lease retires its rows and watches even before the old bundle disposes", () => {
+  const scheduler = new FakeScheduler();
+  let watches = 0;
+  const window = Object.assign(host(), {
+    ResizeObserver: class {
+      observe() { watches += 1; }
+      disconnect() { watches -= 1; }
+    },
+  });
+  const configure = (lease: symbol) => updateWideFrameLease(lease, {
+    host: window, hostId: "A", enabled: true, activate: () => true, deactivate: () => assert.fail(),
+  });
+  const old = acquireWideFrameLease(window);
+  const root = { clientWidth: 390, clientHeight: 800 };
+  const row = registerWideFrameOwner(root, "A", active => {
+    if (active) assert.ok(configure(old));
+  }, window, { lease: old, agentId: "chat" });
+  assert.equal(watches, 1);
+  const replacement = acquireWideFrameLease(window);
+  assert.ok(configure(replacement));
+  assert.equal(watches, 0);
+  row.setRoot({ ...root });
+  assert.equal(watches, 0, "a late ref cannot start observing again");
+  row.release();
+  assert.equal(watches, 0);
+  releaseWideFrameCleanupLease(replacement, () => {}, { host: window, scheduler });
 });
 
 test("two installed bundles can regain the same visible timeline on repeated host switches", async () => {

@@ -4,6 +4,7 @@ import { ActionSheetIOS, Platform, type Text, type View } from "react-native";
 import { encodeBytes } from "./bytes";
 import { MAX_DOWNLOAD_BYTES } from "../shared/review";
 import { DownloadCancelledError } from "./file-download";
+import type { GalleryTools } from "./timeline-gallery";
 
 /** Use the device for hints and as a fallback for clicks without pointer metadata. */
 export function hasTouchInput(layout: PluginHostProps["layout"]) {
@@ -44,6 +45,102 @@ function chatPane(header: Header) {
 
 function atEnd(pane: ChatPane | null): boolean {
   return !!pane && pane.scrollHeight - pane.clientHeight - pane.scrollTop <= 1;
+}
+
+type HostRow = {
+  getAttribute(key: string): string | null;
+  matches(selector: string): boolean;
+  querySelector(selector: string): unknown;
+  parentElement: HostRow | null;
+  nextElementSibling: HostRow | null;
+  firstElementChild: HostRow | null;
+  childElementCount: number;
+  style: { display: string; minHeight: string };
+};
+type GalleryHeader = {
+  closest(selector: string): HostRow | null;
+  ownerDocument: { defaultView?: { MutationObserver?: new (update: () => void) => {
+    observe(target: HostRow, options: object): void;
+    disconnect(): void;
+  } } };
+};
+
+/** Paseo owns command details. Keep its actual rows mounted, and restore
+ * them together if the virtual list recycles even one message boundary. */
+export function bindGalleryTools(
+  view: unknown, tools: GalleryTools, expanded: boolean | undefined,
+  update: (visible: boolean, preserveOpen: boolean) => void,
+) {
+  if (Platform.OS !== "web" || !view) return;
+  const header = view as GalleryHeader;
+  const Observer = header.ownerDocument.defaultView?.MutationObserver;
+  const anchor = header.closest("[data-message-id]");
+  const parent = anchor?.parentElement;
+  if (!Observer || !anchor || !parent || !header.closest('[data-testid="agent-chat-scroll"]')) return;
+  const hidden = new Map<HostRow, HostRow>();
+  const observer = new Observer(refresh);
+  const changes = { childList: true, attributes: true, attributeFilter: ["data-message-id", "data-testid"] };
+  function restore() {
+    for (const [row, body] of hidden) {
+      if (body.style.display === "none") body.style.display = "";
+      if (row.style.minHeight === "1px") row.style.minHeight = "";
+    }
+    hidden.clear();
+  }
+  function match(row: HostRow | null) {
+    const matched = new Map<HostRow, HostRow>();
+    let preserve = false;
+    for (const [i, expected] of tools.rows.entries()) {
+      if (!row) return;
+      const id: string | null = row.getAttribute("data-message-id");
+      observer.observe(row, { ...changes, subtree: i !== 0 && i < tools.rows.length - 1 });
+      if (typeof expected === "string") {
+        if (id !== expected || (i > 0 && i < tools.rows.length - 1 &&
+            !row.querySelector('[data-testid="inline-review-gallery-continuation"]'))) return;
+      } else {
+        const body = row.firstElementChild, tool = body?.firstElementChild;
+        // On compact web the native group has an empty sheet provider.
+        // A populated sibling could contain an action and must stay visible.
+        const sheet = tool?.nextElementSibling;
+        if (!id?.startsWith("agent_tool_turn:" + tools.turnId + "/") || row.childElementCount !== 1 ||
+            !body || !tool || (hidden.get(row) !== body && (body.style.display || row.style.minHeight)) ||
+            (body.childElementCount !== 1 && !(body.childElementCount === 2 &&
+              sheet?.style.display === "contents" && sheet.matches(":empty"))) ||
+            tool.getAttribute("data-testid") !== (expected === 1 ? "tool-call-badge" : "tool-call-group")) {
+          return;
+        }
+        if (expanded === undefined && (tool.childElementCount > 1 || row.matches(":focus-within"))) preserve = true;
+        matched.set(row, body);
+      }
+      row = row.nextElementSibling;
+    }
+    return { matched, preserve };
+  }
+  function refresh() {
+    observer.disconnect();
+    // Observe sibling insertions, never the full chat subtree or its text.
+    observer.observe(parent!, { childList: true });
+    const found = match(anchor);
+    if (!found || expanded || found.preserve) restore();
+    else {
+      for (const [host, body] of hidden) {
+        if (found.matched.get(host) !== body) {
+          restore();
+          break;
+        }
+      }
+      for (const [host, body] of found.matched) {
+        if (hidden.has(host)) continue;
+        // A zero-size row leaves the old measurement in Paseo's virtual list.
+        host.style.minHeight = "1px";
+        body.style.display = "none";
+        hidden.set(host, body);
+      }
+    }
+    update(!!found, !!found?.preserve);
+  }
+  refresh();
+  return () => { observer.disconnect(); restore(); };
 }
 
 /** Expansion changes the scroll height before the host follows the new content. */

@@ -16,6 +16,7 @@ import { disposeImagePreviews } from "./image-preview-store";
 import { disposeUserImages } from "./user-image-store";
 import { clearMarkdownCache } from "./markdown-compile";
 import { releaseHostCardLease, retainHostCardLease } from "./host-cards";
+import { pruneReleasedWideFrameOwners } from "./wide-frame-lease";
 import { releaseUserCardStyles, retainUserCardStyles } from "./user-card-styles";
 
 export default function contribute(client: PluginClientContext) {
@@ -34,6 +35,7 @@ export default function contribute(client: PluginClientContext) {
 
   try {
     registerTimeline(client, hostCardLease, cleanups);
+    pruneReleasedWideFrameOwners();
     cleanups.push(registerHistory(client));
     const catalog = messages();
     const userCardStyles = retainUserCardStyles(client.i18n.t(catalog, "you"));

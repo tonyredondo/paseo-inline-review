@@ -1,3 +1,5 @@
+import { pruneWideFrameOwners } from "./wide-frame-owner.ts";
+
 export const WIDE_FRAME_CLEANUP_GRACE_MS = 5_000;
 
 export type WideFrameLease = symbol;
@@ -74,6 +76,11 @@ export function acquireWideFrameLease(
   return lease;
 }
 
+/** Older bundles removed their lease without unregistering their mounted rows. */
+export function pruneReleasedWideFrameOwners(host = globalThis as LeaseHost): void {
+  pruneWideFrameOwners(leaseState(host).owners, host);
+}
+
 /**
  * Makes the latest configured bundle authoritative. Paseo renders one
  * selected host's contribution, so an older host or bundle must not keep a
@@ -106,6 +113,7 @@ export function updateWideFrameLease(
   // The app keeps each connected daemon's bundle loaded. Switching back
   // elects its original lease again. Retire a superseded generation on the
   // same daemon, and invalidate previous policies on explicit disable.
+  const previousSize = state.owners.size;
   for (const [candidateLease, candidate] of state.owners) {
     if (candidateLease === lease || candidate.hostId === null) continue;
     if (!enabled || candidate.hostId === hostId) {
@@ -116,6 +124,7 @@ export function updateWideFrameLease(
   }
   owner.hostId = hostId;
   owner.standby = false;
+  if (state.owners.size !== previousSize) pruneWideFrameOwners(state.owners, host);
   return true;
 }
 
@@ -186,6 +195,7 @@ export function releaseWideFrameCleanupLease(
   const owner = state.owners.get(lease);
   if (!owner) return false;
   state.owners.delete(lease);
+  pruneWideFrameOwners(state.owners, host);
   if (owner.standby) return true;
 
   // Runtime work belongs to the released lease and must stop immediately.

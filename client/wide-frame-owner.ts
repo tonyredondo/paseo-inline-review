@@ -7,6 +7,7 @@ export type WideFrameOwnerCandidate = {
 
 type RegisteredWideFrameOwner = WideFrameOwnerCandidate & {
   setActive(active: boolean): void;
+  retired?: boolean;
 };
 
 type WideFrameRoot = NonNullable<WideFrameOwnerCandidate["root"]>;
@@ -111,9 +112,9 @@ function retainRootWatch(
   state: WideFrameOwnerRegistry,
   host: WideFrameOwnerHost,
   owner: RegisteredWideFrameOwner,
-): () => void {
+): void {
   const root = owner.root;
-  if (!root) return () => {};
+  if (!root) return;
   let watch = state.rootWatches.get(root);
   if (!watch) {
     const observer = host.ResizeObserver
@@ -124,15 +125,34 @@ function retainRootWatch(
     state.rootWatches.set(root, watch);
   }
   watch.owners.add(owner.id);
-  return () => {
-    const current = ownerRegistry(host);
-    const currentWatch = current.rootWatches.get(root);
-    if (!currentWatch) return;
-    currentWatch.owners.delete(owner.id);
-    if (currentWatch.owners.size > 0) return;
-    currentWatch.observer?.disconnect();
-    current.rootWatches.delete(root);
-  };
+}
+
+function releaseRootWatch(state: WideFrameOwnerRegistry, owner: RegisteredWideFrameOwner): void {
+  if (!owner.root) return;
+  const watch = state.rootWatches?.get(owner.root);
+  if (!watch?.owners.delete(owner.id) || watch.owners.size) return;
+  watch.observer?.disconnect();
+  state.rootWatches.delete(owner.root);
+}
+
+/** React detaches refs one at a time after Paseo stops a bundle's translator.
+ * Retire its rows together so detaching one cannot activate another. */
+export function pruneWideFrameOwners(
+  leases: ReadonlyMap<symbol, unknown>,
+  host: WideFrameOwnerHost,
+): void {
+  const state = host[OWNER_REGISTRY] as WideFrameOwnerRegistry | undefined;
+  if (!state?.owners.length) return;
+  state.owners = state.owners.filter(owner => {
+    if (!owner.chat || leases.has(owner.chat.lease)) return true;
+    owner.retired = true;
+    releaseRootWatch(state, owner);
+    if (state.activeOwnerId === owner.id) {
+      state.activeOwnerId = null;
+      owner.setActive(false);
+    }
+    return false;
+  });
 }
 
 /**
@@ -161,28 +181,29 @@ export function registerWideFrameOwner(
     setActive,
   };
   state.owners.push(owner);
-  let releaseRootWatch = retainRootWatch(state, host, owner);
+  retainRootWatch(state, host, owner);
   reconcileWideFrameOwners(state, host);
-  let live = true;
   return {
     id: owner.id as symbol,
     setRoot: (root) => {
-      if (!live) return;
+      if (owner.retired) return;
       if (owner.root !== root) {
-        releaseRootWatch();
+        releaseRootWatch(ownerRegistry(host), owner);
         owner.root = root;
-        releaseRootWatch = retainRootWatch(ownerRegistry(host), host, owner);
+        retainRootWatch(ownerRegistry(host), host, owner);
       }
       // A ref can attach after this candidate was registered. Reapply even
       // when it was already elected so its lease can bind to the new root.
       reconcileWideFrameOwners(ownerRegistry(host), host, true);
     },
-    reconcile: () => reconcileWideFrameOwners(ownerRegistry(host), host, true),
+    reconcile: () => {
+      if (!owner.retired) reconcileWideFrameOwners(ownerRegistry(host), host, true);
+    },
     release: () => {
-      if (!live) return;
-      live = false;
-      releaseRootWatch();
+      if (owner.retired) return;
+      owner.retired = true;
       const current = ownerRegistry(host);
+      releaseRootWatch(current, owner);
       const index = current.owners.findIndex((candidate) => candidate.id === owner.id);
       if (index >= 0) current.owners.splice(index, 1);
       if (current.activeOwnerId === owner.id) current.activeOwnerId = null;

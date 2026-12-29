@@ -1,7 +1,7 @@
 import { ASSISTANT_EDGE_SEPARATOR, hasNonSeparatorLine, stripTrailingHiddenAssistantMetadata } from "../shared/assistant.ts";
 import { createPeerGroups, type PeerDelivery } from "./peer-groups.ts";
 import { disposeTimelineUsers, forgetTimelineUsers, hasTimelineUser, publishTimelineUsers, type TimelineUser } from "./timeline-users.ts";
-import { createTimelineGalleries, type GallerySource } from "./timeline-gallery.ts";
+import { createTimelineGalleries, type GallerySource, type GalleryTools } from "./timeline-gallery.ts";
 import { hasTextPrefix } from "./stream-text.ts";
 
 /**
@@ -72,6 +72,7 @@ type Entry = {
   promptKey?: string;
   work?: "tool" | "trigger" | "progress";
   completedTool?: boolean;
+  toolKind?: "command" | "other";
   liveToolId?: string;
   timestamp?: number;
   id: string | null;
@@ -307,7 +308,9 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
   const finalAnswers = new WeakMap<Entry, { visible: string; canonical: string }>();
   const olderEntries = new Map<number, Entry>();
   const tailEntries = new TimelineWindow<Entry>();
-  const galleries = createTimelineGalleries(previousGalleryMessage);
+  const galleries = createTimelineGalleries(previousGalleryMessage, galleryTools);
+  let publishedMessages = new Map<string, Entry | null>();
+  let galleryOrder: Entry[] | undefined;
   let liveTools: Map<string, Entry> | undefined;
   const peers = createPeerGroups(allEntries);
   const liveEntries = new TimelineWindow<Entry | null>();
@@ -382,7 +385,10 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
         : delivery ? timelineCardKey("peer", item.callId, time) : undefined,
       work,
       completedTool: work === "tool" && item.status === "completed",
-      liveToolId: live && (work === "tool" || (work === "progress" && item.status === "running")) ? item.callId : undefined,
+      toolKind: work === "tool" && (item.status === "completed" || item.status === "failed")
+        ? /^(?:shell|[Bb]ash|exec|exec_command|command)$/.test(item.name ?? "") ? "command" : "other"
+        : undefined,
+      liveToolId: (live && work === "tool") || (work === "progress" && item.status === "running") ? item.callId : undefined,
       id,
       idSafe: true,
       turnId: turnId ?? null,
@@ -418,6 +424,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       // A raw provider ID may also identify another rendered sibling.
       idSafe: false,
       seqStart: previous.seqStart,
+      previousSeq: previous.previousSeq,
       text: (previous.text ?? "") + (next.text ?? ""),
     };
   }
@@ -473,6 +480,62 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       }
       row = previous;
     }
+  }
+
+  // The host orders parallel calls by launch, even when they finish in
+  // reverse. Most pages are already in order and need no copy or sort.
+  function projectedRows() {
+    const rows = allEntries();
+    return rows.some((row, i) => i > 0 && row.seqStart < rows[i - 1].seqStart)
+      ? rows.slice().sort((a, b) => a.seqStart - b.seqStart) : rows;
+  }
+
+  // Only fold complete intervals between identified messages. An open tail
+  // can acquire more commands or a permission request in the same host row.
+  function galleryTools(startSeq: number, sources: GallerySource[]): GalleryTools | undefined {
+    const rows = galleryOrder ??= projectedRows();
+    let start = 0, end = rows.length;
+    while (start < end) {
+      const mid = (start + end) >>> 1;
+      if (rows[mid].seqStart < startSeq) start = mid + 1;
+      else end = mid;
+    }
+    const first = rows[start];
+    if (!first?.turnId || first.seqStart !== startSeq || first.id !== sources[0].id) return;
+    const result: GalleryTools = { turnId: first.turnId, commands: 0, others: 0, failed: 0, rows: [first.id] };
+    let source = 1, groups = 0, commands = 0, others = 0, failed = 0, pendingUntil = 0;
+    for (let i = start + 1; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.turnId !== first.turnId || row.previousSeq !== rows[i - 1].seq) break;
+      if (row.work === "progress" && row.liveToolId) {
+        const done = liveTools?.get(row.liveToolId);
+        if (!done?.toolKind || done.turnId !== row.turnId || done.seq <= row.seq) break;
+        pendingUntil = Math.max(pendingUntil, done.seq);
+      } else if (row.toolKind) {
+        if (row.toolKind === "command") commands++;
+        else others++;
+        if (!row.completedTool) failed++;
+      } else {
+        // A streamed reply cannot be an image source. It can still seal
+        // the preceding group if its ID is unique and matches Paseo's row.
+        if (row.kind !== "assistant" || !row.id || pendingUntil >= row.seqStart) break;
+        const next = sources[source];
+        const calls = commands + others;
+        if (next ? !row.idSafe || row.id !== next.id : !calls) break;
+        if (calls) {
+          groups++;
+          result.rows.push(calls);
+          result.commands += commands;
+          result.others += others;
+          result.failed += failed;
+          commands = others = failed = 0;
+        }
+        result.rows.push(row.id);
+        if (!next) break;
+        source++;
+      }
+    }
+    return groups >= 2 ? result : undefined;
   }
 
   function selectFinalEntries(entries: Entry[], agentStatus: string | undefined): Entry[] {
@@ -536,6 +599,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
 
   function invalidateEntries(): void {
     orderedEntries = null;
+    galleryOrder = undefined;
     knownAssistantIds = new Set();
     // Keep the exact snapshot, including shadowed rows from older pages.
     // Hash long replies only when an anonymous row actually asks for one.
@@ -624,6 +688,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
         nextTextByReusedId.set(entry.id, matches);
       }
     }
+    publishedMessages = messages;
     galleries.publish(messages, nextTextById);
     peers.publish();
     // A new prompt can follow an already final answer. Wake spacing readers
@@ -781,10 +846,25 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
         olderComplete = true;
       } else {
         olderComplete = false;
+        // The refreshed slice replaces earlier projections. A late call
+        // can now occupy a different end sequence than when it was running.
+        for (const seq of olderEntries.keys()) {
+          if (seq >= olderCursor.seq) olderEntries.delete(seq);
+        }
+        // A shorter refresh can leave a mounted gallery just outside it.
+        for (const [seq, entry] of tailEntries) {
+          if (seq < olderCursor.seq && galleries.covers(entry.seqStart)) olderEntries.set(seq, entry);
+        }
       }
       discardIncrementalPublication();
       tailEntries.clear();
-      for (const entry of parseEntries(payload)) tailEntries.set(entry.seq, entry);
+      // wholeTurns can return more than 100 rows. Reuse its prefix as
+      // history without enlarging the live window or asking for it again.
+      const snapshot = parseEntries(payload);
+      const split = snapshot.length - INITIAL_TAIL_ENTRIES;
+      for (const [i, entry] of snapshot.entries()) {
+        (i < split ? olderEntries : tailEntries).set(entry.seq, entry);
+      }
       const payloadStatus = payload.agent?.status;
       const payloadClosed = payloadStatus !== undefined &&
         payloadStatus !== "running" && payloadStatus !== "initializing";
@@ -912,8 +992,10 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     while (tailEntries.size > INITIAL_TAIL_ENTRIES) {
       const oldest = tailEntries.oldest();
       if (!Number.isFinite(oldest)) break;
+      const row = tailEntries.get(oldest)!;
+      if (galleries.covers(row.seqStart)) olderEntries.set(oldest, row);
+      else tailTrimmed = true;
       tailEntries.delete(oldest);
-      tailTrimmed = true;
     }
     while (liveEntries.size > INITIAL_TAIL_ENTRIES) {
       const oldest = liveEntries.oldest();
@@ -1178,8 +1260,15 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       const request = { id: messageId, text };
       mountedMessages.set(sourceKey, request);
       const previousReconciliation = reconciledCompletedCandidates.get(sourceKey);
+      // Scrolling can mount a whole screenful of completed rows again.
+      // A unique, unchanged row followed by another reply in the same
+      // turn can't be the missing final. Don't re-fetch the entire turn.
+      const known = messageId ? publishedMessages.get(messageId) : null;
+      const tail = allEntries().at(-1);
+      const earlier = known?.idSafe && known.text === text && known.turnId &&
+        tail?.kind === "assistant" && tail.turnId === known.turnId && tail.seq > known.seq;
       const needsTerminalReconciliation =
-        finalText(messageId, text) === null &&
+        !earlier && finalText(messageId, text) === null &&
         (effectiveAgentStatus() === "running" || effectiveAgentStatus() === "initializing") &&
         (
           !previousReconciliation ||

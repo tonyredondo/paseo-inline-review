@@ -555,6 +555,39 @@ test("a burst of card changes is delivered in order, flushes before boundaries a
   dispose();
 });
 
+test("a gallery opened mid-command correlates only its outstanding calls across the page and live stream", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const controller = new AbortController();
+  const received: HistoryUpdate[] = [];
+  let emit!: (value: object) => void;
+  const timeline = { subscribe(handler: typeof emit) {
+    emit = handler;
+    return Object.assign(() => {}, { ready: Promise.resolve() });
+  } };
+  const running = publishHistory({ agentId: "a", view: "cards", batch: true }, {
+    paseo: { agents: { ref: () => ({ timeline }) } } as unknown as Parameters<typeof publishHistory>[1]["paseo"],
+    signal: controller.signal, async push(value) { received.push(historyUpdates.event.parse(value)); },
+  });
+  try {
+    const step = (seq: number, status: string, callId: string) => ({
+      seqEnd: seq, turnId: "t", item: { type: "tool_call", name: "shell", status, callId },
+    });
+    const image = { ...reply(1, "![one](/one.png)"), turnId: "t" };
+    const entries = [image, step(2, "completed", "provider-old"), step(3, "running", "provider-one"),
+      step(4, "running", "provider-two")];
+    const page = projectHistory({ agentId: "a", epoch: "e", startCursor: null, hasOlder: false, entries }, "cards", undefined, true);
+    for (const { seqEnd: seq, item } of [step(5, "failed", "provider-two"), step(6, "completed", "provider-one")]) {
+      emit({ agentId: "a", seq, epoch: "e", event: { type: "timeline", turnId: "t", item } });
+    }
+    t.mock.timers.tick(50);
+    const [, old, one, two] = page.entries.map(row => row.item.callId);
+    assert.equal(old, undefined);
+    assert.ok(one && two && one !== two);
+    assert.deepEqual(received.flatMap(event => event.batch ?? []).map(row => row.item?.callId), [two, one]);
+    assert.doesNotMatch(JSON.stringify([page, received]), /provider-/);
+  } finally { controller.abort(); await running; }
+});
+
 test("reader keeps the assistant identity for comments and discounts pages already scanned on the host", async () => {
   const entries = [prompt(1, "question"), { seqEnd: 2, timestamp: "today",
     item: { type: "assistant_message", text: "answer", messageId: "reply" } }];

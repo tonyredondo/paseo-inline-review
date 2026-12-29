@@ -10,6 +10,7 @@ import { gzipSync } from "node:zlib";
 import { build } from "esbuild";
 import type { PluginTimelineTransformerContribution } from "@getpaseo/plugin/client";
 
+import { registerWideFrameOwner } from "../client/wide-frame-owner.ts";
 import { buildClientBundle } from "../scripts/build-client.mjs";
 
 const external = [
@@ -228,7 +229,7 @@ test("the compiled plugin registers timeline first and releases partial and comp
       },
     });
     const module = { exports: {} as { default(host: unknown): () => Promise<void> } };
-    runInNewContext(compiled, {
+    const window = runInNewContext(compiled + "\n;globalThis", {
       module, exports: module.exports,
       require(name: string) {
         if (name === "react-native") return {
@@ -240,7 +241,13 @@ test("the compiled plugin registers timeline first and releases partial and comp
       setTimeout, clearTimeout, console,
     });
     if (failAt === "success") {
+      // Older bundles dropped their lease but left mounted React rows behind.
+      const stale = registerWideFrameOwner({ clientWidth: 390, clientHeight: 800 }, "A", active => {
+        if (active && registered.length) assert.fail("reactivated a retired bundle");
+      }, window, { lease: Symbol("old"), agentId: "chat" });
       const dispose = module.exports.default(host);
+      stale.reconcile();
+      stale.release();
       assert.equal(tools.length, 1, "register one transformer for incoming agent messages");
       checkAgentMessages(tools[0], schemas);
       assert.deepEqual(registered.slice(0, 9), [
