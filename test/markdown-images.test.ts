@@ -7,6 +7,7 @@ import { build } from "esbuild";
 import { classifyLocalFileLink, type LocalFileTarget } from "../shared/markdown-parse.ts";
 import { openFileTab } from "../client/file-tabs.ts";
 import { buildReadingPlan, projectSections } from "../client/reading-sections.ts";
+import { createTimelineGalleries, gallerySource } from "../client/timeline-gallery.ts";
 import { COMPACT_FILE_TRANSFER_CHUNK_BYTES, COMPACT_IMAGE_VIEWER_MAX_BYTES, DESKTOP_FILE_TRANSFER_CHUNK_BYTES, FILE_TRANSFER_CHUNK_BYTES } from "../shared/review.ts";
 
 // Execute the real renderer with host primitives and synchronous hooks. Image
@@ -1092,6 +1093,7 @@ test("carousel selection, thumbnails and shrinking streamed groups retain a vali
     assert.match(visibleText(fixture.tree), /2 \/ 3/);
     const list = descendants(fixture.tree).find((element) => typeof element.type === "function" && element.props.renderItem)!;
     const item = (list.props.renderItem as (input: unknown) => unknown)({ item: (fixture.props.images as unknown[])[2], index: 2 });
+    assert.equal((item as Element).props["aria-pressed"], false);
     fixture.press("Show image 3 of 3: three", item);
     assert.match(visibleText(fixture.tree), /3 \/ 3/);
     assert.equal(descendants(fixture.tree).find((element) => element.props.accessibilityLabel === "Next image")?.props.disabled, true);
@@ -1118,6 +1120,109 @@ test("a late timeline group starts at the first photo unless the user already op
       assert.match(visibleText(fixture.tree), opened ? /3 \/ 3/ : /1 \/ 3/);
     } finally { fixture.dispose(); }
   }
+});
+
+test("a growing gallery hands the selected photo and open viewer to its next owner", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const rows = ["a", "b", "c"].map(id => gallerySource(id, "![same](/tmp/same.png) ![same](/tmp/same.png)")!);
+  const entries = rows.map(({ id, text }, i) => ({ id, text, seq: i + 1, turnId: "turn", idSafe: true }));
+  const store = createTimelineGalleries(seq => entries[seq - 2]);
+  function show(last: number) {
+    const row = rows[last];
+    store.publish(new Map(entries.slice(0, last + 1).map(entry => [entry.id, entry])), new Map([[row.id, row.text]]));
+    const stop = store.subscribe(row, () => {});
+    const group = store.get(row);
+    const fixture = new GalleryFixture(true);
+    Object.assign(fixture.props, { images: group?.images ?? row.images, position: group?.position });
+    fixture.render();
+    return { fixture, group, dispose() { fixture.dispose(); stop(); } };
+  }
+  const first = show(0);
+  first.fixture.press("Next image");
+  first.fixture.press("Enlarge image");
+  assert.match(visibleText(first.fixture.tree), /2 \/ 2/);
+  first.dispose();
+  // The host can unmount the progress rows before it mounts the final one.
+  await Promise.resolve();
+  t.mock.timers.tick(50);
+  const second = show(2);
+  try {
+    assert.match(visibleText(second.fixture.tree), /2 \/ 6/);
+    assert.ok(second.fixture.fullTree);
+    second.fixture.press("Next image");
+    second.fixture.press("Next image");
+    assert.match(visibleText(second.fixture.tree), /4 \/ 6/);
+    const group = second.group!;
+    let target: ReturnType<typeof group.anchor>;
+    second.fixture.props.onImageComment = (_: unknown, i: number) => { target = group.anchor(i); };
+    second.fixture.render();
+    second.fixture.press("Comment on image", descendants(second.fixture.tree).find(node => node.type === "Modal"));
+    assert.equal(target?.galleryId, "b");
+    assert.equal(target?.target.imageIndex, 1);
+  } finally { second.dispose(); }
+  await Promise.resolve();
+  const reopened = show(2);
+  assert.match(visibleText(reopened.fixture.tree), /4 \/ 6/);
+  assert.equal(reopened.fixture.fullTree, null);
+  reopened.fixture.press("Enlarge image");
+  reopened.dispose();
+  t.mock.timers.tick(1000);
+  const later = show(2);
+  assert.equal(later.fixture.fullTree, null);
+  later.dispose();
+  store.publish(new Map(), new Map());
+  const rewound = show(2);
+  assert.match(visibleText(rewound.fixture.tree), /1 \/ 6/);
+  rewound.dispose();
+});
+
+test("a departing gallery row never downloads its own full photo in place of the selected one", () => {
+  const rows = ["a", "b", "c", "d"].map(id => gallerySource(id, `![${id}](/tmp/${id}.png)`)!);
+  const entries = rows.map(({ id, text }, i) => ({ id, text, seq: i + 1, turnId: "turn", idSafe: true }));
+  const store = createTimelineGalleries(seq => entries[seq - 2]);
+  const messages = new Map(entries.map(entry => [entry.id, entry]));
+  const stop = store.subscribe(rows[2], () => {});
+  const fixture = new GalleryFixture(true);
+  try {
+    store.publish(messages, new Map([["c", rows[2].text]]));
+    const group = store.get(rows[2])!;
+    Object.assign(fixture.props, { images: group.images, position: group.position });
+    fixture.render();
+    fixture.press("Next image");
+    fixture.press("Enlarge image");
+    assert.deepEqual(fixture.requests.map(r => r.path), ["/tmp/b.png"]);
+    // The old final row can render once on its own before it disappears.
+    store.publish(messages, new Map([["d", rows[3].text]]));
+    assert.equal(store.get(rows[2]), undefined);
+    Object.assign(fixture.props, { images: rows[2].images, position: undefined });
+    fixture.render();
+    assert.deepEqual(fixture.requests.map(r => r.path), ["/tmp/b.png"]);
+    assert.equal(fixture.fullTree, null);
+    const release = store.subscribe(rows[3], () => {});
+    try {
+      assert.deepEqual(store.get(rows[3])?.position.read(), { index: 1, enabled: true, open: true });
+    } finally { release(); }
+  } finally { fixture.dispose(); stop(); }
+});
+
+test("loading earlier photos keeps the second of two identical images in the final message selected", () => {
+  const rows = [gallerySource("a", "![a](/tmp/first.png)")!, gallerySource("b", "![b](/tmp/b.png) ![b](/tmp/b.png)")!];
+  const entries = rows.map(({ id, text }, i) => ({ id, text, seq: i + 1, turnId: "turn", idSafe: true }));
+  const store = createTimelineGalleries(seq => entries[seq - 2]);
+  const stop = store.subscribe(rows[1], () => {});
+  const fixture = new GalleryFixture(true);
+  const show = (start: number) => {
+    store.publish(new Map(entries.slice(start).map(e => [e.id, e])), new Map([["b", rows[1].text]]));
+    const group = store.get(rows[1])!;
+    Object.assign(fixture.props, { images: group.images, position: group.position });
+    fixture.render();
+  };
+  try {
+    show(1);
+    fixture.press("Next image");
+    show(0);
+    assert.match(visibleText(fixture.tree), /3 \/ 3/);
+  } finally { fixture.dispose(); stop(); }
 });
 
 test("prepending an identical photo from another message keeps the open viewer on its original source", () => {

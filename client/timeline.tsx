@@ -449,7 +449,7 @@ function ParagraphWithBlocks({
   };
   const markdown = gallery && gallery.owner.id !== messageId ? targetExtras([0]) : (
     <MarkdownText
-      gallery={gallery && { images: gallery.images, comment: selected => {
+      gallery={gallery && { images: gallery.images, position: gallery.position, comment: selected => {
         const anchor = gallery.anchor(selected);
         if (anchor) onSetEditing({ ...anchor, draft: "" });
       } }}
@@ -1260,7 +1260,7 @@ export function useReplyReview({
   slice?: ReviewSlice;
 }) {
   const t = useReviewTranslation();
-  const sourceComments = useMessageComments(agentId, data, commentKey, gallery);
+  const sourceComments = useMessageComments(agentId, data, commentKey, gallery?.sources.length === 1 ? undefined : gallery);
   // The rendered anchor can be relative to a fragment. A delete must compare
   // the stored version from this render, before projecting it onto that fragment.
   const removeSourceComment = useCallback((displayed: ReviewComment) => {

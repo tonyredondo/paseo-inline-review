@@ -208,11 +208,12 @@ stay in the editor while you wait.
 - On the web and desktop, select **View gallery** next to a message with
   two or more attached images to browse them together. You can still open
   individual attachments in Paseo’s viewer.
-- Consecutive images in an agent’s reply share a gallery, even when they
-  arrive in separate messages during the same turn. Text, tool calls and
-  other activity start a new group. On compact screens, select **Load
-  previews** to see the photos. Each comment stays with the selected image
-  in its original message.
+- Image-only messages in the same turn share a gallery even when the agent
+  runs commands between photos. You can still expand the tool summaries.
+  Text, messages from other agents, notices and unfinished or unsuccessful
+  calls separate galleries. On compact screens, select **Load previews**
+  to see the photos. Each comment stays with the selected image in its
+  original message.
 - For missing attachments, the plugin checks the public timeline first.
   For Codex, it can recover an image from the local session on the daemon
   when there is a unique match. Older or ambiguous images may be unavailable.

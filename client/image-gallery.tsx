@@ -3,7 +3,7 @@ import { useReviewTranslation } from "./translations";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { FlatList, Icon } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useRef, useState, type Ref } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import {
   ActivityIndicator, Image, Modal, PanResponder, Platform, Pressable, SafeAreaView, ScrollView, Text, View,
   type FlatList as NativeFlatList, type ImageStyle, type StyleProp,
@@ -16,6 +16,7 @@ import { retainFullImage, retainImagePreview, retryFullImage, retryImagePreview,
 import { listenImageViewerKeys, useStepFocus } from "./web";
 import { useDownload } from "./use-download";
 import { ZoomableImage } from "./image-zoom";
+import type { TimelineGallery } from "./timeline-gallery";
 
 export type GalleryImage = Extract<InlineToken, { type: "image" }> & { sourceId?: string };
 type ImageTarget = LocalFileTarget & { literalPath?: string; checkLiteral?(path: string): void };
@@ -234,8 +235,9 @@ export function FullImage({ image, target, theme, compact, openFile, onOpenFile,
 }
 
 /** A consecutive image run, with bounded previews and an explicit full viewer. */
-export function ImageGallery({ images, theme, compact, resolveFile, onLocalFilePress, linkActionFor, onImageComment, viewerOnly = false, initialIndex = 0, onViewerClose }: {
+export function ImageGallery({ images, position, theme, compact, resolveFile, onLocalFilePress, linkActionFor, onImageComment, viewerOnly = false, initialIndex = 0, onViewerClose }: {
   images: GalleryImage[];
+  position?: TimelineGallery["position"];
   theme: PluginTheme;
   compact: boolean;
   resolveFile?: LocalFileResolver;
@@ -252,7 +254,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   const { progress: downloadProgress, download, supported } = useDownload(compact);
   const [selected, setSelected] = useState({ index: initialIndex, image: images[initialIndex] });
   const interacted = useRef(viewerOnly || initialIndex !== 0);
-  const [expanded, setExpanded] = useState<"preview" | "controls" | false>(viewerOnly ? "controls" : false);
+  const [openedFrom, setOpenedFrom] = useState<"preview" | "controls" | false>(viewerOnly ? "controls" : false);
   const [enabled, setEnabled] = useState(!compact || viewerOnly);
   // A desktop split pane can be narrower than the phone layout. Leave room
   // for the filename next to the comment and enlarge buttons.
@@ -261,17 +263,38 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   // The host can report desktop width for a phone turned sideways. Measure
   // the modal itself and keep both toolbars off the image on short screens.
   const [sideWidth, setSideWidth] = useState<number>();
-  const sideControls = expanded && sideWidth !== undefined;
-  const thumbnailWidth = sideControls ? sideWidth : THUMBNAIL_WIDTH;
-  const stackCaption = sideControls && thumbnailWidth < THUMBNAIL_WIDTH && images.length > 1;
-  const stride = (sideControls ? THUMBNAIL_HEIGHT : THUMBNAIL_WIDTH) + 8;
   // The final row can mount before its earlier photos arrive. Start at the
   // beginning, then follow the selected file once the user has interacted.
   const matches = (item?: GalleryImage) => item?.sourceId === selected.image?.sourceId &&
     item?.url === selected.image?.url && item?.alt === selected.image?.alt;
-  const moved = interacted.current && selected.image && !matches(images[selected.index]) ? images.findIndex(matches) : -1;
-  const index = moved >= 0 ? moved : Math.max(0, Math.min(selected.index, images.length - 1));
+  const saved = !interacted.current || selected.image !== images[selected.index] ? position?.read() : undefined;
+  const moved = !saved && interacted.current && selected.image && !matches(images[selected.index]) ? images.findIndex(matches) : -1;
+  const index = saved?.index ?? (moved >= 0 ? moved : Math.max(0, Math.min(selected.index, images.length - 1)));
   const image = images[index];
+  // The old owner can briefly render alone during a handoff. Its fallback
+  // photo must neither replace the selection nor start a full-size download.
+  const displaced = !saved && !!selected.image?.sourceId && !matches(image);
+  const expanded = !displaced && openedFrom;
+  const sideControls = expanded && sideWidth !== undefined;
+  const thumbnailWidth = sideControls ? sideWidth : THUMBNAIL_WIDTH;
+  const stackCaption = sideControls && thumbnailWidth < THUMBNAIL_WIDTH && images.length > 1;
+  const stride = (sideControls ? THUMBNAIL_HEIGHT : THUMBNAIL_WIDTH) + 8;
+  // The host can replace the entire row, including our local React state.
+  // Only restore an explicit choice, before painting the replacement.
+  useLayoutEffect(() => {
+    if (displaced) {
+      interacted.current = false;
+      setOpenedFrom(false);
+      return;
+    }
+    if (!position || !image) return;
+    if (interacted.current) return position.remember(index, enabled, !!expanded);
+    if (!saved) return;
+    interacted.current = true;
+    setSelected({ index: saved.index, image: images[saved.index] });
+    if (saved.enabled) setEnabled(true);
+    if (saved.open) setOpenedFrom("controls");
+  }, [position, index, enabled, expanded, image, displaced]);
   const imageTarget = useImageTarget(resolveFile);
   const target = image ? imageTarget(image) : null;
   const canDownload = supported && target !== null;
@@ -290,7 +313,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   };
   const dismiss = (next?: () => void): void => {
     afterClose.current = next;
-    setExpanded(false);
+    setOpenedFrom(false);
   };
   const close = (): void => {
     dismiss(expanded === "preview" && Platform.OS === "web"
@@ -312,7 +335,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   };
   useEffect(() => {
     if (selected.index !== index || !matches(image)) setSelected({ index, image });
-    if (images.length === 0) setExpanded(false);
+    if (images.length === 0) setOpenedFrom(false);
     revealThumbnail();
   }, [index, image?.url, image?.alt, image?.sourceId, images.length, selected, expanded, sideControls]);
   useEffect(() => {
@@ -332,7 +355,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
   if (!image) return null;
   const label = imageLabel(image, t, target);
   const enable = () => { interacted.current = true; setEnabled(true); };
-  const open = (source: "preview" | "controls"): void => { enable(); setExpanded(source); };
+  const open = (source: "preview" | "controls"): void => { enable(); setOpenedFrom(source); };
   const controlSize = compact ? 44 : 36;
   const arrow = (direction: -1 | 1, size: number, focus: typeof previewFocus) => {
     const disabled = direction < 0 ? index === 0 : index === images.length - 1;
@@ -375,7 +398,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("showImage", { index: itemIndex + 1, total: images.length, label: imageLabel(item, t, itemTarget) })}
-            accessibilityState={{ selected: itemIndex === index }}
+            aria-pressed={itemIndex === index} accessibilityState={{ selected: itemIndex === index }}
             onPress={() => { select(itemIndex); setEnabled(true); }}
             style={{ width: thumbnailWidth, height: THUMBNAIL_HEIGHT, marginRight: sideControls ? 0 : 8, marginBottom: sideControls ? 8 : 0, padding: 3, borderRadius: 8, borderWidth: 2, borderColor: itemIndex === index ? theme.colors.accent : theme.colors.border, backgroundColor: theme.colors.surface0, overflow: "hidden" }}
           >

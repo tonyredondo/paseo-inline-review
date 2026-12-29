@@ -58,11 +58,19 @@ function automatic(text: string, resolveFile?: LocalFileResolver, code = false) 
     const name = path.endsWith(")") ? path.replace(/\(\d+(?:,\d+)?(?:-\d+(?:,\d+)?)?\)$/, "") : path;
     if (/^[^/\\]*[\s()[\]]/.test(name) || /^[^/\\]+\.env$/i.test(name)) return null;
   }
-  return linkTarget(text, resolveFile);
+  const destination = linkTarget(text, resolveFile);
+  // Consume abbreviated files as text (false). Retrying each word could
+  // link the last word of a quoted path. URLs may legitimately contain "...".
+  if (typeof destination !== "string" && /(?:^|[\\/])(?:\.{3}|…)(?:[\\/]|$)|:\d+[\\/]:\d+\b/.test(path)) return false;
+  return destination;
 }
 
 type Link = { type: "link"; text: string; destination: string | LocalFileTarget; tokens?: InlineToken[] };
 type Run = Exclude<InlineToken, { type: "link" }> | Link;
+
+function proseRun(text: string, destination: Link["destination"] | false): Run {
+  return destination ? { type: "link", text, destination } : { type: "text", text };
+}
 
 // Trim only sentence delimiters. Keep the matching parens in a URL or line suffix.
 function candidate(word: string) {
@@ -81,6 +89,11 @@ function candidate(word: string) {
     else if (!".,;:!?]}>\"'»”’…".includes(last)) break;
     end--;
   }
+  // In "./..." the ellipsis is a path segment, not sentence punctuation.
+  if (word[end - 1] === "/" || word[end - 1] === "\\") {
+    if (word.startsWith("...", end)) end += 3;
+    else if (word[end] === "…") end++;
+  }
   return { start, text: word.slice(start, end) };
 }
 
@@ -90,9 +103,9 @@ function fileList(text: string, resolveFile?: LocalFileResolver): Run[] | null {
   const runs: Run[] = [];
   for (const part of text.split(",")) {
     const destination = automatic(part, resolveFile);
-    if (!destination || typeof destination === "string") return null;
+    if (destination === null || typeof destination === "string") return null;
     if (runs.length) runs.push({ type: "text", text: "," });
-    runs.push({ type: "link", text: part, destination });
+    runs.push(proseRun(part, destination));
   }
   return runs;
 }
@@ -124,13 +137,13 @@ function appendProse(runs: Run[], source: string, resolveFile?: LocalFileResolve
     for (let match; (match = word.exec(segment));) {
       const { start, text } = candidate(match[1]);
       const destination = automatic(text, resolveFile);
-      if (!destination) continue;
+      if (destination === null) continue;
       const at = from + word.lastIndex - match[1].length + start;
       append(at);
       const list = typeof destination !== "string" && text.includes(",") && !text.includes("(")
         ? fileList(text, resolveFile) : null;
       if (list) runs.push(...list);
-      else runs.push({ type: "link", text, destination });
+      else runs.push(proseRun(text, destination));
       offset = at + text.length;
     }
   }
@@ -141,10 +154,10 @@ function appendProse(runs: Run[], source: string, resolveFile?: LocalFileResolve
       const text = match[0].slice(1, -1);
       if (!/[\\/]/.test(text)) continue;
       const destination = automatic(text, resolveFile, true);
-      if (!destination || typeof destination === "string") continue;
+      if (destination === null || typeof destination === "string") continue;
       words(match.index);
       append(match.index + 1);
-      runs.push({ type: "link", text, destination });
+      runs.push(proseRun(text, destination));
       offset = match.index + 1 + text.length;
     }
   }

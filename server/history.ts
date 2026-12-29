@@ -204,6 +204,26 @@ export async function publishHistory({ agentId, view, resume, batch }: HistorySc
   let pending: HistoryUpdate[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   let characters = 0;
+  // The initial snapshot might end in a photo. Once we see a message,
+  // only track calls after possible images, keeping text-only chats compact.
+  let afterImage = true;
+  const activeTools = new Map<string, string>();
+  function liveItem(item: Item, seq: number) {
+    const row = projectItem(item, false, batch);
+    if (!batch || !row) return row;
+    if (row.type !== "tool_call") {
+      afterImage = row.type === "assistant_message" && !!row.text?.includes("![");
+    } else if (item.callId && !item.agentMessage) {
+      // Correlate updates with a short local key instead of provider IDs.
+      // No more calls can fit in the client's 100-event live window.
+      if (afterImage && item.status === "running" && !activeTools.has(item.callId) && activeTools.size < 100) {
+        activeTools.set(item.callId, String(seq));
+      }
+      row.callId = activeTools.get(item.callId);
+      if (item.status !== "running") activeTools.delete(item.callId);
+    }
+    return row;
+  }
   function flush() {
     if (timer !== undefined) clearTimeout(timer);
     timer = undefined;
@@ -219,6 +239,10 @@ export async function publishHistory({ agentId, view, resume, batch }: HistorySc
       else timer ??= setTimeout(flush, 16);
     } else {
       if (pending.length) flush();
+      if (row.type !== "timeline" && row.type !== "ready") {
+        activeTools.clear();
+        afterImage = row.type !== "turn_started";
+      }
       publish(row);
     }
   }
@@ -232,9 +256,9 @@ export async function publishHistory({ agentId, view, resume, batch }: HistorySc
       updated = true;
       send({ type: "updated" });
     } else if (type === "timeline" && view === "cards") {
-      if ("seq" in message) {
+      if ("seq" in message && message.seq !== undefined) {
         send({ type, seq: message.seq, epoch: message.epoch, timestamp: message.timestamp,
-          turnId: event.turnId, item: projectItem(event.item, false, batch) });
+          turnId: event.turnId, item: liveItem(event.item, message.seq) });
       } else send({ type }); // An incomplete sequence makes the index request a fresh page.
     } else if (type === "rewind" || type === "replacement") send({ type, epoch: event.epoch });
     else if (type === "error" || type === "subscription_restored" ||

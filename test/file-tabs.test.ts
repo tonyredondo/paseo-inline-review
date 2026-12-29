@@ -52,6 +52,20 @@ test("folder links preserve spaces and trailing separators without capturing com
     "/tmp/", "~/", "https://example.com/"]);
 });
 
+test("abbreviated paths and lists of line numbers stay readable without becoming file links", () => {
+  const text = 'See .../logs/build.txt, "/tmp/.../March report.pdf", ~/src/…/a.ts, :42/:83 and src/x.go:7/:9. ' +
+    "Skip ./... or logs/… but keep ../src/a.ts:42:8, logs/report...txt, https://example.org/.../guide and paseo.sh/.../docs.";
+  const runs = linkRuns([
+    { type: "text", text },
+    { type: "code", text: "C:\\src\\...\\worker.go" },
+  ], href => classifyLocalFileLink(href, { workspaceRoot: "/project" }));
+  assert.deepEqual(runs.flatMap(run => run.type === "link" ? [run.text] : []), [
+    "../src/a.ts:42:8", "logs/report...txt", "https://example.org/.../guide", "paseo.sh/.../docs",
+  ]);
+  assert.equal(runs.slice(0, -1).map(run => "text" in run ? run.text : "").join(""), text);
+  assert.deepEqual(runs.at(-1), { type: "code", text: "C:\\src\\...\\worker.go" });
+});
+
 function fixture(failures = 0) {
   const calls: PluginPanelTarget[] = [];
   return {

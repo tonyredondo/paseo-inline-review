@@ -97,6 +97,21 @@ test("block resources follow Markdown, group photos and ignore code, false posit
   assert.deepEqual(assets[5].target, { path: "/workspace/src/x.ts", lineStart: 42, lineEnd: undefined });
 });
 
+test("peer resources skip shorthand but keep adjacent files and explicit Markdown links on the sender", () => {
+  const rows: ReaderRow[] = [{
+    seq: 1, kind: "peer", sender: { id: "a" },
+    text: "See :42/:83/:105, `worker_test.go:12/:25` and .../out/report.tsv,src/ok.go:18. " +
+      "[Full report](docs/.../report.tsv) and [line](src/worker.go#L25).",
+  }];
+  const files = collectResources(rows, "host", "/workspace", new Map([["a", "/sender"]]));
+  assert.deepEqual(files.map(({ title, target }) =>
+    [title, typeof target === "string" ? target : target.path, typeof target === "string" ? undefined : target.lineStart]), [
+    ["src/ok.go:18", "/sender/src/ok.go", 18],
+    ["Full report", "/sender/docs/.../report.tsv", undefined],
+    ["line", "/sender/src/worker.go", 25],
+  ]);
+});
+
 test("standalone provider images, inline photos and the home directory are discoverable without a file suffix", () => {
   const uri = "data:image/png;base64,AAAA";
   const rows: ReaderRow[] = [
@@ -510,10 +525,33 @@ test("a burst of card changes is delivered in order, flushes before boundaries a
   row(131);
   t.mock.timers.tick(50);
   assert.equal(got.at(-1), 131);
-  row(132);
+  // Galleries need to distinguish overlapping commands without shipping
+  // provider IDs or the command details to the phone.
+  const message = (seq: number, text: string) => emit({ agentId: "a", seq, epoch: "e",
+    event: { type: "timeline", turnId: "turn", item: { type: "assistant_message", text } } });
+  const step = (seq: number, status: string, callId: string) => emit({ agentId: "a", seq, epoch: "e",
+    event: { type: "timeline", turnId: "turn", item: { type: "tool_call", name: "shell", status, callId } } });
+  message(132, "Analyzing the logs");
+  step(133, "running", "discard-text");
+  step(134, "completed", "discard-text");
+  t.mock.timers.tick(50);
+  assert.ok(!JSON.stringify(wire.at(-1)).includes("callId"));
+  message(135, "![one](/one.png)");
+  t.mock.timers.tick(50);
+  step(136, "running", "discard-one");
+  step(137, "running", "discard-two");
+  t.mock.timers.tick(50);
+  step(138, "completed", "discard-two");
+  step(139, "completed", "discard-one");
+  t.mock.timers.tick(50);
+  const keys = wire.slice(-2).flatMap(event => historyUpdates.event.parse(event).batch!.map(e => e.item?.callId));
+  assert.ok(keys[0] && keys[1] && keys[0] !== keys[1]);
+  assert.deepEqual(keys.slice(2), [keys[1], keys[0]]);
+  assert.ok(!JSON.stringify(wire).includes("discard"));
+  row(140);
   sub(); await running;
   t.mock.timers.tick(50);
-  assert.equal(got.at(-1), 131);
+  assert.equal(got.at(-1), 139);
   dispose();
 });
 

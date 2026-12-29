@@ -173,13 +173,79 @@ test("a stale mounted photo is not restored from the collapsed turn index", asyn
   release();
 });
 
-test("a visible run is split by every intervening activity, ambiguous ID or unknown turn", async () => {
-  for (const boundary of ["user_message", "tool_call", "reasoning", "plugin", "notification", "compaction", "assistant_message", "turn", "unknown", "duplicate"]) {
+function command(seqStart: number, seqEnd = seqStart, status = "completed", name = "shell") {
+  return { seqStart, seqEnd, turnId: "turn", item: { type: "tool_call", name, status } };
+}
+
+test("one gallery spans eight and four completed tools and retains all seven comment targets", async () => {
+  const photos = [1, 2, 3, 17, 25, 26, 27].map((seq, i) => photo(`p${i}`, seq));
+  const entries = [
+    ...photos.slice(0, 3),
+    command(4, 5), command(6), command(7, 8), command(9, 10), command(11), command(12, 13), command(14), command(15, 16),
+    photos[3], command(18, 19), command(20), command(21, 22), command(23, 24),
+    ...photos.slice(4), photo("end", 28, "turn", "All done"),
+  ];
+  const scope = "gallery-tools";
+  const release = retainTurnIndex(scope, {
+    subscribe: () => () => {},
+    refetch: async () => ({ entries, agent: { status: "idle" } }),
+  }, 0);
+  const rows = photos.map(imageSource);
+  const stop = rows.map(row => subscribeTimelineGallery(scope, row, () => {}));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const group = getTimelineGallery(scope, rows[0]);
+  assert.equal(group?.images.length, 7);
+  assert.equal(group.owner, rows[0]);
+  for (const [i, row] of rows.entries()) {
+    assert.equal(getTimelineGallery(scope, row), group);
+    assert.equal(group.images[i].url, row.images[0].url);
+    assert.equal(group.anchor(i)?.galleryId, row.id);
+    assert.equal(group.anchor(i)?.target.imageIndex, 0);
+  }
+  stop.forEach(dispose => dispose());
+  release();
+});
+
+test("a collapsed final gallery follows projected tool order even when a command finishes late", async () => {
+  const first = photo("first", 1, "turn", "![a](/one.png) ![b](/two.png)");
+  const last = photo("last", 7);
+  const entries = [first, command(2, 6), command(3, 4), photo("middle", 5), last];
+  const scope = "late-tools";
+  const release = retainTurnIndex(scope, {
+    subscribe: () => () => {},
+    refetch: async () => ({ entries, agent: { status: "idle" } }),
+  }, 0);
+  const final = imageSource(last);
+  const stop = subscribeTimelineGallery(scope, final, () => {});
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const group = getTimelineGallery(scope, final);
+  assert.equal(group?.images.length, 4);
+  assert.equal(group.owner, final);
+  assert.equal(group.anchor(1)?.galleryId, "first");
+  assert.equal(group.anchor(1)?.target.imageIndex, 1);
+  assert.equal(group.anchor(2)?.galleryId, "middle");
+  stop();
+  release();
+});
+
+test("a gallery stops at messages, notices, incomplete or failed work and ambiguous turns", async () => {
+  const tool = command(2);
+  const boundaries = {
+    ...Object.fromEntries(["user_message", "tool_call", "reasoning", "plugin", "notification", "compaction", "error", "assistant_message"]
+      .map(type => [type, { ...photo("between", 2), item: { type, text: "caption" } }])),
+    running: command(2, 2, "running"),
+    failed: command(2, 2, "failed"),
+    canceled: command(2, 2, "canceled"),
+    trigger: command(2, 2, "completed", "agent_finished"),
+    agent: command(2, 2, "completed", "agent_message"),
+    delivery: { ...tool, item: { ...tool.item, agentMessage: { event: "message" } } },
+    "other-turn": { ...tool, turnId: "other" },
+    turn: null, unknown: null, duplicate: null,
+  };
+  for (const [boundary, middle] of Object.entries(boundaries)) {
     const a = photo("a", 1, boundary === "unknown" ? "" : "turn");
     const b = photo("b", 3, boundary === "turn" ? "other" : a.turnId);
-    const entries = ["turn", "unknown", "duplicate"].includes(boundary)
-      ? [a, b]
-      : [a, { ...photo("between", 2), item: { type: boundary, text: "caption" } }, b];
+    const entries = middle ? [a, middle, b] : [a, b];
     if (boundary === "duplicate") entries.push(photo("a", 4));
     const release = retainTurnIndex(boundary, {
       subscribe: () => () => {},
@@ -192,6 +258,43 @@ test("a visible run is split by every intervening activity, ambiguous ID or unkn
     stop.forEach(dispose => dispose());
     release();
   }
+});
+
+test("live galleries cross matching tool updates only after completion and split again on failure", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let send!: (message: unknown) => void;
+  const scope = "live-gallery-tools";
+  const photos = [photo("a", 1), photo("b", 3), photo("c", 6)];
+  const rows = photos.map(imageSource);
+  const release = retainTurnIndex(scope, {
+    subscribe(cb) { send = cb; return () => {}; },
+    refetch: async () => ({ entries: [photos[0]], agent: { status: "running" } }),
+  }, 0);
+  const stop = rows.map(row => subscribeTimelineGallery(scope, row, () => {}));
+  const emit = (seq: number, item: object) => send({ seq, event: { type: "timeline", turnId: "turn", item } });
+  const tool = (seq: number, status: string, callId: string) => emit(seq, { ...command(seq, seq, status).item, callId });
+  const group = () => getTimelineGallery(scope, rows[0]);
+  await advance(t, 0);
+  tool(2, "completed", "single");
+  emit(3, photos[1].item);
+  await advance(t, 50);
+  assert.equal(group()?.images.length, 2);
+  tool(4, "running", "two");
+  tool(5, "completed", "unrelated");
+  emit(6, photos[2].item);
+  await advance(t, 50);
+  assert.equal(group()?.images.length, 2);
+  assert.equal(getTimelineGallery(scope, rows[2]), undefined);
+  tool(5, "completed", "two");
+  await advance(t, 50);
+  assert.equal(group()?.images.length, 3);
+  assert.equal(group()?.owner, rows[0]);
+  tool(5, "failed", "two");
+  await advance(t, 50);
+  assert.equal(group()?.images.length, 2);
+  assert.equal(getTimelineGallery(scope, rows[2]), undefined);
+  stop.forEach(dispose => dispose());
+  release();
 });
 
 test("visible galleries are scoped by host and agent, survive remounts and ignore unrelated updates", async () => {

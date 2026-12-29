@@ -27,6 +27,7 @@ import { ReadingHeading } from "./reading";
 import type { ReadingRow } from "./reading-sections";
 import { codeHighlightWindow } from "../shared/code-window";
 import { ImageGallery, type GalleryImage } from "./image-gallery";
+import type { TimelineGallery } from "./timeline-gallery";
 import { isReviewTargetAtPath } from "../shared/review-target";
 
 type MarkdownReviewProps = {
@@ -1028,8 +1029,8 @@ export function MarkdownText({
 }: {
   text: string;
   streaming?: boolean;
-  /** A verified run of adjacent image-only messages. */
-  gallery?: { images: GalleryImage[]; comment(index: number): void };
+  /** A verified run of image-only messages. */
+  gallery?: Pick<TimelineGallery, "images" | "position"> & { comment(index: number): void };
   reading?: ReadingRow;
   onToggleSection?: (id: number) => void;
   theme: PluginTheme;
@@ -1383,6 +1384,7 @@ export function MarkdownText({
                   <ImageGallery
                     key={galleryKey}
                     images={gallery?.images ?? pendingImages}
+                    position={gallery?.position}
                     theme={theme}
                     compact={compact}
                     resolveFile={localFileResolver}

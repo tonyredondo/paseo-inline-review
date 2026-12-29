@@ -71,6 +71,8 @@ type Entry = {
   user?: TimelineUser;
   promptKey?: string;
   work?: "tool" | "trigger" | "progress";
+  completedTool?: boolean;
+  liveToolId?: string;
   timestamp?: number;
   id: string | null;
   idSafe: boolean;
@@ -305,7 +307,8 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
   const finalAnswers = new WeakMap<Entry, { visible: string; canonical: string }>();
   const olderEntries = new Map<number, Entry>();
   const tailEntries = new TimelineWindow<Entry>();
-  const galleries = createTimelineGalleries(seq => tailEntries.get(seq) ?? olderEntries.get(seq));
+  const galleries = createTimelineGalleries(previousGalleryMessage);
+  let liveTools: Map<string, Entry> | undefined;
   const peers = createPeerGroups(allEntries);
   const liveEntries = new TimelineWindow<Entry | null>();
   let orderedEntries: Entry[] | null = null;
@@ -372,11 +375,14 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     const id = item.messageId ?? null;
     const time = timestamp ? Date.parse(timestamp) : NaN;
     const delivery = type === "tool_call" && item.agentMessage?.event === "message" && item.status === "completed";
+    const work = workRow(item);
     return {
       kind: notice ? "notice" : type === "assistant_message" ? "assistant" : type === "user_message" ? "user" : "tool",
       promptKey: type === "user_message" ? timelineCardKey("user", id ?? item.clientMessageId, time)
         : delivery ? timelineCardKey("peer", item.callId, time) : undefined,
-      work: workRow(item),
+      work,
+      completedTool: work === "tool" && item.status === "completed",
+      liveToolId: live && (work === "tool" || (work === "progress" && item.status === "running")) ? item.callId : undefined,
       id,
       idSafe: true,
       turnId: turnId ?? null,
@@ -445,11 +451,28 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       // neighbors before filtering or sorting. At a page boundary only
       // contiguous sequence numbers can establish adjacency.
       const previous = page.entries[i - 1];
-      parsed.previousSeq = !previous ? parsed.seqStart - 1
-        : previous.item.type === "assistant_message" ? previous.seqEnd : null;
+      parsed.previousSeq = !previous ? parsed.seqStart - 1 : previous.seqEnd;
       entries.push(parsed);
     }
     return entries;
+  }
+
+  // Follow projection order, not completion order. Only ordinary successful
+  // calls are transparent. Missing rows, notices and peer messages end a run.
+  function previousGalleryMessage(seq: number): Entry | undefined {
+    let row = tailEntries.get(seq) ?? olderEntries.get(seq);
+    while (row?.turnId && row.previousSeq !== null) {
+      const previous = tailEntries.get(row.previousSeq) ?? olderEntries.get(row.previousSeq);
+      if (!previous || previous.turnId !== row.turnId || previous.seqStart >= row.seqStart) return;
+      if (previous.kind === "assistant") return previous;
+      if (!previous.completedTool) {
+        // Live calls can arrive in several events before Paseo folds them
+        // into one row. A different call finishing is never sufficient.
+        const end = previous.work === "progress" && previous.liveToolId && liveTools?.get(previous.liveToolId);
+        if (!end || !end.completedTool || end.turnId !== row.turnId || end.seq <= previous.seq) return;
+      }
+      row = previous;
+    }
   }
 
   function selectFinalEntries(entries: Entry[], agentStatus: string | undefined): Entry[] {
@@ -568,7 +591,9 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     earliestTime = deduped.find(entry => entry.timestamp !== undefined)?.timestamp ?? 0;
     publishTimelineUsers(scope, deduped);
     const messages = new Map<string, Entry | null>();
+    liveTools = undefined;
     for (const entry of deduped) {
+      if (entry.liveToolId) (liveTools ??= new Map()).set(entry.liveToolId, entry);
       if (entry.kind === "assistant" && entry.id) {
         messages.set(entry.id, messages.has(entry.id) ? null : entry);
       }
