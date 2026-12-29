@@ -7,6 +7,7 @@ import { openLocalFileRpc } from "../shared/review";
 import { readableInk } from "./colors";
 import type { OpenText } from "./bytes";
 import { formatFileSize } from "./file-download";
+import { fileLabel } from "./file-ui";
 import { useReviewTranslation } from "./translations";
 import { useCopy } from "./use-copy";
 import { useDownload } from "./use-download";
@@ -81,7 +82,7 @@ export function FileToolbar({ path, type, size, truncated, toggle, theme, layout
   const touch = layout.compact || hasTouchInput(layout);
   const hint = t(downloadHint(layout, fileTab, touch));
   const height = touch ? 44 : 36;
-  const showLabel = width >= (toggle ? 338 : 270);
+  const showLabel = width >= (toggle ? 338 : 270) + (name.length > 18 ? 56 : 0);
   const viaPaseo = workspaceId && (!canDownload || (size !== undefined && size > limit)) &&
     /^(?:\/|[A-Za-z]:[\\/])/.test(path) && path === path.trim();
   const namedByHost = fileTab === "sheet";
@@ -105,8 +106,9 @@ export function FileToolbar({ path, type, size, truncated, toggle, theme, layout
     <View onLayout={event => setWidth(event.nativeEvent.layout.width)}
       style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
       <View style={{ flex: 1, minWidth: 0, gap: 2, paddingRight: 2 }}>
-        {!namedByHost && <Text numberOfLines={1} ellipsizeMode="middle" accessibilityLabel={name}
-          style={{ color: colors.foreground, fontSize: fontSize?.base ?? 14, fontWeight: "600" }}>{name}</Text>}
+        {!namedByHost && <View style={{ flexDirection: "row", minWidth: 0 }}>
+          {fileLabel(name, { color: colors.foreground, fontSize: fontSize?.base ?? 14, fontWeight: "600" })}
+        </View>}
         {!!details && <Text numberOfLines={1}
           style={namedByHost ? label : { color: ink, fontSize: fontSize?.sm ?? 12 }}>{details}</Text>}
       </View>

@@ -4,9 +4,9 @@ import { FlatList, Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState, type ReactElement } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { ReviewComment } from "../shared/review";
-import { readableInk, withAlpha } from "./colors";
+import { readableInk, readingColors } from "./colors";
 import { timestampLabel } from "./message-disclosure";
-import { collectResources, groupResources, resourceRange, type pendingScope, type Resource, type ResourceSource } from "./reader-tools";
+import { collectResources, groupResources, resourceLabels, resourceRange, type pendingScope, type Resource, type ResourceSource } from "./reader-tools";
 import type { ReaderRow } from "./resume-history";
 import { useReviewTranslation } from "./translations";
 import type { QuestionIndex } from "./reader-index";
@@ -32,23 +32,41 @@ type Props = {
   open(item: Resource, files: Resource[]): void;
 };
 
-function Option({ theme, icon, title, detail, press, checked, selected, expanded }: {
-  theme: PluginTheme; icon: string; title: string; detail?: string; press(): void; checked?: boolean; selected?: boolean; expanded?: boolean;
+function Option({ theme, icon, title, detail, press, checked, selected, expanded, accessibilityLabel }: {
+  accessibilityLabel?: string;
+  theme: PluginTheme; icon: string | number; title: string; detail?: string; press(): void; checked?: boolean; selected?: boolean; expanded?: boolean;
 }) {
   const { colors, fontSize } = theme;
-  const ink = readableInk(colors.accent, colors.surface1);
-  return <Pressable accessibilityRole={checked === undefined ? "button" : "switch"} aria-checked={checked}
+  const { ink, muted, badge, hover } = useMemo(() => readingColors(colors), [colors]);
+  const [hovered, setHovered] = useState(false);
+  return <Pressable accessibilityRole={checked === undefined ? "button" : "switch"} aria-checked={checked} accessibilityLabel={accessibilityLabel}
     accessibilityState={{ checked, selected, expanded }} onPress={press}
-    style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 12, padding: 12, minHeight: 52,
-      backgroundColor: pressed || checked || selected ? withAlpha(ink, 0.1) : colors.surface1, borderRadius: 10 })}>
-    <Icon name={icon} color={ink} size={18} />
-    <View style={{ flex: 1, gap: 3 }}>
+    onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
+    style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 12,
+      paddingVertical: 10, minHeight: typeof icon === "number" ? 44 : 50, borderRadius: 10,
+      backgroundColor: pressed || checked || selected || expanded ? badge : hovered ? hover : colors.surface1 })}>
+    {typeof icon === "number" ? <Text style={{ color: ink, minWidth: 18, textAlign: "center", fontSize: fontSize?.sm ?? 12,
+      fontWeight: "600", fontVariant: ["tabular-nums"] }}>{icon}</Text> : <Icon name={icon} color={ink} size={18} />}
+    <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
       <Text numberOfLines={2} style={{ color: colors.foreground, fontWeight: "500", fontSize: fontSize?.base ?? 14 }}>{title}</Text>
       {!!detail && detail !== title && <Text numberOfLines={2} ellipsizeMode="middle"
-        style={{ color: readableInk(colors.foregroundMuted, colors.surface1), fontSize: fontSize?.sm ?? 12 }}>{detail}</Text>}
+        style={{ color: muted, fontSize: fontSize?.sm ?? 12, lineHeight: Math.round((fontSize?.sm ?? 12) * 1.4) }}>{detail}</Text>}
     </View>
-    <Icon name={expanded ? "ChevronDown" : checked === undefined ? "ChevronRight" : checked ? "CircleCheck" : "Circle"}
-      color={checked ? ink : colors.foregroundMuted} size={checked === undefined ? 14 : 18} />
+    {checked === undefined ? <Icon name={selected ? "Check" : expanded ? "ChevronDown" : "ChevronRight"}
+      color={selected || expanded ? ink : muted} size={selected ? 17 : 15} /> :
+      <View pointerEvents="none" style={{ width: 36, height: 22, padding: 3, borderRadius: 11,
+        alignItems: checked ? "flex-end" : "flex-start", backgroundColor: checked ? ink : muted }}>
+        <View style={{ width: 16, height: 16, borderRadius: 8, backgroundColor: colors.surface1 }} />
+      </View>}
+  </Pressable>;
+}
+
+function BackLink({ theme, label, press }: { theme: PluginTheme; label: string; press(): void }) {
+  const color = readableInk(theme.colors.accent, theme.colors.surface0);
+  return <Pressable accessibilityRole="button" onPress={press}
+    style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", minHeight: 44, gap: 5, opacity: pressed ? 0.7 : 1 })}>
+    <Icon name="ChevronLeft" color={color} size={16} />
+    <Text style={{ color, fontSize: theme.fontSize?.base ?? 14, flexShrink: 1 }}>{label}</Text>
   </Pressable>;
 }
 
@@ -90,16 +108,13 @@ function Resources({ host, messages, root, theme, open, back, jump, last, select
     return collectResources(messages, host, root, roots);
   }, [groups, messages, host, root, mode]);
   const resources = useMemo(() => groupResources(files), [files]);
+  const paths = useMemo(() => resourceLabels(resources), [resources]);
   const { colors, fontSize } = theme;
   const color = readableInk(colors.accent, colors.surface0);
   const [expanded, setExpanded] = useState(last);
   const [origins, setOrigins] = useState<Resource>();
-  const header = (action: () => void, label: string) => <Pressable accessibilityRole="button" onPress={action}
-    style={{ flexDirection: "row", alignItems: "center", minHeight: 44, gap: 6 }}>
-    <Icon name="ChevronLeft" color={color} size={16} /><Text style={{ color }}>{label}</Text>
-  </Pressable>;
   if (origins) return <OptionList items={origins.sources} id={(_, i) => String(i)}
-    header={header(() => setOrigins(undefined), t("blockResources"))} render={source => {
+    header={<BackLink theme={theme} press={() => setOrigins(undefined)} label={t("blockResources")} />} render={source => {
       const row = messages.find(row => row.seq === source.seq);
       const when = dateLabel(row?.timestamp);
       return <Option theme={theme} icon="MessageSquare" title={source.label || when || t("openSource")}
@@ -113,29 +128,32 @@ function Resources({ host, messages, root, theme, open, back, jump, last, select
   const selected = last && resources.find(group => keyOf(group) === last);
   const list = selected ? [selected, ...resources.filter(group => group !== selected)] : resources;
   return <OptionList items={list} id={(_, index) => String(index)} header={<>
-    {header(back, t("readerOptions"))}
+    <BackLink theme={theme} press={back} label={t("readerOptions")} />
     {!files.length && <Text style={{ color: colors.foregroundMuted, padding: 12 }}>{t("noResources")}</Text>}
   </>} render={group => {
     const key = keyOf(group);
     const item = group[0];
     const multiple = group.length > 1;
-    const label = multiple ? key.split(/[\\/]/).pop() || key : item.title || t("unnamedImage");
-    const path = /^data:/i.test(key) ? "" : key;
+    const path = paths.get(group)!;
+    const label = multiple || (path !== key && item.title === key && path)
+      ? key.split(/[\\/]/).pop() || key : item.title || t("unnamedImage");
     const range = resourceRange(item);
-    const detail = multiple ? t("resourceCount", { count: group.length }) + " · " + path : path + (range ? ":" + range : "");
+    const detail = (name: string) => multiple ? t("resourceCount", { count: group.length }) + " · " + name :
+      name + (range ? ":" + range : "");
     const go = (entry: Resource) => {
       if (path) select(key);
       open(entry, files);
     };
     const origin = (entry: Resource, name: string) => <Pressable accessibilityRole="button"
       accessibilityLabel={t("openFileSource", { name })} onPress={() => source(entry)}
-      style={{ minWidth: 42, minHeight: 44, alignItems: "center", justifyContent: "center" }}>
+      style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" }}>
       <Icon name="MessageSquareText" size={16} color={color} />
     </Pressable>;
     return <View style={{ gap: 6 }}>
       <View style={{ flexDirection: "row", alignItems: "center" }}>
         <View style={{ flex: 1 }}>
-          <Option theme={theme} icon={icons[item.kind]} title={label} detail={detail}
+          <Option theme={theme} icon={icons[item.kind]} title={label} detail={detail(path)}
+            accessibilityLabel={path && path !== key ? label + " · " + detail(key) : undefined}
             expanded={multiple ? expanded === key : undefined}
             press={() => multiple ? setExpanded(expanded === key ? undefined : key) : go(item)} />
         </View>
@@ -178,11 +196,7 @@ function Questions({ index, theme, loadQuestions, messages, visit, back }: Props
     } catch { setStatus("failed"); }
   };
   return <OptionList items={page.items} id={q => String(q.seq)} header={
-    <Pressable accessibilityRole="button" onPress={back}
-      style={{ flexDirection: "row", alignItems: "center", minHeight: 44, gap: 6 }}>
-      <Icon name="ChevronLeft" color={theme.colors.foreground} size={16} />
-      <Text style={{ color: theme.colors.foreground }}>{t("readerOptions")}</Text>
-    </Pressable>
+    <BackLink theme={theme} press={back} label={t("readerOptions")} />
   } footer={page.cursor && <Pressable accessibilityRole="button" disabled={status === "loading"} onPress={() => void load()}
     style={{ minHeight: 48, justifyContent: "center", alignItems: "center" }}>
     <Text style={{ color: readableInk(theme.colors.accent, theme.colors.surface0) }}>
@@ -205,20 +219,21 @@ function Options({ theme, results, scope, locate, toggle, files, showIndex, head
     { title: t("otherBlocks"), entries: scope?.elsewhere ?? [] },
   ];
   const entries = groups.flatMap(group => group.entries);
+  const heading = { marginTop: 12, marginBottom: 6, color: readableInk(theme.colors.foregroundMuted, theme.colors.surface0),
+    fontSize: theme.fontSize?.sm ?? 12, fontWeight: "600" } as const;
   return <OptionList items={entries} id={item => item.id} header={<View style={{ gap: 6 }}>
       <Option theme={theme} title={t("resultsOnly")} detail={t("resultsSummary")} icon="ListFilter" checked={results} press={toggle} />
       <Option theme={theme} title={t("questions")} icon="ListOrdered" press={showIndex} />
       <Option theme={theme} title={t("blockResources")} icon="Paperclip" press={files} />
       {!!headings?.length && <View style={{ gap: 3 }}>
-        <Text style={{ color: theme.colors.foregroundMuted, padding: 8 }}>{t("headingList")}</Text>
-        {headings.map((item, index) => <Option key={index} theme={theme} title={item.title} icon="Heading"
+        <Text accessibilityRole="header" style={heading}>{t("headingList")}</Text>
+        {headings.map((item, index) => <Option key={index} theme={theme} title={item.title} icon={index + 1}
           press={() => jump(item)} />)}
       </View>}
     </View>} render={item => {
       const group = groups.find(g => g.entries[0] === item);
       return <View>
-        {group && <Text accessibilityRole="header"
-          style={{ marginTop: 16, marginBottom: 8, color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
+        {group && <Text accessibilityRole="header" style={heading}>
           {group.title} · {t("pendingCount", { count: group.entries.length })}
         </Text>}
         <Option theme={theme} title={item.text} icon="MessageSquareText" press={() => locate(item)}

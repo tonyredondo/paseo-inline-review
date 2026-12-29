@@ -14,7 +14,7 @@ import { useUserImageLoader } from "./use-user-images";
 import { reviewPromptKey } from "../shared/history";
 import { useHistorySource } from "./use-history-source";
 import { classifyLocalFileLink, compactQuotedImages, type LocalFileTarget } from "../shared/markdown-parse";
-import { CommentInput } from "./comment-input";
+import { CommentInput, commentForm } from "./comment-input";
 import { useActivityMargins } from "./card-spacing";
 import { TimelinePeer, agentMessageSchema, LocalReport } from "./agent-message";
 import { MessageDisclosure, timestampLabel, useMessageDisclosure, type MessageCardProps } from "./message-disclosure";
@@ -95,6 +95,7 @@ import { isReviewTargetAtPath } from "../shared/review-target";
 import { finalCardHoverStore } from "./final-card-hover";
 import { ToolSummary } from "./tool-summary";
 import { gallerySource, type TimelineGallery } from "./timeline-gallery";
+import { updateGallerySpacing } from "./native-gallery-spacing";
 
 /** Data for the dotted compaction divider replacing the host's hairline. */
 const compactionDividerSchema = z.object({
@@ -222,57 +223,55 @@ function CommentCard({
   useLayoutEffect(() => layouts?.attach(comment.id), [layouts, comment.id]);
   const sent = comment.status === "sent";
   const stale = useReviewReadStatus(sent ? undefined : comment.agentId) !== "ready";
-  const surface = sent ? theme.colors.surface1 : theme.colors.surface2;
-  const styles = useMemo(
-    () => ({
+  const styles = useMemo(() => {
+    const { colors, fontSize } = theme;
+    const { background, ink } = outgoingColors(colors);
+    const surface = sent ? colors.surface1 : background;
+    const muted = readableInk(colors.foregroundMuted, surface);
+    const size = fontSize?.content ?? 14;
+    return {
       card: {
         borderRadius: 8,
         backgroundColor: surface,
         borderColor: theme.colors.border,
         borderWidth: 1,
-        // Sent cards keep the guiding border, dimmed via alpha.
         borderLeftWidth: 3,
-        borderLeftColor: sent ? withAlpha(theme.colors.accent, 0.35) : theme.colors.accent,
-        // Inset from sibling blocks and pad the sides so comment cards read
-        // as their own element, not as another full-width block.
-        marginHorizontal: 10,
+        borderLeftColor: sent ? colors.border : ink,
+        marginHorizontal: 4,
         marginVertical: 4,
         paddingHorizontal: 10,
-        paddingVertical: 10,
-        gap: 4,
+        paddingBottom: 10,
       } as const,
-      header: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" } as const,
-      label: { color: readableInk(theme.colors.foregroundMuted, surface), fontSize: theme.fontSize?.sm ?? 11, flex: 1, marginRight: 8 } as const,
-      text: { color: sent ? readableInk(theme.colors.foregroundMuted, surface) : theme.colors.foreground, fontSize: theme.fontSize?.base ?? 13 } as const,
-      action: { minHeight: 36, minWidth: 40, alignItems: "center", justifyContent: "center" } as const,
-      edit: { color: readableInk(theme.colors.accent, surface), fontSize: theme.fontSize?.sm ?? 12 } as const,
-      delete: { color: readableInk(theme.colors.statusDanger, surface), fontSize: theme.fontSize?.sm ?? 12 } as const,
-    }),
-    [theme, sent, surface],
-  );
+      header: { flexDirection: "row", alignItems: "center", gap: 6, marginRight: -8 } as const,
+      status: { color: sent ? muted : ink, fontSize: fontSize?.sm ?? 12, fontWeight: "600", flex: 1 } as const,
+      target: { color: muted, fontSize: fontSize?.sm ?? 12, marginBottom: 4 },
+      text: { color: sent ? muted : colors.foreground, fontSize: size, lineHeight: Math.round(size * 1.45) },
+      action: { width: 44, height: 44, borderRadius: 8, alignItems: "center", justifyContent: "center" } as const,
+      edit: muted, remove: readableInk(colors.statusDanger, surface),
+    };
+  }, [theme, sent]);
+  const status = sent ? t("sent") : t("pending");
   return (
     <View ref={anchor(commentLayouts, comment.id)} style={styles.card}>
       {layouts && <View pointerEvents="none" aria-hidden style={StyleSheet.absoluteFill}
         onLayout={({ nativeEvent: { layout } }) =>
           layouts.measure(comment.id, layout.height + 2 * (styles.card.marginVertical + styles.card.borderWidth))} />}
       <View style={styles.header}>
-        <Text style={styles.label}>
-          {[t("yourComment"), targetLabel, sent ? t("sent") + " ✓" : t("pending")].filter(Boolean).join(" \u00b7 ")}
-        </Text>
-        <View style={{ flexDirection: "row", gap: 10, flexShrink: 0 }}>
-          <Pressable ref={editButton} accessibilityRole="button" accessibilityLabel={t("editComment")} onPress={() => onEdit(editButton)} style={styles.action} hitSlop={4}>
-            <Text style={styles.edit}>{t("edit")}</Text>
+        <Icon name={sent ? "Check" : "MessageSquare"} size={14} color={styles.status.color} />
+        <Text style={styles.status} accessibilityLabel={t("yourComment") + " · " + status}>{status}</Text>
+        <Pressable ref={editButton} accessibilityRole="button" accessibilityLabel={t("editComment")} onPress={() => onEdit(editButton)}
+          style={({ pressed }) => [styles.action, pressed && { backgroundColor: theme.colors.border }]}>
+          <Icon name="Pencil" size={16} color={styles.edit} />
+        </Pressable>
+        {!sent && (
+          <Pressable accessibilityRole="button" accessibilityLabel={t("deleteComment")} disabled={stale}
+            onPress={() => { if (readStatus(comment.agentId) === "ready") onRemove(comment); }}
+            style={({ pressed }) => [styles.action, stale && { opacity: 0.5 }, pressed && { backgroundColor: theme.colors.border }]}>
+            <Icon name="Trash2" size={16} color={styles.remove} />
           </Pressable>
-          {/* Sent comments are part of the conversation: no delete. */}
-          {!sent ? (
-            <Pressable accessibilityRole="button" accessibilityLabel={t("deleteComment")} disabled={stale}
-              onPress={() => { if (readStatus(comment.agentId) === "ready") onRemove(comment); }}
-              style={[styles.action, stale && { opacity: 0.5 }]} hitSlop={4}>
-              <Text style={styles.delete}>{t("delete")}</Text>
-            </Pressable>
-          ) : null}
-        </View>
+        )}
       </View>
+      {targetLabel && <Text style={styles.target}>{targetLabel}</Text>}
       <Text style={styles.text}>{comment.text}</Text>
     </View>
   );
@@ -616,6 +615,7 @@ function CompactionDivider({
 /** Keeps hover subscriptions inside the controls so markdown never rerenders. */
 const FinalCardShell = memo(function FinalCardShell({
   children,
+  footer,
   rootRef,
   style,
   timestamp,
@@ -626,6 +626,7 @@ const FinalCardShell = memo(function FinalCardShell({
   compact,
 }: {
   children: ReactNode;
+  footer?: ReactNode;
   rootRef: Ref<View>;
   style: StyleProp<ViewStyle>;
   timestamp: Date;
@@ -652,6 +653,7 @@ const FinalCardShell = memo(function FinalCardShell({
         <FinalCardControls
           timestamp={timestamp}
           text={text}
+          footer={footer}
           theme={theme}
           platform={platform}
           hoverKey={hoverKey}
@@ -665,6 +667,7 @@ const FinalCardShell = memo(function FinalCardShell({
 export const FinalCardControls = memo(function FinalCardControls({
   timestamp,
   text,
+  footer,
   theme,
   platform,
   hoverKey,
@@ -672,6 +675,7 @@ export const FinalCardControls = memo(function FinalCardControls({
 }: {
   timestamp: Date;
   text: string;
+  footer?: ReactNode;
   theme: PluginTheme;
   platform: PluginHostProps["layout"]["platform"];
   compact: boolean;
@@ -692,38 +696,42 @@ export const FinalCardControls = memo(function FinalCardControls({
   const { copied, copy } = useCopy(text);
   const [selection, setSelection] = useState<string | null>(null);
   const selectButton = useRef<View>(null);
-  const touch = hasTouchInput({ platform, compact });
-  const controlsVisible = !hoverKey || touch || compact || hovered || focused || copied || selection !== null;
-  const action = { minWidth: 28, minHeight: 26, alignItems: "center", justifyContent: "center" } as const;
-  return (
+  const touch = compact || hasTouchInput({ platform, compact });
+  const controlsVisible = !hoverKey || touch || hovered || focused || copied || selection !== null;
+  const muted = readableInk(theme.colors.foregroundMuted, theme.colors.surface1);
+  const action = { minWidth: touch ? 44 : 28, minHeight: touch ? (hoverKey ? 36 : 44) : 26,
+    alignItems: "center", justifyContent: "center" } as const;
+  const hit = touch ? { top: 4, bottom: 4, left: 0, right: 0 } : 3;
+  const edge = { position: "absolute", right: touch ? 0 : 7, bottom: 1, zIndex: 3 } as const;
+  const buttons = (
     <View
       style={{
-        ...(hoverKey && { position: "absolute" as const, right: 7, bottom: 1, zIndex: 3 }),
+        ...(hoverKey && !footer && edge),
         flexDirection: "row",
         alignItems: "center",
-        gap: 6,
+        gap: touch ? 0 : 6,
         opacity: controlsVisible ? 1 : 0,
       }}
     >
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 11 }}>
+      <Text style={{ color: muted, fontSize: theme.fontSize?.sm ?? 11, marginRight: touch ? 3 : 0 }}>
         {Number.isFinite(timestamp.getTime()) ? timestampLabel(timestamp) : ""}
       </Text>
       <Pressable
         ref={selectButton}
         accessibilityRole="button"
         accessibilityLabel={t("selectText")}
-        hitSlop={3}
+        hitSlop={hit}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
         onPress={() => setSelection(text)}
         style={action}
       >
-        <Icon name="TextSelect" size={15} color={theme.colors.foregroundMuted} />
+        <Icon name="TextSelect" size={touch ? 17 : 15} color={muted} />
       </Pressable>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={t("copyAgent")}
-        hitSlop={3}
+        hitSlop={hit}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
         onPress={() => void copy()}
@@ -731,8 +739,8 @@ export const FinalCardControls = memo(function FinalCardControls({
       >
         <Icon
           name={copied ? "Check" : "Copy"}
-          size={14}
-          color={copied ? readableInk(theme.colors.accent, theme.colors.surface2) : theme.colors.foregroundMuted}
+          size={touch ? 16 : 14}
+          color={copied ? readableInk(theme.colors.accent, theme.colors.surface1) : muted}
         />
       </Pressable>
       {/* Keep the original text stable while the user adjusts the native selection. */}
@@ -744,7 +752,7 @@ export const FinalCardControls = memo(function FinalCardControls({
         }}>
           <Modal.Content contentContainerStyle={{ padding: compact ? 16 : 24, gap: 12 }}>
             {touch && (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
+              <Text style={{ color: readableInk(theme.colors.foregroundMuted, theme.colors.surface0), fontSize: theme.fontSize?.base ?? 14 }}>
                 {t("selectionHint")}
               </Text>
             )}
@@ -754,6 +762,14 @@ export const FinalCardControls = memo(function FinalCardControls({
       )}
     </View>
   );
+  // The clock can grow with the text size or include AM/PM. Share the
+  // available width with the reading action, which stays visible on hover out.
+  if (!footer) return buttons;
+  return <View pointerEvents="box-none" style={{ ...edge, left: messageCardSpacing({ platform, compact }).padding,
+    flexDirection: "row", alignItems: "center", gap: 6, minHeight: 28 }}>
+    <View style={{ flex: 1, minWidth: 0, alignItems: "flex-start" }}>{footer}</View>
+    {buttons}
+  </View>;
 });
 
 /**
@@ -951,6 +967,9 @@ export function SentReviewCard(props: SentProps) {
     [theme, ink, muted, background, border, content, quote, quoteSize],
   );
   const count = parsed.entries.length;
+  // Expired reviews can have many quotes. Keep per-entry status when
+  // any comment can still be reopened or has already been reopened.
+  const allUnavailable = count > 1 && matches && !matches.some(Boolean);
   // Keep plain review passages cheap and verbatim. Resolve files only in
   // expanded passages with an address, path or conventional filename.
   const passage = (text: string, style: StyleProp<TextStyle>) =>
@@ -963,6 +982,9 @@ export function SentReviewCard(props: SentProps) {
         <>
           {count > 0 && (props.inReader ? <FollowupButton color={ink} after={props.after} /> :
             <ChatFollowup props={props} color={ink} />)}
+          {allUnavailable && <Text style={{ color: muted, fontSize: theme.fontSize?.sm ?? 12, paddingVertical: 6 }}>
+            {t("unavailableComments")}
+          </Text>}
           {parsed.note.length > 0 && passage(parsed.note, [styles.comment, { paddingVertical: 11 }])}
           {parsed.entries.map((entry, index) => {
             const codeQuote = parseCodeReviewQuote(entry.quote);
@@ -1005,7 +1027,7 @@ export function SentReviewCard(props: SentProps) {
                   </View>
                 )}
                 {passage(entry.comment, styles.comment)}
-                {matches && (record?.status === "sent" ? <Pressable accessibilityRole="button"
+                {matches && !allUnavailable && (record?.status === "sent" ? <Pressable accessibilityRole="button"
                   accessibilityLabel={t("reopenNote", { index: index + 1 })} onPress={() => {
                     if (readStatus(props.agentId) === "ready") reopenComment(record);
                   }} style={{ flexDirection: "row", gap: 6, alignItems: "center", alignSelf: "flex-start", minHeight: 40 }}>
@@ -1020,6 +1042,22 @@ export function SentReviewCard(props: SentProps) {
       ) : null}
     </MessageDisclosure>
   );
+}
+
+const galleryMarker = { testID: "inline-review-gallery-continuation", collapsable: false, style: { height: 1 } };
+
+function IOSGalleryContinuation() {
+  const marker = useRef<View>(null);
+  const gap = useRef<ReturnType<typeof updateGallerySpacing>>(undefined);
+  useLayoutEffect(() => {
+    gap.current = updateGallerySpacing(marker.current, gap.current);
+  });
+  // Restore after Fabric commits the replacement (e.g. the photo editor).
+  // A layout cleanup can still be writing to the outgoing tree.
+  useEffect(() => () => {
+    gap.current = updateGallerySpacing(null, gap.current);
+  }, []);
+  return <View {...galleryMarker} ref={marker} />;
 }
 
 function ReviewAssistantMessage({
@@ -1150,6 +1188,8 @@ function ReviewAssistantMessage({
   });
   const { reading, responseButton, commentResponse } = review;
   const spacing = messageCardSpacing(layout);
+  const touch = layout.compact || hasTouchInput(layout);
+  const footerHeight = touch ? 38 : 28;
   // A steered prompt can give a plain progress note its own turn footer.
   const plainReply = finalCardPosition === "none" && data.phase === "complete" && fragmentRole === "only";
   const { marginTop, marginBottom } = useActivityMargins(
@@ -1164,7 +1204,7 @@ function ReviewAssistantMessage({
       return {
         root: {
         gap: layout.compact ? 6 : 8,
-        paddingBottom: inFinalCard ? (endsFinalCard ? 28 : 4) : 10,
+        paddingBottom: inFinalCard ? (endsFinalCard ? footerHeight : 4) : 10,
         marginTop: startsFinalCard ? marginTop : Math.min(0, marginTop),
         marginBottom,
         // Live merged fragments become adjacent slices of one final card.
@@ -1186,7 +1226,7 @@ function ReviewAssistantMessage({
               borderBottomRightRadius: endsFinalCard ? 8 : 0,
               marginHorizontal: spacing.margin,
               paddingHorizontal: spacing.padding,
-              paddingTop: startsFinalCard ? (layout.compact ? 27 : 32) : 4,
+              paddingTop: startsFinalCard ? (touch ? 36 : 32) : 4,
               position: "relative" as const,
             }
           : {}),
@@ -1205,19 +1245,20 @@ function ReviewAssistantMessage({
         } as const,
       };
     },
-    [theme, layout.compact, finalCardPosition, spacing, marginTop, marginBottom],
+    [theme, layout.compact, finalCardPosition, spacing, marginTop, marginBottom, touch, footerHeight],
   );
 
   // Paseo keeps the previous measurement when a virtualized row disappears.
   // Give the host a real, small measurement and retain each source's editor.
   if (follower && !review.editing && !filePreview) {
-    return <View testID="inline-review-gallery-continuation" collapsable={false} style={{ height: 1 }} />;
+    return layout.platform === "ios" ? <IOSGalleryContinuation /> : <View {...galleryMarker} />;
   }
   return (
     <>
       <FinalCardShell
         rootRef={hostCardAnchor.attach}
-        style={reading.selector ? [styles.root, { paddingTop: 6, paddingBottom: reading.rows ? 28 : 36 }] : styles.root}
+        style={reading.selector ? [styles.root, { paddingTop: 6, paddingBottom: Math.max(footerHeight, 36) }] : styles.root}
+        footer={reading.footer}
         timestamp={timestamp}
         text={finalCardText && gallery ? gallery.sources.map(row => row.text).join("\n\n") : finalCardText}
         theme={theme}
@@ -1235,7 +1276,7 @@ function ReviewAssistantMessage({
             : { position: "absolute", top: 0, left: 4 }}>
             <Pressable ref={responseButton} accessibilityRole="button" accessibilityLabel={t("commentResponse")}
               onPress={commentResponse}
-              style={{ minHeight: reading.selector ? 40 : layout.compact ? 27 : 32, paddingTop: layout.compact && !reading.selector ? 5 : 0,
+              style={{ minHeight: reading.selector ? 44 : touch ? 36 : 32,
                 paddingHorizontal: 4, flexDirection: "row", alignItems: "center", gap: 6 }}>
               <Icon name="MessageSquare" size={14} color={theme.colors.foregroundMuted} />
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
@@ -1249,12 +1290,6 @@ function ReviewAssistantMessage({
         {layout.platform === "web" && !follower && gallery?.tools && (
           <ToolSummary key={gallery.tools.turnId} tools={gallery.tools} theme={theme} compact={layout.compact} />
         )}
-      {reading.footer ? (
-        <View pointerEvents="box-none" style={{ position: "absolute", bottom: 0, left: spacing.padding, right: 136,
-          minHeight: 28, alignItems: "flex-start", justifyContent: "center" }}>
-          {reading.footer}
-        </View>
-      ) : null}
       {finalCardPosition === "start" || finalCardPosition === "middle" ? (
         <View pointerEvents="none" style={styles.cardBridge} />
       ) : null}
@@ -1460,6 +1495,7 @@ export function useReplyReview({
   }, [focusEditor, revealEditor, slice]);
 
   const styles = useMemo(() => !anchor ? null : ({
+    ...commentForm(theme, layout.compact || hasTouchInput(layout)),
     editor: {
       backgroundColor: theme.colors.surface1,
       borderColor: theme.colors.border,
@@ -1469,27 +1505,7 @@ export function useReplyReview({
       gap: 8,
     } as const,
     actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 } as const,
-    input: {
-      color: theme.colors.foreground,
-      backgroundColor: theme.colors.surface2,
-      borderColor: theme.colors.border,
-      borderWidth: 1,
-      borderRadius: 8,
-      padding: 10,
-      fontSize: theme.fontSize?.content ?? 14,
-      minHeight: 64,
-      textAlignVertical: "top",
-    } as const,
-    save: {
-      backgroundColor: theme.colors.accent,
-      borderRadius: 8,
-      padding: 10,
-      alignItems: "center" as const,
-    } as const,
-    saveText: { color: theme.colors.accentForeground, fontSize: theme.fontSize?.content ?? 14 } as const,
-    cancel: { padding: 10, alignItems: "center" as const } as const,
-    cancelText: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.content ?? 14 } as const,
-  }), [theme, anchor]);
+  }), [theme, anchor, layout.compact, layout.platform]);
 
   // All passages in this reply share one gesture. Two events can arrive
   // together after a busy frame, so measure the taps on the input clock.
@@ -1593,6 +1609,7 @@ export function useReplyReview({
             cancel={closeEditor}
             onChangeText={editor.draft.write}
             placeholder={t(editing.target?.kind === "response" ? "responseHint" : "commentHint")}
+            placeholderTextColor={styles.placeholder}
             style={styles.input}
           />
           <View style={styles.actions}>

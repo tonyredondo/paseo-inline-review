@@ -1,9 +1,9 @@
 import { useRpc, useWorkspaceLayout, type PluginFile, type PluginFilePanelProps } from "@getpaseo/plugin/client";
 import { DocumentFrame } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
+import { Platform, View } from "react-native";
 import { COMPACT_FILE_TRANSFER_CHUNK_BYTES, downloadChunkRpc } from "../shared/review";
-import { readableInk } from "./colors";
+import { fileNotice } from "./file-ui";
 import { downloadLocalFileProgressively } from "./file-download";
 import { FileToolbar } from "./file-toolbar";
 import { useReviewTranslation } from "./translations";
@@ -23,7 +23,7 @@ export function PdfPanel({ file, tab, theme, layout, workspaceId, retry }: Props
   const readChunk = useRpc(downloadChunkRpc);
   const [attempt, setAttempt] = useState(0);
   const [preview, setPreview] = useState<Preview>();
-  const { colors, fontSize } = theme;
+  const { colors } = theme;
   const compact = layout.compact;
   const inFileTab = "url" in file;
   // Only an overlay has a title bar. A wide tab stays a tab when resized.
@@ -93,15 +93,9 @@ export function PdfPanel({ file, tab, theme, layout, workspaceId, retry }: Props
         fileTab={inFileTab ? (sheet ? "sheet" : "tab") : undefined}
         documentUrl={status === "ready" ? current.url : undefined} unavailable={status === "fileMissing"} />
       {status === "ready" ? <DocumentFrame key={current.url} url={current.url} testID="inline-review-pdf" /> :
-        <View style={{ paddingVertical: 24, gap: 8, alignItems: "center" }}>
-          <Text accessibilityLiveRegion="polite" style={{ color: readableInk(colors.foregroundMuted, colors.surface0),
-            fontSize: fontSize?.base ?? 14, textAlign: "center" }}>{t(status)}</Text>
-          {(status === "pdfError" || status === "fileMissing") &&
-            <Pressable accessibilityRole="button" onPress={retry ?? (() => setAttempt(n => n + 1))}
-              style={{ minHeight: 44, justifyContent: "center" }}>
-              <Text style={{ color: readableInk(colors.accent, colors.surface0) }}>{t("retry")}</Text>
-            </Pressable>}
-        </View>}
+        status === "pdfError" || status === "fileMissing"
+          ? fileNotice(theme, "error", t(status), { label: t("retry"), press: retry ?? (() => setAttempt(n => n + 1)) })
+          : fileNotice(theme, status === "loadingPreview" ? "loading" : "unsupported", t(status))}
     </View>
   );
 }

@@ -13,7 +13,7 @@ import type { PeerDelivery } from "./peer-groups";
 import { getPeerGroup, retainTurnIndex, subscribePeerGroup, turnFinalScopeKey } from "./turn-final-store";
 import { useHistorySource } from "./use-history-source";
 import { ToolSummary } from "./tool-summary";
-import { peerSlot } from "./web";
+import { hasTouchInput, peerSlot } from "./web";
 
 export const agentMessageSchema = z.object({
   callId: z.string(),
@@ -21,7 +21,7 @@ export const agentMessageSchema = z.object({
   text: z.string(),
 });
 
-type Props = MessageCardProps<z.output<typeof agentMessageSchema>>;
+type Props = MessageCardProps<z.output<typeof agentMessageSchema>> & { grouped?: boolean };
 type RowProps = Props & { open: boolean; setOpen(open: boolean): void };
 
 export function TimelinePeer(props: Props) {
@@ -65,14 +65,16 @@ export function PeerGroup({ deliveries, startAt, ...props }: Props & { deliverie
   }, [deliveries]);
   return <MessageDisclosure row={{ ...row, timestamp: new Date(deliveries[deliveries.length - 1].time) }}
     title={t("peerCount", { count: deliveries.length })} peers={names}>
-    {open && <View style={{ paddingVertical: 4 }}>
+    {open && <View>
       {first > 0 && <Pressable accessibilityRole="button" onPress={() => setFirst(n => Math.max(0, n - 12))}
         style={{ minHeight: 44, justifyContent: "center" }}>
         <Text style={{ color: row.ink, fontSize: props.theme.fontSize?.base ?? 14 }}>{t("earlierPeers")}</Text>
       </Pressable>}
-      {deliveries.slice(first, limit).map(data => (
-        <AgentMessageCard key={data.callId} {...props} startOpen={data.callId === startAt} inReader timestamp={new Date(data.time)}
-          item={{ ...props.item, data }} />
+      {deliveries.slice(first, limit).map((data, index) => (
+        <View key={data.callId} style={index ? { borderTopWidth: 1, borderTopColor: row.border } : undefined}>
+          <AgentMessageCard {...props} grouped startOpen={data.callId === startAt} inReader timestamp={new Date(data.time)}
+            item={{ ...props.item, data }} />
+        </View>
       ))}
       {limit < deliveries.length && <Pressable accessibilityRole="button" onPress={() => setLimit(n => n + 12)}
         style={{ minHeight: 44, justifyContent: "center" }}>
@@ -161,9 +163,9 @@ function Message(props: RowProps & { name: string; from?: string }) {
   // Plugin RPCs are scoped to this installation. A remote sender must never
   // resolve a path or a bare agent ID on the recipient's host.
   const Report = from ? Body : LocalReport;
-  const action = { flexDirection: "row", alignItems: "center", gap: 5, minHeight: layout.compact ? 44 : 36 } as const;
+  const action = { flexDirection: "row", alignItems: "center", gap: 5, minHeight: layout.compact || hasTouchInput(layout) ? 44 : 36 } as const;
   return (
-    <MessageDisclosure row={row} title={sender}>
+    <MessageDisclosure row={row} title={sender} grouped={props.grouped}>
       {open && (
         <>
           <Report selectable theme={theme} layout={layout} agentId={props.agentId} senderId={item.data.sender.id}>

@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 import { messageColors } from "../client/colors.ts";
+import { updateGallerySpacing } from "../client/native-gallery-spacing.ts";
 import { readingMark, type ReadingMark } from "../client/reader-mark.ts";
 
 type Element = { type: string | ((props: Record<string, unknown>) => unknown); props: Record<string, unknown>; key?: string };
@@ -13,6 +14,7 @@ const device: { maxTouchPoints?: number } = {};
 let nextTimer = 0;
 const bridge = {
   current: null as HookScope | null,
+  subscribeToStores: false,
   paseo: undefined as object | undefined,
   platform: { OS: "ios" },
   errors: [] as string[],
@@ -31,7 +33,10 @@ const hostModules: Record<string, string> = {
   react: `export const Fragment='Fragment', memo=fn=>fn, useMemo=(fn,deps)=>__bridge.current.memo(fn,deps), useCallback=(fn,deps)=>useMemo(()=>fn,deps);
     export const useState=value=>__bridge.current.state(value), useRef=value=>__bridge.current.ref(value);
     export const useEffect=(effect,deps)=>__bridge.current.effect(effect,deps), useLayoutEffect=useEffect;
-    export const useSyncExternalStore=(_subscribe,snapshot)=>snapshot();`,
+    export const useSyncExternalStore=(subscribe,snapshot)=>{
+      if (__bridge.subscribeToStores) useLayoutEffect(()=>subscribe(()=>{}),[subscribe]);
+      return snapshot();
+    };`,
   "react/jsx-runtime": "export const Fragment='Fragment', jsx=(type,props,key)=>({type,props,key}), jsxs=jsx;",
   "react-native": `export const AppState={}, ActionSheetIOS={}, View='View', Text='Text', Pressable='Pressable', Image='Image', ScrollView='ScrollView', Modal='Modal', SafeAreaView='SafeAreaView', ActivityIndicator='ActivityIndicator';
     export const Dimensions={get:()=>({height:844})}, Platform=__bridge.platform, StyleSheet={hairlineWidth:1,create:v=>v}, PanResponder={create:v=>({panHandlers:v})}, Linking={openURL:()=>{}};`,
@@ -235,6 +240,12 @@ test("jumping to a peer source expands only the requested message without render
     const first = () => descendants(card.renderCard(module.exports.AgentMessageCard, target.props))
       .find(node => node.props["aria-expanded"] !== undefined)!;
     assert.equal(first().props["aria-expanded"], true);
+    // Inside the group, the sender and time are the useful identifiers.
+    // The parent already identifies the group as agent messages.
+    const nested = descendants(card.renderCard(module.exports.AgentMessageCard, target.props));
+    assert.ok(nested.some(n => n.props.children === "Agent 24"));
+    assert.equal(nested.filter(n => n.props.children === "Agent").length, 0);
+    assert.ok(String(first().props.accessibilityLabel).includes("Agent 24"));
     (first().props.onPress as () => void)();
     assert.equal(first().props["aria-expanded"], false);
     const earlier = render().find(node => node.type === "Pressable" && descendants(node)
@@ -243,6 +254,36 @@ test("jumping to a peer source expands only the requested message without render
     assert.equal(messages().length, 24);
     assert.deepEqual(messages().filter(m => m.props.startOpen).map(m => (m.props.item as { data: { callId: string } }).data.callId), ["24"]);
   } finally { card.dispose(); group.dispose(); f.dispose(); }
+});
+
+test("an archived review shows one read-only notice but mixed reviews retain each action and explanation", async () => {
+  const agentId = "archived-review";
+  const sync = module.exports.registerReviewSync({
+    subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+    rpc: async () => ({ epoch: "live", buckets: [{ agentId, revision: 1, comments: [], deleted: [] }] }),
+  } as unknown as Parameters<typeof module.exports.registerReviewSync>[0], true);
+  const review = new Fixture("Review:\n\n" + Array.from({ length: 4 }, (_, i) =>
+    `[${i + 1}] On: "Paragraph ${i}"\nComment: "Note ${i}"`).join("\n\n"), true, "review");
+  review.props.agentId = agentId;
+  review.props.timestamp = new Date("2026-03-02");
+  const notices = () => descendants(review.tree).filter(el => el.type === "Text" && /^Read only/.test(String(el.props.children)));
+  try {
+    review.press(); review.render();
+    assert.equal(notices().length, 0, "avoid showing a mismatch while loading");
+    await sync.refresh();
+    review.render();
+    assert.equal(notices().length, 1);
+    assert.equal(descendants(review.tree).filter(el => /^Note \d$/.test(String(el.props.children))).length, 4);
+    module.exports.hydrate(agentId, [{ id: "saved", agentId, messageId: "m", paragraphText: "Paragraph 1",
+      paragraphIndex: 1, text: "Note 1", status: "sent", createdAt: "2026-03-01", revision: 2 }]);
+    review.render();
+    assert.equal(notices().length, 3);
+    assert.ok(descendants(review.tree).some(el => el.props.children === "Reopen"));
+  } finally {
+    review.dispose();
+    module.exports.hydrate(agentId, [], ["saved"]);
+    await sync.dispose();
+  }
 });
 
 test("pressing quick send on a running agent queues one review without opening a chooser", async () => {
@@ -1057,6 +1098,25 @@ test("a wide touch browser exposes text actions without a mouse hover", () => {
   } finally { delete device.maxTouchPoints; scope.dispose(); }
 });
 
+test("reader touch controls have independent targets on phones and tablets", () => {
+  for (const platform of ["ios", "android", "web"]) for (const compact of [true, false]) {
+    const scope = new HookScope();
+    device.maxTouchPoints = 5;
+    try {
+      const tree = scope.run(() => module.exports.FinalCardControls({
+        platform, compact, text: "One answer", timestamp: new Date(0),
+        theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) },
+      }));
+      const buttons = descendants(tree).filter(node => node.type === "Pressable");
+      assert.deepEqual(buttons.map(b => b.props.accessibilityLabel), ["Select text", "Copy agent response"]);
+      for (const button of buttons) {
+        const { minWidth, minHeight } = button.props.style as { minWidth: number; minHeight: number };
+        assert.ok(minWidth >= 44 && minHeight >= 44, String(button.props.accessibilityLabel));
+      }
+    } finally { delete device.maxTouchPoints; scope.dispose(); }
+  }
+});
+
 test("phone and tablet user cards copy the original Markdown and confirm only clipboard success", async () => {
   const text = '**Hola**\n\n```ts\nconst price = "20 €";\n```';
   for (const OS of ["ios", "android"]) for (const compact of [true, false]) {
@@ -1514,8 +1574,14 @@ test("eligible replies start in Sections, respect device and card choices and re
   });
   const f = draftFixture(true);
   const selector = new HookScope();
+  const controls = new HookScope();
   const mode = () => f.elements().find(node => node.props.onDefault)?.props;
-  const footer = () => f.elements().find(node => node.props.onRead)?.props;
+  const footer = () => {
+    const shell = f.elements().find(node => node.props.hoverKey)!;
+    const row = descendants((shell.type as Card)(shell.props)).find(node => node.type === module.exports.FinalCardControls)!;
+    const tree = controls.renderCard(module.exports.FinalCardControls, row.props);
+    return descendants(tree).find(node => node.props.onRead)?.props;
+  };
   function applySettings(settings?: { readInParts?: boolean }) {
     bridge.settings = settings;
     const node = f.elements().find(node => node.props.onDefault)!;
@@ -1570,7 +1636,7 @@ test("eligible replies start in Sections, respect device and card choices and re
     (mode()!.onSelect as (parts: boolean) => void)(false);
     assert.equal(mode()?.parts, false);
     assert.equal(f.elements().find(node => node.props.hoverKey)?.props.text, text);
-  } finally { bridge.settings = undefined; selector.dispose(); release(); f.dispose(); }
+  } finally { bridge.settings = undefined; controls.dispose(); selector.dispose(); release(); f.dispose(); }
 });
 
 test("the reading switch excludes visible notes in either layout order and ignores unmounted notes", async () => {
@@ -1828,6 +1894,47 @@ function panelFixture(agentId: string) {
   return { scope, render, comments };
 }
 
+test("compact review actions and note inputs stay finger-sized with a separate placeholder color", () => {
+  const { scope, render } = panelFixture("touch-panel");
+  try {
+    const nodes = render();
+    const note = nodes.find(node => node.type === "TextInput")!;
+    const field = note.props.style as { fontSize: number; lineHeight: number };
+    assert.ok(field.fontSize >= 16 && field.lineHeight >= field.fontSize);
+    assert.ok(note.props.placeholderTextColor);
+    const actions = nodes.filter(node => node.type === "Pressable");
+    assert.ok(actions.length >= 6);
+    for (const action of actions) {
+      const style = action.props.style as { minHeight?: number; minWidth?: number };
+      assert.ok((style.minHeight ?? 0) >= 44 && (style.minWidth ?? 0) >= 44,
+        String((action.props.children as Element).props.children));
+    }
+  } finally { scope.dispose(); }
+});
+
+test("the review note and list share short panels without pushing Send below a split pane", () => {
+  const { scope, render } = panelFixture("short-panel");
+  try {
+    const read = () => {
+      const nodes = render();
+      const [panel, list] = nodes.filter(node => node.type === "ScrollView");
+      const note = nodes.find(node => node.type === "TextInput")!;
+      return {
+        resize: (width: number, height: number) =>
+          (panel.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width, height } } }),
+        minHeight: (list.props.style as { minHeight: number }).minHeight,
+        noteHeight: (note.props.style as { minHeight: number }).minHeight,
+      };
+    };
+    read().resize(245, 267);
+    const small = read();
+    assert.ok(small.minHeight + small.noteHeight <= 122);
+    assert.ok(small.noteHeight >= 44);
+    small.resize(390, 750);
+    assert.ok(read().noteHeight >= 66);
+  } finally { scope.dispose(); }
+});
+
 test("clearing a review focuses Cancel first and returns to Clear on cancellation", () => {
   const { scope, render } = panelFixture("clear-focus");
   const focused: string[] = [];
@@ -1927,15 +2034,17 @@ test("resizing a short review panel follows the note only while it has focus", (
     let scrolls = 0;
     (panel.props.ref as { current: object }).current = { scrollToEnd() { scrolls++; } };
     const note = descendants(panel).find(child => child.type === "TextInput")!;
-    const resize = () => (render().props.onLayout as () => void)();
-    resize();
+    const resize = (height: number) => (render().props.onLayout as (event: unknown) => void)({
+      nativeEvent: { layout: { width: 320, height } },
+    });
+    resize(460);
     assert.equal(scrolls, 0);
     (note.props.onFocus as () => void)();
     assert.equal(scrolls, 1);
-    resize();
+    resize(260);
     assert.equal(scrolls, 2);
     (note.props.onBlur as () => void)();
-    resize();
+    resize(460);
     assert.equal(scrolls, 2);
   } finally { scope.dispose(); }
 });
@@ -2012,6 +2121,24 @@ test("sent reviews match the agent header and keep their own count, time and foc
       assert.equal(peer.button().props["aria-expanded"], false);
     } finally { sent.dispose(); peer.dispose(); bridge.platform.OS = before; }
   }
+});
+
+test("open agent cards keep touch-sized copy and collapse buttons on tablets", () => {
+  const before = bridge.platform.OS;
+  const points = device.maxTouchPoints;
+  try {
+    for (const [platform, touch, height] of [["ios", 0, 44], ["web", 5, 44], ["web", 0, 36]] as const) {
+      bridge.platform.OS = platform;
+      device.maxTouchPoints = touch;
+      const peer = new Fixture("Report", false, { id: "p", title: "Test runner" });
+      try {
+        peer.press(); peer.render();
+        const actions = descendants(peer.tree).filter(el => el.type === "Pressable" &&
+          descendants(el).some(n => ["Copy message", "Collapse message"].includes(String(n.props.children))));
+        assert.deepEqual(actions.map(el => (el.props.style as { minHeight: number }).minHeight), [height, height]);
+      } finally { peer.dispose(); }
+    }
+  } finally { bridge.platform.OS = before; device.maxTouchPoints = points; }
 });
 
 test("narrow review headers shorten the badge without losing the count, time or open state", () => {
@@ -2193,6 +2320,142 @@ test("expanding a sent review reveals its header once and collapsing stops follo
     pane.dispatchEvent(new Event("scroll"));
     assert.equal(reveals, 1);
   } finally { fixture.dispose(); }
+});
+
+function galleryCell(indent: "none" | "nested" | "lastNested" = "none") {
+  const writes: [string, string, number][] = [];
+  class View {
+    tagName = "RN:View";
+    isConnected = true;
+    childNodes: View[] = [];
+    parentElement: View | null;
+    name: string;
+    box: { x: number; y: number; width: number; height: number };
+    constructor(name: string, parent: View | null, x: number, width: number, height: number) {
+      this.name = name;
+      this.parentElement = parent;
+      parent?.childNodes.push(this);
+      this.box = { x, y: 322, width, height };
+    }
+    getBoundingClientRect() { return this.box; }
+    setNativeProps({ style }: { style: Record<string, number> }) {
+      const [[property, value]] = Object.entries(style);
+      writes.push([this.name, property, value]);
+      if (property === "paddingBottom") this.box.height = wrapper.box.height = 1 + value;
+      cell.box.height = 1 + value;
+    }
+  }
+  const cell = new View("cell", null, 12, 378, 17);
+  const wrapper = new View("wrapper", cell, 12, 378, indent === "nested" ? 17 : 1);
+  const rail = indent === "none" ? null : new View("rail", wrapper, 21, 361, wrapper.box.height);
+  const marker = new View("marker", rail ?? wrapper, rail ? 41 : 20, rail ? 341 : 362, 1);
+  return { marker, wrapper, rail, cell, writes };
+}
+
+test("native gallery rows release only their own spacing on a sibling, editor or unmount", () => {
+  for (const kind of ["none", "nested", "lastNested"] as const) {
+    const { marker, wrapper, cell, writes } = galleryCell(kind);
+    const prop = kind === "nested" ? ["rail", "paddingBottom"] : ["wrapper", "marginBottom"];
+    let active = updateGallerySpacing(marker);
+    assert.equal(cell.box.height, 1);
+    assert.equal(updateGallerySpacing(marker, active), active);
+    assert.deepEqual(writes, [[...prop, 0]]);
+    wrapper.childNodes.push(galleryCell().marker);
+    active = updateGallerySpacing(marker, active);
+    assert.equal(active, undefined);
+    assert.equal(cell.box.height, 17);
+    wrapper.childNodes.pop();
+    active = updateGallerySpacing(marker);
+    assert.equal(updateGallerySpacing(null, active), undefined);
+    assert.deepEqual(writes, [[...prop, 0], [...prop, 16], [...prop, 0], [...prop, 16]]);
+  }
+});
+
+test("unrecognized or occupied native gallery rows keep the host's spacing", () => {
+  for (const change of [
+    ({ marker }) => { marker.childNodes.push(galleryCell().marker); },
+    ({ marker }) => { marker.box.height = 2; },
+    ({ marker }) => { marker.box.width = 0; },
+    ({ marker }) => { marker.parentElement = null; },
+    ({ wrapper }) => { wrapper.box.x++; },
+    ({ wrapper }) => { wrapper.isConnected = false; },
+    ({ wrapper }) => { wrapper.tagName = "RN:Text"; },
+    ({ rail }) => { rail!.childNodes.push(galleryCell().marker); },
+    ({ cell }) => { cell.childNodes.push(galleryCell().marker); },
+    ({ cell }) => { cell.box.x += 8; },
+    ({ cell }) => { cell.box.height = 5; },
+    ({ cell }) => { cell.getBoundingClientRect = () => { throw new Error("detached"); }; },
+  ] satisfies ((row: ReturnType<typeof galleryCell>) => void)[]) {
+    const row = galleryCell("nested");
+    change(row);
+    assert.equal(updateGallerySpacing(row.marker), undefined);
+    assert.deepEqual(row.writes, []);
+  }
+  assert.equal(updateGallerySpacing({}), undefined);
+});
+
+test("native gallery cleanup respects a host gap change and detached or unavailable views", () => {
+  for (const kind of ["none", "nested"] as const) {
+    const { marker, wrapper, rail, cell, writes } = galleryCell(kind);
+    const active = updateGallerySpacing(marker);
+    cell.box.height = 5;
+    if (rail) wrapper.box.height = rail.box.height = 5;
+    assert.equal(updateGallerySpacing(marker, active), undefined);
+    assert.equal(cell.box.height, 5);
+    assert.equal(writes.length, 1);
+  }
+  const { marker, wrapper, writes } = galleryCell();
+  const active = updateGallerySpacing(marker);
+  wrapper.isConnected = false;
+  assert.equal(updateGallerySpacing(null, active), undefined);
+  assert.equal(writes.length, 1);
+  const stale = galleryCell();
+  stale.wrapper.setNativeProps = () => { throw new Error("unavailable"); };
+  assert.equal(updateGallerySpacing(stale.marker), undefined);
+});
+
+test("grouping photos across tool calls only attaches native spacing to empty iOS rows", async t => {
+  const render = registeredCards().get("inline-review")!;
+  const photos = Array.from({ length: 17 }, (_, index) => ({
+    type: "assistant_message", messageId: "photo" + index, text: "![Photo](/" + index + ".png)",
+  }));
+  const items = [prompt, ...photos.slice(0, 9), work, ...photos.slice(9, 14),
+    { ...work, callId: "second" }, ...photos.slice(14), { ...work, callId: "third" }, answer];
+  const entries = items.map((item, i) => ({ item, turnId: "turn", seqStart: i + 1, seqEnd: i + 1 }));
+  const release = module.exports.retainTurnIndex("4:hostagent", {
+    subscribe: () => () => {}, refetch: async () => ({ agent: { status: "idle" }, entries }),
+  }, 0);
+  bridge.subscribeToStores = true;
+  const scopes = photos.map(() => new HookScope());
+  t.after(() => {
+    bridge.subscribeToStores = false;
+    scopes.forEach(scope => scope.dispose());
+    release();
+    module.exports.disposeTurnIndexes();
+  });
+  const rows = (platform: string) => photos.map((photo, i) => scopes[i].renderCard(render, {
+    agentId: "agent", host: { id: "host" }, timestamp: new Date(i * 1000),
+    item: { data: { ...photo, phase: "complete" } }, layout: { platform, compact: true },
+    theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) },
+  }));
+  rows("ios");
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const ios = rows("ios");
+  assert.notEqual(ios[0].props.testID, "inline-review-gallery-continuation");
+  for (const { props } of ios.slice(1)) {
+    assert.equal(props.testID, "inline-review-gallery-continuation");
+    assert.equal((props.style as { height: number }).height, 1);
+    assert.equal(props.collapsable, false);
+    assert.ok(props.ref);
+  }
+  const { marker, writes } = galleryCell();
+  (ios[1].props.ref as { current: unknown }).current = marker;
+  rows("ios");
+  assert.deepEqual(writes, [["wrapper", "marginBottom", 0]]);
+  for (const { props } of rows("web").slice(1)) {
+    assert.equal(props.testID, "inline-review-gallery-continuation");
+    assert.equal(props.ref, undefined);
+  }
 });
 
 test("compact gallery tool rows leave the photo editor below saved comments in a bottom-aligned chat", () => {

@@ -119,6 +119,33 @@ export function groupResources(files: Resource[]) {
   return [...groups.values()];
 }
 
+// Web drops the end of multi-line paths. Shorten only the displayed
+// directory prefix, and only if the resulting local name is unambiguous.
+export function resourceLabels(groups: Resource[][]) {
+  const labels = new Map<Resource[], string>();
+  const seen = new Map<string, Resource[]>();
+  for (const group of groups) {
+    const { target } = group[0];
+    if (typeof target === "string") {
+      labels.set(group, /^data:/i.test(target) ? "" : target);
+      continue;
+    }
+    const path = target.path;
+    const suffix = path.length > 44 && path.match(/([\\/][^\\/]+){2}[\\/]?$/)?.[0];
+    const label = suffix && suffix.length + 1 < path.length ? "…" + suffix : path;
+    const prior = seen.get(label);
+    if (prior) {
+      const original = prior[0].target;
+      if (typeof original !== "string") labels.set(prior, original.path);
+      labels.set(group, path);
+    } else {
+      seen.set(label, group);
+      labels.set(group, label);
+    }
+  }
+  return labels;
+}
+
 export function resourceRange({ target }: Resource) {
   if (typeof target === "string" || !target.lineStart) return "";
   return String(target.lineStart) + (target.lineEnd && target.lineEnd !== target.lineStart ? "–" + target.lineEnd : "");

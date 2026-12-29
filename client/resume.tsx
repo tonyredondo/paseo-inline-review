@@ -7,7 +7,7 @@ import { classifyLocalFileLink, type LocalFileTarget } from "../shared/markdown-
 import { locateReviewComment, looksLikeSentReview, type ReviewComment } from "../shared/review";
 import { AgentMessageCard, PeerGroup } from "./agent-message";
 import { readerRowMargins } from "./card-spacing";
-import { messageColors, readableInk } from "./colors";
+import { messageColors, readableInk, readingColors } from "./colors";
 import { HtmlPreviewButton, isHtmlDocument } from "./html-preview";
 import { ImageGallery } from "./image-gallery";
 import { MarkdownText } from "./markdown";
@@ -32,7 +32,7 @@ import { UserImageAttachments } from "./user-image-attachments";
 import { useHistorySource } from "./use-history-source";
 import { useReaderPosition } from "./use-reader-position";
 import { usePendingComments, useReviewSender } from "./use-review";
-import { centerEditor, revealClippedEditor } from "./web";
+import { centerEditor, hasTouchInput, revealClippedEditor } from "./web";
 
 export function openReader(workspace: PluginWorkspaceLayout, agentId: string) {
   // Splitting the chat can leave less than 250px for the reader on a tablet.
@@ -591,9 +591,13 @@ function Reader(props: ReaderProps & { guard: RefObject<(() => boolean) | null> 
   const arrows = snapshot?.kind === "ready" && (snapshot.hasPrevious || earlier);
   // Reserve the same space for Refresh, Latest and Read updates. The arrows
   // must stay under the user's finger when a block or the live status changes.
-  const space = width - padding * 2 - (arrows ? 95 : 0) - (block ? 48 : 0);
+  // Six touch targets plus the separator can fit a narrow split pane if
+  // we give up the outer gutters before wrapping the last button.
+  const barPadding = Math.min(padding, Math.max(0, (width - 6 * 44 - 1) / 2));
+  const scale = Math.max(1, (fontSize?.base ?? 14) / 14);
+  const space = (width - barPadding * 2 - (arrows ? 95 : 0) - (block ? 48 : 0)) / scale;
   const tight = space < (count ? 400 : 250);
-  const narrow = count > 0 && space < 264;
+  const narrow = count > 0 && space < 285;
   const iconsOnly = space < (count ? 220 : 184);
   const endWidth = iconsOnly ? 44 : tight ? 90 : 120;
   const action = { flexDirection: "row", alignItems: "center", gap: tight ? 4 : 6, minHeight: 44, minWidth: 44 } as const;
@@ -601,6 +605,8 @@ function Reader(props: ReaderProps & { guard: RefObject<(() => boolean) | null> 
   const refreshLabel = t(busy ? "loading" : updated ? "readNew" : earlier ? "latestBlock" : "refresh");
   const jump = earlier && !busy && !updated;
   const disabled = sender.busy || sender.status !== "ready";
+  const onAccent = count ? readableInk(colors.accentForeground, colors.accent) : "";
+  const filter = results ? readingColors(colors) : null;
   function navigate(direction?: ReaderDirection) {
     if (busy || editing()) return;
     if (direction) { cancelSeek(); remember(); setDestination(null); }
@@ -644,7 +650,7 @@ function Reader(props: ReaderProps & { guard: RefObject<(() => boolean) | null> 
   return <View style={{ flex: 1, width: "100%", maxWidth: 860, alignSelf: "center", backgroundColor: colors.surface0 }}>
     <View onLayout={event => setWidth(event.nativeEvent.layout.width)}
       style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap",
-        columnGap: narrow ? 4 : 6, paddingHorizontal: padding }}>
+        columnGap: width < 310 ? 0 : narrow ? 4 : 6, paddingHorizontal: barPadding }}>
       <Pressable accessibilityRole="button" accessibilityLabel={t("backToChat")}
         style={[action, arrows && !count && { minWidth: endWidth }]} onPress={() => {
         if (editing()) return;
@@ -663,14 +669,23 @@ function Reader(props: ReaderProps & { guard: RefObject<(() => boolean) | null> 
       </View>}
       {count > 0 && <Pressable accessibilityRole="button" accessibilityLabel={[sendLabel, t("pendingCount", { count }), scopeLabel].filter(Boolean).join(" · ")}
         disabled={disabled} onPress={() => { if (!editing()) void sender.send(); }}
-        style={[action, { justifyContent: "center" }, disabled && { opacity: 0.55 }]}>
-        <Icon name="Send" size={15} color={accent} />
-        <Text style={{ ...label, fontWeight: "600" }}>{narrow ? count : `${layout.compact || tight ? t("send") : sendLabel} (${count})`}</Text>
+        style={({ pressed }) => ({ ...action, justifyContent: "center", opacity: disabled ? 0.55 : pressed ? 0.8 : 1 })}>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", minHeight: 36, minWidth: 44,
+          paddingHorizontal: narrow ? 5 : 10, gap: narrow ? 4 : 6, borderRadius: 9, backgroundColor: colors.accent }}>
+          <Icon name="Send" size={15} color={onAccent} />
+          <Text style={{ ...label, color: onAccent, fontWeight: "600" }}>
+            {narrow ? count : `${layout.compact || tight ? t("send") : sendLabel} (${count})`}
+          </Text>
+        </View>
       </Pressable>}
       {block && <Pressable accessibilityRole="button" accessibilityLabel={t("readerOptions")} disabled={busy}
         accessibilityState={{ selected: results }} onPress={() => setMenu("options")}
-        style={{ ...action, justifyContent: "center", borderRadius: 9, backgroundColor: results ? colors.surface2 : undefined }}>
-        <Icon name="ListFilter" size={18} color={results ? accent : colors.foreground} />
+        style={{ ...action, justifyContent: "center" }}>
+        <View style={{ justifyContent: "center", alignItems: "center", width: 36, height: 36, borderRadius: 9,
+          backgroundColor: filter?.badge }}>
+          <Icon name="ListFilter" size={18} color={filter?.ink ?? colors.foreground} />
+          {filter && <View style={{ position: "absolute", right: 4, top: 4, width: 6, height: 6, borderRadius: 3, backgroundColor: filter.ink }} />}
+        </View>
       </Pressable>}
       {snapshot?.kind === "ready" || snapshot?.kind === "empty" ? (
         <Pressable accessibilityRole="button" accessibilityLabel={refreshLabel} disabled={busy}
@@ -693,7 +708,8 @@ function Reader(props: ReaderProps & { guard: RefObject<(() => boolean) | null> 
       </Pressable>}
     {!!scopeLabel && <Pressable accessibilityRole="button" onPress={() => setMenu("options")} disabled={busy}
       style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", paddingHorizontal: padding,
-        minHeight: 34, gap: 5, paddingVertical: 5 }}>
+        minHeight: 40, gap: 5, paddingVertical: 5 }}>
+      <Icon name="MessageSquareText" size={14} color={accent} />
       <Text style={{ flexShrink: 1, color: readableInk(colors.foregroundMuted, colors.surface0), fontSize: fontSize?.sm ?? 12 }}>{scopeLabel}</Text>
       <Icon name="ChevronRight" color={colors.foregroundMuted} size={13} />
     </Pressable>}
@@ -743,12 +759,12 @@ function Reader(props: ReaderProps & { guard: RefObject<(() => boolean) | null> 
           <Icon name="Images" color={accent} size={16} /><Text style={label}>{t("showPhotos", { count: hiddenPhotos.length })}</Text>
         </Pressable>}
         </>}
-        ListFooterComponent={items.length === 1 ? <>
-          <Text style={{ ...label, color: colors.foregroundMuted }}>{t(results ? "noResult" : "noReplies")}</Text>
+        ListFooterComponent={items.length === 1 ? <View style={{ alignItems: "center", paddingVertical: 16, gap: 4 }}>
+          <Text style={{ ...label, textAlign: "center", color: readableInk(colors.foregroundMuted, colors.surface0) }}>{t(results ? "noResult" : "noReplies")}</Text>
           {results && <Pressable accessibilityRole="button" style={action} onPress={toggleResults}>
             <Text style={label}>{t("showProgress")}</Text>
           </Pressable>}
-        </> : null}
+        </View> : null}
       />
       </View>
     ) : busy ? <Loading /> : (
@@ -808,22 +824,25 @@ const Reply = memo(function Reply({ row, slice, theme, layout, agentId, root, op
   });
   const first = !slice.offset;
   const last = !slice.paragraphs || slice.offset + slice.paragraphs.length === paragraphs.length;
+  const touch = layout.compact || hasTouchInput(layout);
   const ink = readableInk(colors.accent, colors.surface1);
   const projection = reading.rows;
   if (!first && !last && projection && slice.paragraphs?.every((_, i) =>
       projection[i + slice.offset]?.every(part => part === "hidden"))) return null;
   return <View onLayout={reading.onLayout} style={{
-    ...readerRowMargins, gap: layout.compact ? 6 : 8, paddingHorizontal: 12, paddingVertical: 12,
+    ...readerRowMargins, gap: layout.compact ? 6 : 8, paddingHorizontal: 12, paddingTop: touch ? 2 : 12, paddingBottom: 12,
     borderRadius: 10, backgroundColor: colors.surface1, borderLeftWidth: 3, borderLeftColor: ink,
     ...(!first && { marginTop: 0, paddingTop: layout.compact ? 6 : 8, borderTopLeftRadius: 0, borderTopRightRadius: 0 }),
     ...(!last && { marginBottom: 0, paddingBottom: 0, borderBottomLeftRadius: 0, borderBottomRightRadius: 0 }),
   }}>
-    {first && <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", justifyContent: "space-between" }}>
+    {first && <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", justifyContent: "space-between",
+      marginRight: touch ? -6 : 0 }}>
       <View style={{ flexDirection: "row", alignItems: "center" }}>
         <Text style={{ color: ink, fontWeight: "600", fontSize: fontSize?.sm ?? 12 }}>{t("assistant")}</Text>
         <Pressable ref={responseButton} accessibilityRole="button" accessibilityLabel={t("commentResponse")}
-          onPress={commentResponse} hitSlop={6} style={{ paddingHorizontal: 12, minHeight: 32, justifyContent: "center" }}>
-          <Icon name="MessageSquare" size={15} color={readableInk(colors.foregroundMuted, colors.surface1)} />
+          onPress={commentResponse} hitSlop={touch ? 0 : 6}
+          style={{ minWidth: touch ? 44 : 36, minHeight: touch ? 44 : 32, justifyContent: "center", alignItems: "center" }}>
+          <Icon name="MessageSquare" size={touch ? 16 : 15} color={readableInk(colors.foregroundMuted, colors.surface1)} />
         </Pressable>
       </View>
       <FinalCardControls timestamp={new Date(row.timestamp ?? NaN)} text={text} theme={theme} platform={layout.platform} compact={layout.compact} />
@@ -859,6 +878,7 @@ function PlainMessage({ row, layout, theme, root, open, timestamp }: CellProps &
   const { text } = row;
   const { copied, copy } = useCopy(text);
   const user = row.kind === "user";
+  const touch = user && !!text.trim() && (layout.compact || hasTouchInput(layout));
   const palette = user ? messageColors("user", colors.surface1) : null;
   const background = palette?.background ?? colors.surface1;
   if (row.kind === "failure") return <View style={{ ...readerRowMargins, flexDirection: "row", gap: 8,
@@ -870,18 +890,20 @@ function PlainMessage({ row, layout, theme, root, open, timestamp }: CellProps &
     </Text>}
   </View>;
   const ink = row.kind === "error" ? colors.statusDanger : palette?.ink ?? readableInk(colors.accent, background);
-  return <View style={{ ...readerRowMargins, padding: 12, borderRadius: 10, backgroundColor: background,
+  return <View style={{ ...readerRowMargins, paddingHorizontal: 12, paddingTop: touch ? 2 : 12, paddingBottom: 12,
+    borderRadius: 10, backgroundColor: background,
     borderLeftWidth: 3, borderLeftColor: ink }}>
-    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center",
+      marginBottom: touch ? 4 : 8, marginRight: touch ? -6 : 0 }}>
       <Text style={{ color: ink, fontWeight: "600", fontSize: fontSize?.sm ?? 12 }}>{t(user ? "you" : row.kind === "error" ? "error" : "assistant")}</Text>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: touch ? 3 : 6 }}>
         <Text style={{ color: readableInk(colors.foregroundMuted, background), fontSize: fontSize?.sm ?? 12 }}>
           {Number.isFinite(timestamp.getTime()) ? timestampLabel(timestamp) : ""}
         </Text>
         {user && !!text.trim() && <Pressable accessibilityRole="button" accessibilityLiveRegion="polite"
-          accessibilityLabel={t(copied ? "copiedUser" : "copyUser")} onPress={() => void copy()} hitSlop={8}
-          style={{ minWidth: 28, minHeight: 26, alignItems: "center", justifyContent: "center" }}>
-          <Icon name={copied ? "Check" : "Copy"} size={14} color={copied ? ink : readableInk(colors.foregroundMuted, background)} />
+          accessibilityLabel={t(copied ? "copiedUser" : "copyUser")} onPress={() => void copy()} hitSlop={touch ? 0 : 8}
+          style={{ minWidth: touch ? 44 : 28, minHeight: touch ? 44 : 26, alignItems: "center", justifyContent: "center" }}>
+          <Icon name={copied ? "Check" : "Copy"} size={touch ? 16 : 14} color={copied ? ink : readableInk(colors.foregroundMuted, background)} />
         </Pressable>}
       </View>
     </View>

@@ -1081,6 +1081,41 @@ test("identical thumbnail paths on different installations never reuse the other
   } finally { hooks.paseo = {}; fixture.dispose(); }
 });
 
+test("gallery previews share a row of touch controls below the mobile caption, including on a split tablet", () => {
+  const fixture = new GalleryFixture(true);
+  const before = hooks.platform.OS;
+  const points = hooks.navigator.maxTouchPoints;
+  try {
+    fixture.props.onImageComment = () => {};
+    for (const [platform, width, compact, size] of [
+      ["ios", 268, true, 44], ["ios", 560, false, 44], ["web", 336, false, 44], ["web", 560, false, 36],
+      ["ios", 228, true, 44],
+    ] as const) {
+      hooks.platform.OS = platform;
+      hooks.navigator.maxTouchPoints = width === 336 ? 5 : 0;
+      fixture.props.compact = compact;
+      const gallery = fixture.tree as Element;
+      (gallery.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width } } });
+      fixture.render();
+      const buttons = ["Previous image", "Next image", "Comment on image", "Enlarge image"];
+      const nodes = descendants(fixture.tree);
+      const actions = nodes.filter(node => buttons.includes(String(node.props.accessibilityLabel)));
+      assert.equal(actions.length, 4);
+      assert.ok(actions.every(node => (node.props.style as { width: number }).width === size));
+      const bar = nodes.filter(node => (node.props.style as { flexDirection?: string })?.flexDirection === "row" &&
+        actions.every(action => descendants(node).includes(action))).at(-1);
+      assert.ok(bar, "navigation and image actions can use the same row");
+      assert.equal(descendants(bar).some(node => (node.type as Component)?.name === "ImageCaption"), width === 560);
+      assert.equal(visibleText(bar).includes("1 / 3"), width !== 228, "move the count next to the name only if space runs out");
+      assert.equal(visibleText(fixture.tree).match(/1 \/ 3/g)?.length, 1);
+    }
+  } finally {
+    hooks.navigator.maxTouchPoints = points;
+    hooks.platform.OS = before;
+    fixture.dispose();
+  }
+});
+
 test("a narrow chat moves gallery navigation below the caption without resetting the photo", () => {
   const fixture = new GalleryFixture();
   try {
@@ -1092,8 +1127,10 @@ test("a narrow chat moves gallery navigation below the caption without resetting
       (gallery.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width } } });
       fixture.render();
       const rows = descendants(fixture.tree);
-      const toolbar = rows.find(row => Array.isArray(row.props.children) &&
-        row.props.children.some(child => child?.props?.accessibilityLabel === "Enlarge image"));
+      const caption = rows.find(row => (row.type as Component)?.name === "ImageCaption");
+      assert.ok(caption);
+      const toolbar = rows.find(row => row.props.children === caption ||
+        (Array.isArray(row.props.children) && row.props.children.includes(caption)));
       assert.ok(toolbar);
       const hasNext = (nodes: Element[]) => nodes.some(node => node.props.accessibilityLabel === "Next image");
       assert.equal(hasNext(rows), true);
@@ -1733,7 +1770,11 @@ test("only complete HTML offers a preview and the isolated frame lives only whil
       (read().find(node => node.type === "Pressable")!.props.onPress as () => void)();
       const open = read();
       const content = open.find(node => typeof node.type === "function" && node.type.name === "HtmlPreview")!;
-      const frame = descendants(body.render(content.type as Component, content.props)).find(node => node.type === "HtmlFrame")!;
+      const preview = descendants(body.render(content.type as Component, content.props));
+      const frame = preview.find(node => node.type === "HtmlFrame")!;
+      const canvas = preview.find(node => node.type === "View" && node.props.children === frame);
+      assert.equal((canvas?.props.style as { backgroundColor?: string }).backgroundColor, "#ffffff",
+        "unpainted documents need a browser canvas even in a dark chat");
       assert.equal(frame.props.html, html);
       assert.equal(frame.props.fill, true);
       assert.equal(frame.props.csp, undefined);
@@ -2283,6 +2324,24 @@ test("compact file tabs keep the filename after resizing, sheets use the host ti
   }
 });
 
+test("the file toolbar keeps the suffix readable without splitting dotfiles or repeating it to screen readers", async () => {
+  for (const [name, suffix] of [
+    ["travel-notes-for-saturday-before-the-ferry.md", ".md"],
+    ["reports.2026.FINAL.PDF", ".PDF"], [".env", null], ["Makefile", null],
+  ] as const) {
+    const fixture = new FilePreviewFixture(true, "/demo/" + name);
+    try {
+      fixture.requests[0].resolve({ ok: true, content: "Hello", size: 5 });
+      await fixture.settle();
+      const text = descendants(fixture.tree).filter(el => el.type === "Text");
+      const title = text.find(el => el.props.accessibilityLabel === name);
+      assert.equal(title?.props.children, suffix ? name.slice(0, -suffix.length) : name);
+      if (suffix) assert.ok(text.some(el => el.props.children === suffix && el.props["aria-hidden"]));
+      assert.ok(visibleText(fixture.tree).includes(name));
+    } finally { fixture.dispose(); }
+  }
+});
+
 test("a missing file has a localized retry and no misleading download", async () => {
   const fixture = new FilePreviewFixture(true, "/demo/gone.m4a");
   try {
@@ -2290,7 +2349,24 @@ test("a missing file has a localized retry and no misleading download", async ()
     await fixture.settle();
     assert.match(visibleText(fixture.tree), /file.*not found/i);
     assert.doesNotMatch(visibleText(fixture.tree), /ENOENT/);
+    const retry = descendants(fixture.tree).find(node => node.type === "Pressable" && visibleText(node) === "Retry");
+    assert.ok(retry && (retry.props.style as { minHeight?: number }).minHeight! >= 44);
+    const scroller = descendants(fixture.tree).find(node => node.type === "ScrollView" && descendants(node).includes(retry));
+    assert.ok(scroller, "a long error can scroll above Retry even in a short pane");
+    assert.ok(descendants(scroller).some(node => typeof node.type === "function" && node.type.name === "FileToolbar"),
+      "the open toolbar and Retry must share the scroll area in a short sheet");
     assert.ok(!descendants(fixture.tree).some(node => node.props.accessibilityLabel === "Download the file"));
+    for (const height of [155, 520]) {
+      const panel = (fixture.tree as Element[])[0];
+      (panel.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { height, width: 320 } } });
+      fixture.render();
+      const notice = descendants(fixture.tree).find(node => node.type === "View" &&
+        Array.isArray(node.props.children) && node.props.children.some(child => child?.props?.accessibilityRole === "alert"));
+      assert.ok(notice);
+      assert.equal((notice.props.style as { flexDirection?: string }).flexDirection === "row", height === 155);
+      assert.match(visibleText(notice), /file.*not found/i);
+      assert.match(visibleText(notice), /Retry/);
+    }
   } finally { fixture.dispose(); }
 });
 

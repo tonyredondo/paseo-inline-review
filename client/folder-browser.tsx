@@ -8,6 +8,7 @@ import { listFolderRpc, type FolderEntry } from "../shared/folders";
 import { openLocalFileRpc } from "../shared/review";
 import { readableInk } from "./colors";
 import { type folderParams, openFileTab } from "./file-tabs";
+import { fileLabel } from "./file-ui";
 import { useReviewTranslation } from "./translations";
 import { useCopy } from "./use-copy";
 import { hasTouchInput } from "./web";
@@ -175,11 +176,13 @@ function Listing({ path, hidden, query, theme, touch, select, showHidden }: Pick
   }, [list, path, hidden, query, page]);
 
   const label = { color: muted, fontSize: fontSize?.base ?? 14, textAlign: "center" } as const;
-  const footer = <View style={{ alignItems: "center", padding: 16 }}>
+  const footer = <View style={{ alignItems: "center", padding: 16, gap: 10 }}>
     {busy ? <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
       <ActivityIndicator size="small" color={muted} />
       <Text style={label} accessibilityLiveRegion="polite">{t(query ? "searchingFolder" : "loading")}</Text>
     </View> : <>
+      {!entries.length && <Icon size={24} color={error ? readableInk(colors.statusDanger, colors.surface0) : muted}
+        name={error ? "FolderX" : onlyHidden ? "EyeOff" : query ? "Search" : "Folder"} />}
       {error ? <Text style={label} accessibilityLiveRegion="polite">
         {t(error === "missing" ? "folderMissing" : error === "denied" ? "folderDenied" : "folderError")}
       </Text> : !entries.length && <Text style={label} accessibilityLiveRegion="polite">
@@ -214,8 +217,6 @@ function Entry({ item, theme, select, touch, muted, accent }: Pick<Surface, "the
     /\.(mp3|wav|ogg|m4a|flac)$/i.test(item.name) ? "Music" :
     /\.(jpe?g|png|gif|webp|heic|avif|svg)$/i.test(item.name) ? "Image" :
     /\.(zip|gz|tar|7z)$/i.test(item.name) ? "FileArchive" : "FileText";
-  // React Native Web truncates at the end even with ellipsizeMode="middle".
-  const extension = !folder && item.name.match(/^.+(\.[a-z0-9]{1,10})$/i)?.[1];
   const text = { color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 14 };
   return <Pressable accessibilityRole="button" accessibilityLabel={item.name} onPress={() => select(item)}
     onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
@@ -225,10 +226,7 @@ function Entry({ item, theme, select, touch, muted, accent }: Pick<Surface, "the
       borderRadius: 7, backgroundColor: pressed || hovered ? theme.colors.surface1 : "transparent" })}>
     <Icon name={icon} size={touch ? 18 : 16} color={folder ? accent : muted} />
     <View style={{ flex: 1, minWidth: 0, flexDirection: "row" }}>
-      <Text numberOfLines={1} style={{ ...text, flexShrink: 1, minWidth: 0 }}>
-        {extension ? item.name.slice(0, -extension.length) : item.name}
-      </Text>
-      {!!extension && <Text style={text}>{extension}</Text>}
+      {fileLabel(item.name, text, folder)}
     </View>
     {folder && <Icon name="ChevronRight" size={15} color={muted} />}
   </Pressable>;

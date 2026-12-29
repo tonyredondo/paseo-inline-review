@@ -187,7 +187,7 @@ function ReadingFooter({ theme, total, open, onRead }: {
   const { colors } = theme;
   const fontSize = theme.fontSize?.sm ?? 12;
   if (open !== null) return (
-    <Text numberOfLines={1} style={{ color: readableInk(colors.foregroundMuted, colors.surface1), fontSize }}>
+    <Text numberOfLines={2} style={{ color: readableInk(colors.foregroundMuted, colors.surface1), fontSize }}>
       {t("sectionProgress", { open, total })}
     </Text>
   );

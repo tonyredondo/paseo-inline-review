@@ -1095,6 +1095,27 @@ test("reader resources group exact destinations with distinct ranges and paragra
   assert.deepEqual(same[0].sources.map(o => o.label), ["price", "deposit"]);
 });
 
+test("compact resource labels keep the filename, distinguish duplicate suffixes and never shorten URLs", async () => {
+  const { resourceLabels } = await import("../client/reader-tools.ts");
+  const root = "/Volumes/Data/reports/releases/spring/before/";
+  const note = root + "docs/read me.md";
+  const first = root + "screens/shot.png", other = root.replace("before", "after") + "screens/shot.png";
+  const windows = "D:\\Work\\releases\\2026\\very long component\\src\\file.ts";
+  const url = "https://example.test/guide/to/the/client/docs/read%20me.md";
+  const files = [note, first, other, windows, "/tmp/a", url, "data:image/png;base64,abc"].map(path => [{
+    kind: "file" as const, title: "details", sources: [],
+    target: /^(?:https:|data:)/.test(path) ? path : { path, lineStart: 42 },
+  }]);
+  const names = resourceLabels(files);
+  assert.equal(names.get(files[0]), "…/docs/read me.md");
+  assert.notEqual(names.get(files[1]), names.get(files[2]));
+  assert.equal(names.get(files[3]), "…\\src\\file.ts");
+  assert.equal(names.get(files[4]), "/tmp/a");
+  assert.equal(names.get(files[5]), url);
+  assert.equal(names.get(files[6]), "");
+  assert.deepEqual(files[0][0].target, { path: note, lineStart: 42 });
+});
+
 test("send scope counts filtered messages separately from a different block", async () => {
   const { pendingScope } = await import("../client/reader-tools.ts");
   const rows: ReaderRow[] = [{ seq: 1, kind: "user", text: "ask" },

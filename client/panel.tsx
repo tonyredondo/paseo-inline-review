@@ -1,4 +1,4 @@
-import { readableInk } from "./colors";
+import { outgoingColors, readableInk, withAlpha } from "./colors";
 import type { PluginAgentPanelProps, PluginComposer } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { ReactNode } from "react";
@@ -6,7 +6,7 @@ import {
   useActionHandler, useActionScope, useComposers, usePaseo, useRpc, useSettings, useTabState,
   useWorkspace, useWorkspaceLayout,
 } from "@getpaseo/plugin/client";
-import { Loading, Modal, ScrollView, Shortcut, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Loading, Modal, ScrollView, Shortcut, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import {
@@ -30,7 +30,7 @@ import {
   saveCommentEdit,
 } from "./review-store";
 import { z } from "zod";
-import { CommentInput } from "./comment-input";
+import { CommentInput, commentForm } from "./comment-input";
 import { openFileTab, openFolderTab } from "./file-tabs";
 import { FolderBrowser } from "./folder-browser";
 import { preferences } from "./preferences";
@@ -43,6 +43,7 @@ import { HtmlPreview } from "./html-preview";
 import { MediaPlayer } from "./media-player";
 import { FullImage } from "./image-gallery";
 import { FileToolbar } from "./file-toolbar";
+import { fileNotice } from "./file-ui";
 import { PdfPanel } from "./pdf-panel";
 import { hasTouchInput } from "./web";
 
@@ -77,7 +78,7 @@ export function FileRequest({ target, workspaceId, agentId, theme, layout, close
   }
   return (
     <Modal title={t("preview")} open onOpenChange={open => { if (!open) close(); }}>
-      <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1 }}>
+      <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
         <PanelFilePreview key={target.path} workspaceId={workspaceId ?? ""} agentId={agentId}
           target={{ ...target, requestId: 0 }} theme={theme} layout={layout} />
       </Modal.Content>
@@ -132,6 +133,7 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
   const [attempt, setAttempt] = useState(0);
   const [linked, setLinked] = useState<LocalFileTarget | null>(null);
   const [resolvedPath, setResolvedPath] = useState<string>();
+  const [short, setShort] = useState(false);
   const host = usePaseo();
   const openFile = useRpc(openLocalFileRpc);
   const [textView, setTextView] = useState<"source" | "preview">("source");
@@ -201,12 +203,7 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
   const styles = useMemo(
     () => ({
       root: { flex: 1, padding: layout.compact ? 12 : 20, gap: 8, backgroundColor: theme.colors.surface0 } as const,
-      action: { minHeight: layout.compact ? 44 : 28, justifyContent: "center" } as const,
-      link: { color: readableInk(theme.colors.accent, theme.colors.surface0), fontSize: theme.fontSize?.base ?? 14 } as const,
-      muted: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.base ?? 14 } as const,
-      error: { color: theme.colors.statusDanger, fontSize: theme.fontSize?.base ?? 14 } as const,
       body: { flex: 1 } as const,
-      binaryBox: { gap: 8, paddingVertical: 24, alignItems: "center" } as const,
       markdownBody: { paddingHorizontal: 8, paddingTop: 4, paddingBottom: 28 } as const,
     }),
     [theme, layout.compact],
@@ -221,34 +218,33 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
   if (state.kind === "pdf") {
     return <PdfPanel file={state} {...{ theme, layout, workspaceId }} retry={() => setAttempt(n => n + 1)} />;
   }
+  const toolbar = <FileToolbar path={resolvedPath ?? target.path} theme={theme} layout={layout} workspaceId={workspaceId}
+    text={state.kind === "text" && !state.truncated ? state : undefined}
+    unavailable={state.kind === "error" || state.kind === "loading"}
+    type={"type" in state ? state.type : undefined} size={"size" in state ? state.size : undefined}
+    truncated={state.kind === "text" && state.truncated}
+    toggle={canPreviewMarkdown || canPreviewHtml ? {
+      preview: textView === "preview",
+      label: canPreviewHtml
+        ? t(textView === "preview" ? "htmlSource" : "htmlPreview")
+        : t(textView === "preview" ? "markdownSource" : "markdownPreview"),
+      press: () => setTextView(current => current === "source" ? "preview" : "source"),
+    } : undefined} />;
+  if (state.kind === "loading" || state.kind === "error" || state.kind === "binary") {
+    const notice = { toolbar, short };
+    return <View style={styles.root} onLayout={({ nativeEvent }) => setShort(nativeEvent.layout.height < 270)}>
+      {state.kind === "loading" ? fileNotice(theme, "loading", t("loading"), undefined, notice) :
+        state.kind === "binary" ? fileNotice(theme, "unsupported", t("binary"), undefined, notice) :
+        fileNotice(theme, "error", state.message?.startsWith("ENOENT") ? t("fileMissing") :
+          /^(?:EPERM|EACCES)/.test(state.message ?? "") ? t("fileDenied") : state.message ?? t("readError"),
+          { label: t("retry"), press: () => setAttempt(n => n + 1) }, notice)}
+    </View>;
+  }
   return (
     <View style={styles.root}>
       {linked && <FileRequest target={linked} {...{ workspaceId, agentId, theme, layout }} close={() => setLinked(null)} />}
-      <FileToolbar path={resolvedPath ?? target.path} theme={theme} layout={layout} workspaceId={workspaceId}
-        text={state.kind === "text" && !state.truncated ? state : undefined}
-        unavailable={state.kind === "error" || state.kind === "loading"}
-        type={"type" in state ? state.type : undefined} size={"size" in state ? state.size : undefined}
-        truncated={state.kind === "text" && state.truncated}
-        toggle={canPreviewMarkdown || canPreviewHtml ? {
-          preview: textView === "preview",
-          label: canPreviewHtml
-            ? t(textView === "preview" ? "htmlSource" : "htmlPreview")
-            : t(textView === "preview" ? "markdownSource" : "markdownPreview"),
-          press: () => setTextView(current => current === "source" ? "preview" : "source"),
-        } : undefined} />
-      {state.kind === "loading" ? (
-        <Text style={styles.muted}>{t("loading")}</Text>
-      ) : state.kind === "error" ? (
-        <View style={{ gap: 12 }}>
-          <Text accessibilityRole="alert" style={styles.error}>
-            {state.message?.startsWith("ENOENT") ? t("fileMissing") :
-              /^(?:EPERM|EACCES)/.test(state.message ?? "") ? t("fileDenied") : state.message ?? t("readError")}
-          </Text>
-          <Pressable accessibilityRole="button" style={styles.action} hitSlop={6} onPress={() => setAttempt(n => n + 1)}>
-            <Text style={styles.link}>{t("retry")}</Text>
-          </Pressable>
-        </View>
-      ) : state.kind === "media" ? (
+      {toolbar}
+      {state.kind === "media" ? (
         <MediaPlayer key={`${state.fileVersion}:${state.attempt}`} path={target.path} type={state.type} size={state.size}
           fileVersion={state.fileVersion} theme={theme} retry={() => setAttempt(n => n + 1)} />
       ) : state.kind === "image" ? (
@@ -260,10 +256,6 @@ function PanelFilePreview({ target, theme, layout, agentId, workspaceId }: FileP
             compact={layout.compact}
             openFile={openFile}
           />
-        </View>
-      ) : state.kind === "binary" ? (
-        <View style={styles.binaryBox}>
-          <Text style={{ ...styles.muted, textAlign: "center" }}>{t("binary")}</Text>
         </View>
       ) : textView === "preview" && canPreviewHtml ? (
         <HtmlPreview html={state.content} theme={theme} localFileResolver={resolveMarkdownLink} onLocalFilePress={setLinked} />
@@ -340,18 +332,21 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
   useEffect(() => { setModified(dirty); }, [dirty, setModified]);
 
   const { colors, fontSize } = theme;
-  const muted = { color: colors.foregroundMuted, fontSize: fontSize?.sm ?? 12 };
-  const button = { color: readableInk(colors.accent, colors.surface1), fontSize: fontSize?.base ?? 14 };
-  const danger = { ...button, color: readableInk(colors.statusDanger, colors.surface1) };
-  const action = { minHeight: layout.compact ? 40 : 28, justifyContent: "center" } as const;
+  const touch = layout.compact || hasTouchInput(layout);
+  const form = useMemo(() => commentForm(theme, touch), [theme, touch]);
+  const personal = useMemo(() => outgoingColors(colors), [colors]);
+  const content = fontSize?.content ?? 14;
+  const [short, setShort] = useState(false);
+  const [narrow, setNarrow] = useState(false);
+  const muted = { color: readableInk(colors.foregroundMuted, colors.surface1), fontSize: fontSize?.sm ?? 12 };
+  const button = { color: readableInk(colors.accent, colors.surface0), fontSize: fontSize?.base ?? 14, fontWeight: "500" } as const;
+  const danger = { ...button, color: readableInk(colors.statusDanger, colors.surface0) };
+  const action = { minHeight: touch ? 44 : 32, minWidth: 44, justifyContent: "center", alignItems: "center", flexShrink: 1 } as const;
   const stale = status !== "ready";
   const changeAction = { ...action, opacity: stale ? 0.5 : 1 };
-  const row = { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 } as const;
-  const input = {
-    color: colors.foreground, fontSize: fontSize?.content ?? 14,
-    backgroundColor: colors.surface2, borderWidth: 1, borderColor: colors.border,
-    padding: 10, borderRadius: 8, minHeight: 60, maxHeight: 160, textAlignVertical: "top",
-  } as const;
+  const row = { flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 14, rowGap: 4 } as const;
+  const input = { ...form.input, maxHeight: 160 };
+  const quote = { borderLeftWidth: 2, borderLeftColor: colors.border, paddingLeft: 8, gap: 3 };
 
   // Actions can replace the focused button or move a saved draft to another
   // card. Only the requested control should reclaim focus after the update.
@@ -404,27 +399,62 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
   const showCardActions = !editing && !confirmClear;
 
   function renderCard(comment: ReviewComment, index: number, draft: typeof editing) {
+    const sent = comment.status === "sent";
+    const statusColor = sent ? muted.color : personal.ink;
     return (
       <View key={comment.id} style={{
         borderRadius: 10, backgroundColor: colors.surface1, borderColor: colors.border, borderWidth: 1,
-        borderLeftWidth: 3, borderLeftColor: comment.status === "pending" ? colors.accent : colors.border,
-        padding: 12, gap: 8,
+        borderLeftWidth: 3, borderLeftColor: sent ? colors.border : personal.ink,
+        paddingHorizontal: 12, paddingTop: showCardActions ? 2 : 12, paddingBottom: 12, gap: 8,
       }}>
-        {draft && conflict
-          ? <Text accessibilityRole="alert" style={muted}>{t("editConflict")}</Text>
-          : <Text style={muted}>{t(comment.status)}</Text>}
+        <View style={{ ...row, columnGap: narrow ? 0 : 14, justifyContent: "space-between", marginBottom: showCardActions ? -5 : 0 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+            {!narrow && <Icon name={sent ? "Check" : "MessageSquare"} size={14} color={statusColor} />}
+            <Text style={{ ...muted, color: statusColor, fontWeight: "600", flexShrink: 1 }}>{t(comment.status)}</Text>
+          </View>
+          {showCardActions && (
+            <View style={{ ...row, columnGap: narrow ? 0 : 14 }}>
+              <Pressable ref={actionRef(editAction(comment))} accessibilityRole="button" accessibilityLabel={t("edit")} style={action}
+                onPress={() => setEdit({ original: comment, text: comment.text, index })}>
+                {narrow ? <Icon name="Pencil" size={16} color={muted.color} /> : <Text style={button}>{t("edit")}</Text>}
+              </Pressable>
+              {sent ? (
+                <Pressable accessibilityRole="button" accessibilityLabel={t("reopen")} style={changeAction} disabled={stale} onPress={() => {
+                  if (readStatus(agentId) !== "ready") return;
+                  returnFocus.current = editAction(comment);
+                  reopenComment(comment);
+                  saveStatus();
+                }}>
+                  {narrow ? <Icon name="RotateCcw" size={16} color={button.color} /> : <Text style={button}>{t("reopen")}</Text>}
+                </Pressable>
+              ) : (
+                <Pressable accessibilityRole="button" accessibilityLabel={t("delete")} style={changeAction} disabled={stale}
+                  onPress={() => {
+                    if (readStatus(agentId) !== "ready") return;
+                    returnFocus.current = editAction(comments[index + 1] ?? comments[index - 1]);
+                    removeComment(comment);
+                  }}>
+                  {narrow ? <Icon name="Trash2" size={16} color={danger.color} /> : <Text style={danger}>{t("delete")}</Text>}
+                </Pressable>
+              )}
+            </View>
+          )}
+        </View>
+        {draft && conflict && <Text accessibilityRole="alert" style={danger}>{t("editConflict")}</Text>}
         {comment.codeAnchor ? (
-          <>
+          <View style={quote}>
             <Text style={muted}>{t("codeLine", { block: comment.codeAnchor.blockIndex + 1, line: comment.codeAnchor.lineIndex + 1 })}</Text>
             <Text style={{ ...muted, fontFamily: "monospace" }} numberOfLines={3}>{comment.codeAnchor.lineText}</Text>
-          </>
+          </View>
         ) : comment.target?.kind === "response" || comment.target?.kind === "image" ? (
           <Text style={muted}>{targetLabel(comment.target, t)}</Text>
         ) : (
-          <Text style={{ ...muted, fontStyle: "italic" }} numberOfLines={4}>
-            {comment.target ? targetLabel(comment.target, t) + " · " : ""}
-            {shortenQuote(comment.target && "text" in comment.target ? comment.target.text : comment.paragraphText)}
-          </Text>
+          <View style={quote}>
+            <Text style={{ ...muted, lineHeight: Math.round(muted.fontSize * 1.45) }} numberOfLines={4}>
+              {comment.target ? targetLabel(comment.target, t) + " · " : ""}
+              {shortenQuote(comment.target && "text" in comment.target ? comment.target.text : comment.paragraphText)}
+            </Text>
+          </View>
         )}
         {draft ? (
           <>
@@ -436,47 +466,19 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
               style={input}
             />
             <View style={row}>
-              <Pressable accessibilityRole="button" accessibilityLabel={t(conflict ? "saveAsNew" : "saveComment")} style={changeAction} hitSlop={6}
+              <Pressable accessibilityRole="button" accessibilityLabel={t(conflict ? "saveAsNew" : "saveComment")}
+                style={{ ...form.save, opacity: stale || !draft.text.trim() ? 0.5 : 1 }}
                 disabled={stale || !draft.text.trim()} onPress={saveEdit}>
-                <Text style={button}>{t(conflict ? "saveAsNew" : "save")}</Text>
+                <Text style={form.saveText}>{t(conflict ? "saveAsNew" : "save")}</Text>
               </Pressable>
-              <Shortcut action="save-comment" />
-              <Pressable accessibilityRole="button" style={action} hitSlop={6} onPress={cancelEdit}>
-                <Text style={muted}>{t("cancel")}</Text>
+              {!touch && <Shortcut action="save-comment" />}
+              <Pressable accessibilityRole="button" style={form.cancel} onPress={cancelEdit}>
+                <Text style={form.cancelText}>{t("cancel")}</Text>
               </Pressable>
             </View>
           </>
         ) : (
-          <>
-            <Text selectable style={{ color: colors.foreground, fontSize: fontSize?.content ?? 14 }}>{comment.text}</Text>
-            {showCardActions && (
-              <View style={row}>
-                <Pressable ref={actionRef(editAction(comment))} accessibilityRole="button" style={action} hitSlop={6}
-                  onPress={() => setEdit({ original: comment, text: comment.text, index })}>
-                  <Text style={button}>{t("edit")}</Text>
-                </Pressable>
-                {comment.status === "sent" ? (
-                  <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale} onPress={() => {
-                    if (readStatus(agentId) !== "ready") return;
-                    returnFocus.current = editAction(comment);
-                    reopenComment(comment);
-                    saveStatus();
-                  }}>
-                    <Text style={button}>{t("reopen")}</Text>
-                  </Pressable>
-                ) : (
-                  <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale}
-                    onPress={() => {
-                      if (readStatus(agentId) !== "ready") return;
-                      returnFocus.current = editAction(comments[index + 1] ?? comments[index - 1]);
-                      removeComment(comment);
-                    }}>
-                    <Text style={danger}>{t("delete")}</Text>
-                  </Pressable>
-                )}
-              </View>
-            )}
-          </>
+          <Text selectable style={{ color: colors.foreground, fontSize: content, lineHeight: Math.round(1.45 * content) }}>{comment.text}</Text>
         )}
       </View>
     );
@@ -485,7 +487,7 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
   // The host updates the tab on every keystroke. Keep the read-only rows
   // mounted and render only the editor with the current draft and handlers.
   const staticCards = useMemo(() => comments.map((comment, index) => renderCard(comment, index, null)),
-    [comments, showCardActions, stale, agentId, t, toast, colors, fontSize, layout.compact, layout.platform]);
+    [comments, showCardActions, stale, agentId, t, toast, colors, fontSize, touch, narrow, layout.platform]);
   let cards = staticCards;
   if (editing) {
     const index = comments.findIndex(comment => comment.id === editing.original.id);
@@ -505,15 +507,21 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
   // Keep the note mounted when the keyboard or a split pane reduces the
   // available height. Let the whole panel scroll before the cards disappear.
   return (
-    <ScrollView ref={panel} onLayout={() => { if (noteFocused) showNote(); }}
+    <ScrollView ref={panel} onLayout={({ nativeEvent: { layout: { width, height } } }) => {
+      setShort(height < (width < 360 ? 430 : 390));
+      setNarrow(width < 284);
+      if (noteFocused) showNote();
+    }}
       style={{ flex: 1, backgroundColor: colors.surface0 }}
-      contentContainerStyle={{ flexGrow: 1, padding: layout.compact ? 14 : 20, gap: 12 }}
+      contentContainerStyle={{ flexGrow: 1, width: "100%", maxWidth: 860, alignSelf: "center",
+        paddingHorizontal: narrow ? 8 : layout.compact ? 12 : 20,
+        paddingVertical: short ? 4 : layout.compact ? 12 : 20, gap: short ? 6 : 10 }}
       keyboardShouldPersistTaps="handled">
       <View ref={actionRef("header")} tabIndex={layout.platform === "web" ? -1 : undefined}
         style={{ ...row, justifyContent: "space-between" }}>
         <Text style={{ color: colors.foreground, fontSize: fontSize?.xl ?? 19, fontWeight: "600" }}>{title}</Text>
         {!confirmClear && !editing && !busy && (
-          <View style={row}>
+          <View style={{ ...row, flexWrap: "nowrap", columnGap: narrow ? 6 : 14, flexShrink: 1 }}>
             {pending.length > 0 && (
               <Pressable accessibilityRole="button" disabled={stale} style={changeAction} hitSlop={6} onPress={() => {
                 if (readStatus(agentId) !== "ready") return;
@@ -521,7 +529,7 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
                 markCommentsSent(pending);
                 saveStatus(true);
               }}>
-                <Text style={button}>{t("markAll")}</Text>
+                <Text style={narrow ? { ...button, fontSize: muted.fontSize } : button}>{t("markAll")}</Text>
               </Pressable>
             )}
             {(comments.length > 0 || Boolean(note)) && (
@@ -545,62 +553,70 @@ export function ReviewPanel({ params: { agentId }, tab, theme, layout, getCompos
       )}
       {saveFailed && <Text accessibilityRole="alert" style={danger}>{t("saveFailed")}</Text>}
       {confirmClear && (
-        <View style={row}>
-          <Text style={{ ...muted, flexShrink: 1 }}>{t("confirmClear")}</Text>
-          <Pressable ref={actionRef("cancel")} accessibilityRole="button" style={action} hitSlop={6} onPress={() => {
-            returnFocus.current = "clear";
-            setConfirmClear(null);
-          }}>
-            <Text style={button}>{t("cancel")}</Text>
-          </Pressable>
-          <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale} onPress={() => {
-            if (readStatus(agentId) !== "ready") return;
-            if (!clearAgent(agentId, confirmClear)) {
+        <View style={{ padding: 12, paddingBottom: 4, borderRadius: 10, borderWidth: 1,
+          borderColor: withAlpha(danger.color, 0.35), backgroundColor: withAlpha(danger.color, 0.05), gap: 5 }}>
+          <Text style={{ color: colors.foreground, fontSize: content, fontWeight: "500" }}>{t("confirmClear")}</Text>
+          <View style={{ ...row, justifyContent: "flex-end", columnGap: 22 }}>
+            <Pressable ref={actionRef("cancel")} accessibilityRole="button" style={action} hitSlop={6} onPress={() => {
+              returnFocus.current = "clear";
               setConfirmClear(null);
-              toast.show(t("clearChanged"));
-              return;
-            }
-            returnFocus.current = "header";
-            setNote("");
-            setConfirmClear(null);
-            saveStatus();
-          }}>
-            <Text style={danger}>{t("deleteAll")}</Text>
-          </Pressable>
+            }}>
+              <Text style={{ ...button, color: colors.foreground }}>{t("cancel")}</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" style={changeAction} hitSlop={6} disabled={stale} onPress={() => {
+              if (readStatus(agentId) !== "ready") return;
+              if (!clearAgent(agentId, confirmClear)) {
+                setConfirmClear(null);
+                toast.show(t("clearChanged"));
+                return;
+              }
+              returnFocus.current = "header";
+              setNote("");
+              setConfirmClear(null);
+              saveStatus();
+            }}>
+              <Text style={danger}>{t("deleteAll")}</Text>
+            </Pressable>
+          </View>
         </View>
       )}
-      <ScrollView style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, minHeight: 160 }}
-        contentContainerStyle={{ gap: 10 }} nestedScrollEnabled keyboardShouldPersistTaps="handled">
+      <ScrollView style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, minHeight: short && !editing ? 74 : 160 }}
+        contentContainerStyle={{ gap: 10, flexGrow: 1 }} nestedScrollEnabled keyboardShouldPersistTaps="handled">
         {cards.length === 0 && status === "loading" && <Loading />}
         {cards.length === 0 && status === "ready" && (
-          <Text style={muted}>
-            {t("empty")} {t(hasTouchInput(layout) ? "touchHint" : "desktopHint")}
-          </Text>
+          <View style={{ flexGrow: 1, paddingVertical: 20, paddingHorizontal: 10, gap: 8,
+            alignItems: "center", justifyContent: "center" }}>
+            <Icon name="MessageSquareQuote" size={26} color={personal.ink} />
+            <Text style={{ color: colors.foreground, fontSize: content, textAlign: "center", fontWeight: "600" }}>{t("empty")}</Text>
+            <Text style={{ ...muted, fontSize: content, lineHeight: Math.round(content * 1.45), maxWidth: 340, textAlign: "center" }}>
+              {t(hasTouchInput(layout) ? "touchHint" : "desktopHint")}
+            </Text>
+          </View>
         )}
         {cards}
       </ScrollView>
       {!editing && !confirmClear && (
-        <>
+        <View style={{ borderTopWidth: 1, borderTopColor: colors.border, paddingTop: short ? 6 : 10, gap: short ? 6 : 8 }}>
           <TextInput value={note} onChangeText={setNote} placeholder={t("note")} accessibilityLabel={t("note")}
+            placeholderTextColor={form.placeholder}
             onFocus={() => { setNoteFocused(true); showNote(); }} onBlur={() => setNoteFocused(false)}
-            editable={!busy} multiline style={input} />
-          <View style={{ ...row, justifyContent: "flex-end" }}>
+            editable={!busy} multiline style={short ? { ...input, minHeight: 44, height: 44 } : input} />
+          <View style={{ ...row, flexWrap: "nowrap", justifyContent: "flex-end" }}>
             {composer && hasContent && (
-              <Pressable accessibilityRole="button" style={{ ...action, opacity: canSend ? 1 : 0.5 }}
+              <Pressable accessibilityRole="button" accessibilityLabel={t("insert")} style={{ ...action, opacity: canSend ? 1 : 0.5 }}
                 hitSlop={6} disabled={!canSend} onPress={insert}>
-                <Text style={button}>{t("insert")}</Text>
+                {narrow ? <Icon name="MessageSquarePlus" size={17} color={button.color} /> : <Text style={button}>{t("insert")}</Text>}
               </Pressable>
             )}
-            <Shortcut action="send" />
+            {!touch && <Shortcut action="send" />}
             <Pressable accessibilityRole="button" disabled={!canSend} onPress={submit}
-              style={{ backgroundColor: colors.accent, opacity: canSend ? 1 : 0.5,
-                borderRadius: 8, paddingVertical: 11, paddingHorizontal: 16 }}>
-              <Text style={{ color: colors.accentForeground, fontSize: fontSize?.base ?? 14, fontWeight: "600" }}>
+              style={{ ...form.save, opacity: canSend ? 1 : 0.5, paddingHorizontal: 16 }}>
+              <Text style={form.saveText}>
                 {busy ? "…" : t(running ? "queue" : "send")}
               </Text>
             </Pressable>
           </View>
-        </>
+        </View>
       )}
     </ScrollView>
   );

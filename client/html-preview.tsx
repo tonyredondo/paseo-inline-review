@@ -116,7 +116,9 @@ export function HtmlPreview({ html, theme, localFileResolver, onLocalFilePress }
       {error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger, padding: 10 }}>
         {t(error)}
       </Text>}
-      <View style={{ flex: 1, minHeight: 0 }}>
+      {/* An unpainted document expects the browser's white canvas. Keep it
+          behind the frame so author styles and the source stay intact. */}
+      <View style={{ flex: 1, minHeight: 0, backgroundColor: "#ffffff" }}>
         <HtmlFrame html={document} fill onError={() => setError("htmlError")}
           onMessage={document === html ? undefined : receive} />
       </View>

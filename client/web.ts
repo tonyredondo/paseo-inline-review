@@ -8,10 +8,10 @@ import type { GalleryTools } from "./timeline-gallery";
 import type { PeerActivity, PeerSlot } from "./peer-groups";
 
 /** Use the device for hints and as a fallback for clicks without pointer metadata. */
-export function hasTouchInput(layout: PluginHostProps["layout"]) {
-  if (layout.platform !== "web") return true;
+export function hasTouchInput(layout?: PluginHostProps["layout"]) {
+  if ((layout?.platform ?? Platform.OS) !== "web") return true;
   const points = (globalThis.navigator as { maxTouchPoints?: number } | undefined)?.maxTouchPoints;
-  return points === undefined ? layout.compact : points > 0;
+  return points === undefined ? !!layout?.compact : points > 0;
 }
 
 // Paseo reserves 8px inside each timeline row in addition to the chat gutter.
