@@ -32,6 +32,12 @@ export function usePendingCount(agentId: string) {
   return useSyncExternalStore(listen, () => getPendingCount(agentId));
 }
 
+export function usePendingComments(agentId: string) {
+  const listen = useReviewSubscription(agentId);
+  const rows = useSyncExternalStore(listen, () => getCommentsForAgent(agentId));
+  return useMemo(() => orderReviewComments(rows.filter(comment => comment.status === "pending")), [rows]);
+}
+
 export function useReviewComments(agentId: string) {
   const listen = useReviewSubscription(agentId);
   const rows = useSyncExternalStore(listen, () => getCommentsForAgent(agentId));

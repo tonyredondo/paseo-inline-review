@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createPeerGroups } from "../client/peer-groups.ts";
 import { afterEach, test, type TestContext } from "node:test";
 import {
   disposeTurnIndexes,
@@ -28,6 +29,67 @@ import {
 import { gallerySource, type GallerySource } from "../client/timeline-gallery.ts";
 
 afterEach(() => disposeTurnIndexes());
+
+test("peer groups use only mounted, unique, adjacent deliveries and dissolve on recycle or a gap", async () => {
+  const peer = (id: string, seq: number) => ({ callId: id, text: id, sender: { id }, time: seq });
+  const a = peer("a", 1), b = peer("b", 2), c = peer("c", 3);
+  const entries = [a, b, c].map(({ callId, time }) => ({
+    promptKey: "peer:" + callId, timestamp: time, seq: time, seqStart: time,
+  }));
+  const peers = createPeerGroups(() => entries);
+  const stop = peers.subscribe(a, () => {});
+  const release = peers.subscribe(c, () => {});
+  assert.equal(peers.get(a), undefined);
+  const off = peers.subscribe(b, () => {});
+  await Promise.resolve();
+  const group = peers.get(a);
+  assert.deepEqual(group, [a, b, c]);
+  assert.equal(peers.get(c), null);
+  peers.publish();
+  assert.equal(peers.get(a), group);
+  stop();
+  await Promise.resolve();
+  assert.deepEqual(peers.get(b), [b, c]);
+  entries.push({ ...entries[2], seq: 4, seqStart: 4 });
+  peers.publish();
+  assert.equal(peers.get(b), undefined);
+  assert.equal(peers.get(c), undefined);
+  entries.pop();
+  entries[2].seqStart++;
+  peers.publish();
+  assert.equal(peers.get(b), undefined);
+  entries[2].seqStart--;
+  entries[2].timestamp = 99;
+  peers.publish();
+  assert.equal(peers.get(b), undefined);
+  entries[2].timestamp = 3;
+  peers.publish();
+  const duplicate = peers.subscribe({ ...c }, () => {});
+  await Promise.resolve();
+  assert.equal(peers.get(b), undefined);
+  duplicate();
+  await Promise.resolve();
+  assert.deepEqual(peers.get(b), [b, c]);
+  release(); off();
+  await Promise.resolve();
+  assert.equal(peers.get(b), undefined);
+});
+
+test("a batch of peer rows publishes once and cannot notify a recycled cell", async () => {
+  const rows = Array.from({ length: 200 }, (_, i) => ({ callId: String(i), time: i, sender: { id: "worker" }, text: "done" }));
+  const peers = createPeerGroups(() => rows.map(({ callId, time }) => ({
+    promptKey: "peer:" + callId, seq: time, seqStart: time, timestamp: time,
+  })));
+  let published = 0;
+  const stop = rows.map(row => peers.subscribe(row, () => published++));
+  stop.pop()!();
+  await Promise.resolve();
+  assert.equal(published, rows.length - 1);
+  assert.equal(peers.get(rows[0])?.length, rows.length - 1);
+  for (const unsubscribe of stop) unsubscribe();
+  await Promise.resolve();
+  assert.equal(published, rows.length - 1);
+});
 
 // Drain promise work on both sides of a scheduled refresh. Advancing a mock
 // clock alone does not run refetch promises or their subscription callbacks.

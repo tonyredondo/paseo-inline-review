@@ -1,26 +1,32 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Pressable, Text, View, type FlatList as NativeList } from "react-native";
-import { useAgent, useWorkspaceLayout, type PluginAgentPanelProps, type PluginWorkspaceLayout } from "@getpaseo/plugin/client";
+import { openExternalUrl, useAgent, useWorkspaceLayout, type PluginAgentPanelProps, type PluginWorkspaceLayout } from "@getpaseo/plugin/client";
 import { FlatList, Icon, Loading, useToast } from "@getpaseo/plugin/client/ui";
-import { HistoryChanged, type HistoryPage } from "../shared/history";
+import { HistoryChanged, readerChanged, type HistoryPage } from "../shared/history";
 import { classifyLocalFileLink, type LocalFileTarget } from "../shared/markdown-parse";
-import { looksLikeSentReview } from "../shared/review";
-import { AgentMessageCard } from "./agent-message";
+import { locateReviewComment, looksLikeSentReview, type ReviewComment } from "../shared/review";
+import { AgentMessageCard, PeerGroup } from "./agent-message";
 import { readerRowMargins } from "./card-spacing";
 import { messageColors, readableInk } from "./colors";
 import { HtmlPreviewButton, isHtmlDocument } from "./html-preview";
+import { ImageGallery, type GalleryImage } from "./image-gallery";
 import { MarkdownText } from "./markdown";
 import { completedSourceKey } from "./markdown-compile";
 import { timestampLabel } from "./message-disclosure";
 import { FileRequest } from "./panel";
 import { createStableParagraphs } from "./paragraph-stream";
-import { createResumeSearch, type ReaderDirection, type ReaderPosition, type ReaderRow, type SearchResult } from "./resume-history";
+import type { PeerDelivery } from "./peer-groups";
+import { resumeOffer, type ReadingMark } from "./reader-mark";
+import { ReaderMenu } from "./reader-menu";
+import { groupPeers, resultOnly, type Resource } from "./reader-tools";
+import { createResumeSearch, matchesReply, type ReaderDirection, type ReaderPosition, type ReaderRow, type ReaderStep, type SearchResult } from "./resume-history";
 import { retryRead } from "./review-sync";
 import { FinalCardControls, SentReviewCard, useReplyReview, type ReviewSlice } from "./timeline";
 import { useReviewTranslation } from "./translations";
 import { useCopy } from "./use-copy";
 import { UserImageAttachments } from "./user-image-attachments";
 import { useHistorySource } from "./use-history-source";
+import { useReaderPosition } from "./use-reader-position";
 import { usePendingCount, useReviewSender } from "./use-review";
 import { centerEditor } from "./web";
 
@@ -36,7 +42,7 @@ export function ResumePanel(props: PluginAgentPanelProps) {
 
 type Drafts = { epoch: string; prompt: ReaderRow; edits: Map<string, ReviewSlice["editor"]> };
 type Snapshot = { kind: Exclude<SearchResult["kind"], "ready"> | "changed" | "error"; drafts?: Drafts; restore?: ReaderPosition }
-  | { kind: "ready"; epoch: string; rows: Cell[]; position: ReaderPosition; hasPrevious: boolean };
+  | { kind: "ready"; epoch: string; messages: ReaderRow[]; rows: Cell[]; position: ReaderPosition; hasPrevious: boolean };
 
 function replyDocument(row: ReaderRow) {
   const stream = createStableParagraphs();
@@ -47,7 +53,8 @@ function replyDocument(row: ReaderRow) {
   };
 }
 
-type Cell = ReaderRow & { slice?: ReviewSlice; document?: ReturnType<typeof replyDocument> };
+type Cell = ReaderRow & { slice?: ReviewSlice; document?: ReturnType<typeof replyDocument>; deliveries?: PeerDelivery[] };
+const empty: Cell[] = [];
 const cellKey = (row: Cell) => row.slice ? `${row.seq}/${row.slice.offset}/${row.messageId ?? row.timestamp ?? ""}` : String(row.seq);
 
 function sameSource(a: ReaderRow, b: ReaderRow) {
@@ -77,7 +84,7 @@ function interrupted(snapshot: Snapshot | null): Drafts | undefined {
 // image groups, references and comment positions in the original document.
 function cells(rows: ReaderRow[], previous?: Cell[]) {
   const items: Cell[] = [];
-  for (const row of rows) {
+  for (const row of groupPeers(rows)) {
     if (row.kind !== "reply") { items.push(row); continue; }
     // Read updates usually appends to the same prompt. Keep the mounted
     // reply and every offscreen slice when its exact source is unchanged.
@@ -113,7 +120,7 @@ function useHistory(agentId: string) {
   const [updated, setUpdated] = useState(false);
   const [attempt, setAttempt] = useState<{ restore?: ReaderPosition }>({});
   const [more, setMore] = useState(false);
-  const move = useRef<((direction?: ReaderDirection) => void) | null>(null);
+  const move = useRef<((direction?: ReaderStep) => void) | null>(null);
   const previous = useRef<HistoryPage | undefined>(undefined);
   useEffect(() => {
     let active = true;
@@ -144,9 +151,7 @@ function useHistory(agentId: string) {
         if (event.type === "replacement" || event.type === "rewind" || event.type === "subscription_restored") {
           invalidate("changed", event.type !== "subscription_restored");
         } else if (event.type === "error") invalidate("error");
-        else if (event.type === "updated" || (event.type === "timeline" && (event.item?.type === "user_message" ||
-          event.item?.type === "assistant_message" || event.item?.type === "error" ||
-          (event.item?.type === "tool_call" && event.item.agentMessage?.event === "message")))) setUpdated(true);
+        else if (readerChanged(event)) setUpdated(true);
       });
       stop = () => {
         move.current = null;
@@ -155,7 +160,7 @@ function useHistory(agentId: string) {
       };
       if (!active) stop();
       let browsing = false;
-      async function read(direction?: ReaderDirection) {
+      async function read(direction?: ReaderStep) {
         if (!active) return;
         move.current = null;
         setBusy(true);
@@ -175,7 +180,8 @@ function useHistory(agentId: string) {
           else setSnapshot(result);
         } else if (result.kind === "ready") {
           const unchanged = !browsing && prior?.receipt && prior.receipt === previous.current?.receipt &&
-            prior.entries[0]?.item.type === "user_message";
+            prior.entries[0]?.item.type === "user_message" && prior.running === previous.current.running && prior.through === previous.current.through &&
+            JSON.stringify(prior.ends) === JSON.stringify(previous.current.ends);
           browsing = true;
           setSnapshot(last => {
             const same = last?.kind === "ready" && last.epoch === result.epoch && sameSource(last.rows[0], result.rows[0]);
@@ -189,7 +195,7 @@ function useHistory(agentId: string) {
                 if (editor?.atOpen === row.text) row.slice.editor = editor;
               }
             }
-            return { ...result, rows };
+            return { ...result, messages: result.rows, rows };
           });
         }
         setBusy(false);
@@ -206,7 +212,23 @@ function useHistory(agentId: string) {
     move.current = null;
     setAttempt({ restore: snapshot?.kind === "ready" ? undefined : snapshot?.restore });
   }
-  return { snapshot, busy, updated, refresh, more, move: (direction?: ReaderDirection) => move.current?.(direction) };
+  return { snapshot, busy, updated, refresh, more, move: (direction?: ReaderStep) => move.current?.(direction) };
+}
+
+type Destination = ReadingMark | ReviewComment;
+
+function findCell(rows: Cell[], destination: Destination) {
+  if ("prompt" in destination) {
+    const { seq, paragraph } = destination;
+    return rows.find(row => (row.seq === seq || row.deliveries?.some(d => d.callId === String(seq))) &&
+      (!row.slice?.paragraphs || (row.slice.offset <= paragraph && row.slice.offset + row.slice.paragraphs.length > paragraph)));
+  }
+  const first = rows.find(row => !row.slice?.offset && matchesReply(row, destination));
+  if (!first?.document || destination.target?.kind === "response") return first;
+  const { paragraphs, refs } = first.document;
+  const index = locateReviewComment(destination, paragraphs, refs)?.paragraphIndex ?? paragraphs.length - 1;
+  return rows.find(row => row.seq === first.seq && row.slice?.paragraphs &&
+    row.slice.offset <= index && row.slice.offset + row.slice.paragraphs.length > index);
 }
 
 function Reader(props: PluginAgentPanelProps) {
@@ -222,18 +244,38 @@ function Reader(props: PluginAgentPanelProps) {
   const list = useRef<NativeList<Cell>>(null);
   const inner = useRef<View>(null);
   const seeking = useRef<number | null>(null);
-  const items = snapshot?.kind === "ready" ? snapshot.rows : [];
+  const seekVersion = useRef(0);
+  const realign = useRef<(() => void) | null>(null);
+  const progress = useRef<(() => void) | null>(null);
   const { host } = props;
+  const [results, setResults] = useState(false);
+  const [menu, setMenu] = useState(false);
+  const [destination, setDestination] = useState<Destination | null>(null);
+  const [gallery, setGallery] = useState<{ images: GalleryImage[]; initialIndex: number } | null>(null);
+  const block = snapshot?.kind === "ready" ? snapshot : null;
+  const rows = block?.rows ?? empty;
+  // An appended reply can change which earlier message closes the turn.
+  // Keep the mounted slices intact and filter against the fresh timeline.
+  const items = useMemo(() => {
+    if (!results || !block) return rows;
+    const show = new Set(block.messages.filter(resultOnly).map(row => row.seq));
+    return rows.filter(row => show.has(row.seq));
+  }, [block, rows, results]);
+  const { offer, viewport, ...tracking } = useReaderPosition(host.id, agentId, block?.epoch, block?.messages ?? empty, items);
   const renderItem = useCallback(({ item }: { item: Cell }) => item.slice
-    ? <Reply row={item} slice={item.slice} theme={theme} layout={layout} agentId={agentId} root={root} open={setFile} />
+    ? <Reply row={item} slice={item.slice} theme={theme} layout={layout} agentId={agentId} root={root} open={setFile} progress={progress} />
     : <Message row={item} theme={theme} layout={layout} host={host} agentId={agentId} root={root} open={setFile} />,
   [agentId, host, layout, theme, root]);
   // After reconnect the new list has never measured the offscreen draft.
   // Advance as it lays out more cells, stopping as soon as the target
-  // mounts or the user takes over. No scroll listener or polling loop.
+  // mounts or the user takes over. The estimated total height can stay the
+  // same even after taller cells mount, so retry on a new batch too.
   const seek = useCallback((index: number) => {
     seeking.current = null;
-    if (items[index]?.slice?.onReveal) list.current?.scrollToIndex({ index, animated: false, viewPosition: 0.5 });
+    const row = items[index];
+    if (row && (!row.slice || row.slice.onReveal || row.slice.onMount)) {
+      list.current?.scrollToIndex({ index, animated: false, viewPosition: row.slice?.onReveal ? 0.5 : 0 });
+    }
   }, [items]);
   const advance = useCallback(({ index, averageItemLength }: { index: number; averageItemLength: number }) => {
     seeking.current = index;
@@ -241,13 +283,76 @@ function Reader(props: PluginAgentPanelProps) {
   }, []);
   const measured = useCallback(() => {
     if (seeking.current !== null) seek(seeking.current);
+    const align = realign.current;
+    realign.current = null;
+    align?.();
   }, [seek]);
   const cancelSeek = useCallback(() => {
+    seekVersion.current++;
+    realign.current = null;
+    progress.current = null;
     if (seeking.current === null) return;
     const slice = items[seeking.current]?.slice;
-    if (slice) slice.onReveal = undefined;
+    if (slice) slice.onReveal = slice.onMount = undefined;
     seeking.current = null;
   }, [items]);
+  useEffect(() => cancelSeek, [cancelSeek]);
+  useEffect(() => {
+    if (!destination || busy || more) return;
+    if (!block) { setDestination(null); return; }
+    const marked = "prompt" in destination;
+    const target = marked ? destination.prompt === block.position.seq &&
+      resumeOffer([destination], host.id, agentId, block.epoch, block.messages)?.mark : destination;
+    const row = target && findCell(rows, target);
+    if (row && results && !items.includes(row)) { setResults(false); return; }
+    setDestination(null);
+    if (!row) { toast.show(t("missingPosition")); return; }
+    const index = items.indexOf(row);
+    const slice = row.slice;
+    if (!slice) return seek(index);
+    const key = marked ? destination.paragraph : destination.id;
+    const version = seekVersion.current;
+    function reveal() {
+      if (version !== seekVersion.current) return;
+      progress.current = null;
+      seeking.current = null;
+      const view = slice?.anchors?.get(key);
+      if (!view) return toast.show(t("missingPosition"));
+      if (layout.platform === "web") return centerEditor(view, marked ? "start" : "center");
+      if (inner.current) view.measureLayout(inner.current, (_, y) => {
+        if (version === seekVersion.current && slice?.anchors?.get(key) === view) {
+          list.current?.scrollToOffset({ offset: Math.max(0, y - (marked ? 8 : 64)), animated: false });
+        }
+      });
+    }
+    if (slice.anchors?.size) reveal();
+    else {
+      let scheduled = false;
+      progress.current = () => {
+        if (scheduled || seeking.current === null) return;
+        scheduled = true;
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          scheduled = false;
+          if (version === seekVersion.current) measured();
+        }));
+      };
+      // Wait for the list's leading spacer to settle before measuring the
+      // paragraph. Do not steal the scroll back after a touch or navigation.
+      slice.onMount = () => {
+        progress.current = null;
+        seeking.current = null;
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          if (version !== seekVersion.current) return;
+          // A virtualized list can clamp the first scroll to the end of the
+          // mounted batch. Re-align once when it measures the next batch.
+          const started = Date.now();
+          realign.current = () => { if (Date.now() - started < 1000 && slice.anchors?.has(key)) reveal(); };
+          reveal();
+        }));
+      };
+      seek(index);
+    }
+  }, [block, items, rows, results, busy, more, destination, layout.platform, host.id, agentId, seek, measured, t, toast]);
   const editing = () => {
     const index = items.findIndex(dirty);
     if (index < 0) return false;
@@ -268,6 +373,31 @@ function Reader(props: PluginAgentPanelProps) {
     toast.show(t("finishComment"));
     return true;
   };
+  function locate(target: Destination) {
+    setMenu(false);
+    if (!block || busy || editing()) return;
+    cancelSeek();
+    if ("prompt" in target) {
+      if (target.prompt !== block.position.seq) move({ prompt: target.prompt });
+    } else if (!block.messages.some(row => matchesReply(row, target))) {
+      if (target.messageId) move({ messageId: target.messageId });
+      else if (target.sourceKey) move({ sourceKey: target.sourceKey });
+      else return toast.show(t("missingPosition"));
+    }
+    setDestination(target);
+  }
+  function openResource(resource: Resource, files: Resource[]) {
+    setMenu(false);
+    const { target } = resource;
+    if (resource.kind === "image") {
+      const photos = files.filter(item => item.kind === "image");
+      setGallery({ images: photos.map(({ title, target }) => ({
+        type: "image", url: typeof target === "string" ? target : target.path, alt: title,
+      })), initialIndex: photos.indexOf(resource) });
+    } else if (typeof target === "string") {
+      void openExternalUrl(target).catch(() => toast.error(t("missingLink")));
+    } else setFile(target);
+  }
   const { colors, fontSize } = theme;
   const accent = readableInk(colors.accent, colors.surface0);
   const padding = layout.compact ? 12 : 18;
@@ -278,17 +408,20 @@ function Reader(props: PluginAgentPanelProps) {
   const arrows = snapshot?.kind === "ready" && (snapshot.hasPrevious || earlier);
   // Reserve the same space for Refresh, Latest and Read updates. The arrows
   // must stay under the user's finger when a block or the live status changes.
-  const space = width - padding * 2 - (arrows ? 95 : 0);
+  const space = width - padding * 2 - (arrows ? 95 : 0) - (block ? 48 : 0);
   const tight = space < (count ? 400 : 250);
   const narrow = count > 0 && space < 264;
-  const endWidth = tight ? 96 : 120;
+  const iconsOnly = space < (count ? 220 : 184);
+  const endWidth = iconsOnly ? 44 : tight ? 90 : 120;
   const action = { flexDirection: "row", alignItems: "center", gap: tight ? 4 : 6, minHeight: 44, minWidth: 44 } as const;
   const sendLabel = t(sender.running ? "queue" : "sendReview");
   const refreshLabel = t(busy ? "loading" : updated ? "readNew" : earlier ? "latestBlock" : "refresh");
   const jump = earlier && !busy && !updated;
   const disabled = sender.busy || sender.status !== "ready";
   function navigate(direction?: ReaderDirection) {
-    if (!busy && !editing()) move(direction);
+    if (busy || editing()) return;
+    if (direction) setDestination(null);
+    move(direction);
   }
   function arrow(direction: ReaderDirection, available: boolean) {
     const back = direction === "previous";
@@ -312,7 +445,7 @@ function Reader(props: PluginAgentPanelProps) {
         catch { toast.error(t("historyError")); }
       }}>
         <Icon name="ArrowLeft" size={16} color={colors.foreground} />
-        <Text style={{ ...label, color: colors.foreground }}>{t(tight ? "shortChat" : "backToChat")}</Text>
+        {!iconsOnly && <Text style={{ ...label, color: colors.foreground }}>{t(tight ? "shortChat" : "backToChat")}</Text>}
       </Pressable>
       {arrows && <View style={{ flexDirection: "row", alignItems: "center" }}>
         <View pointerEvents="none" style={{ position: "absolute", top: 4, bottom: 4, left: 0, right: 0,
@@ -327,11 +460,18 @@ function Reader(props: PluginAgentPanelProps) {
         <Icon name="Send" size={15} color={accent} />
         <Text style={{ ...label, fontWeight: "600" }}>{narrow ? count : `${layout.compact || tight ? t("send") : sendLabel} (${count})`}</Text>
       </Pressable>}
+      {block && <Pressable accessibilityRole="button" accessibilityLabel={t("readerOptions")} disabled={busy}
+        accessibilityState={{ selected: results }} onPress={() => setMenu(true)}
+        style={{ ...action, justifyContent: "center", borderRadius: 9, backgroundColor: results ? colors.surface2 : undefined }}>
+        <Icon name="ListFilter" size={18} color={results ? accent : colors.foreground} />
+      </Pressable>}
       {snapshot?.kind === "ready" || snapshot?.kind === "empty" ? (
         <Pressable accessibilityRole="button" accessibilityLabel={refreshLabel} disabled={busy}
-          onPress={() => { if (!editing()) refresh(); }} style={{ ...action, minWidth: endWidth, justifyContent: "flex-end" }}>
+          onPress={() => { if (!editing()) { setDestination(null); refresh(); } }}
+          style={{ ...action, minWidth: endWidth, justifyContent: iconsOnly ? "center" : "flex-end" }}>
           <Icon name={jump ? "ChevronsRight" : "RefreshCw"} size={16} color={accent} />
-          <Text style={label}>{jump ? t("latest") : !busy && updated && tight ? t("shortUpdates") : refreshLabel}</Text>
+          {!iconsOnly && <Text style={label}>{jump ? t("latest") : !busy && updated && tight ? t("shortUpdates") : refreshLabel}</Text>}
+          {iconsOnly && updated && <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: accent }} />}
         </Pressable>
       ) : null}
     </View>
@@ -344,15 +484,35 @@ function Reader(props: PluginAgentPanelProps) {
       <Text style={label}>{t("readFailed")} {t("retry")}</Text>
     </Pressable>}
     {snapshot?.kind === "ready" ? (
+      <View ref={viewport} collapsable={false} onTouchStart={cancelSeek} style={{ flex: 1 }}>
       <FlatList
-        key={JSON.stringify([snapshot.epoch, snapshot.rows[0].seq])}
+        key={JSON.stringify([snapshot.epoch, snapshot.rows[0].seq, results])}
         ref={list} innerViewRef={layout.platform === "web" ? undefined : inner as RefObject<View>}
         data={items} keyExtractor={cellKey} renderItem={renderItem}
+        {...tracking} scrollEventThrottle={120}
         onScrollToIndexFailed={advance} onContentSizeChange={measured} onScrollBeginDrag={cancelSeek}
         initialNumToRender={layout.compact ? 3 : 5} maxToRenderPerBatch={4} windowSize={layout.compact ? 3 : 5}
         keyboardShouldPersistTaps="handled" contentContainerStyle={content} pointerEvents={busy ? "none" : "auto"}
-        ListFooterComponent={snapshot.rows.length === 1 ? <Text style={{ ...label, color: colors.foregroundMuted }}>{t("noReplies")}</Text> : null}
+        ListHeaderComponent={offer && !earlier ? <Pressable accessibilityRole="button" disabled={busy}
+          onPress={() => locate(offer.mark)} style={{ ...action, marginVertical: 6, paddingHorizontal: 10, paddingVertical: 8,
+            borderRadius: 10, backgroundColor: colors.surface1, gap: 10 }}>
+          <Icon name="Bookmark" color={accent} size={16} />
+          <View style={{ flex: 1, gap: 3 }}>
+            <Text style={{ ...label, fontWeight: "500" }}>{t("continueFrom", { time: timestampLabel(new Date(offer.mark.time)) })}</Text>
+            {!!offer.count && <Text style={{ color: colors.foregroundMuted, fontSize: fontSize?.sm ?? 12 }}>
+              {t("newMessages", { count: offer.count })}
+            </Text>}
+          </View>
+          <Icon name="ArrowRight" color={accent} size={16} />
+        </Pressable> : null}
+        ListFooterComponent={items.length === 1 ? <>
+          <Text style={{ ...label, color: colors.foregroundMuted }}>{t(results ? "noResult" : "noReplies")}</Text>
+          {results && <Pressable accessibilityRole="button" style={action} onPress={() => setResults(false)}>
+            <Text style={label}>{t("showProgress")}</Text>
+          </Pressable>}
+        </> : null}
       />
+      </View>
     ) : busy ? <Loading /> : (
       <View style={{ flex: 1, justifyContent: "center", alignItems: "center", padding }}>
         <Text accessibilityLiveRegion="polite" style={{ ...label, textAlign: "center", color: colors.foregroundMuted }}>
@@ -365,6 +525,12 @@ function Reader(props: PluginAgentPanelProps) {
         </Pressable>}
       </View>
     )}
+    {menu && block && <ReaderMenu theme={theme} host={host.id} agent={agentId} root={root} messages={block.messages}
+      results={results} toggle={() => { setMenu(false); if (!editing()) setResults(!results); }}
+      close={() => setMenu(false)} locate={locate} open={openResource} />}
+    {gallery && <ImageGallery {...gallery} theme={theme} compact={layout.compact} viewerOnly
+      resolveFile={href => /^(?:https?:\/\/|data:image\/)/i.test(href) ? null : { path: href }}
+      onLocalFilePress={setFile} onViewerClose={() => setGallery(null)} />}
     {file && <FileRequest target={file} {...{ workspaceId, agentId, theme, layout }} close={() => setFile(null)} />}
   </View>;
 }
@@ -376,10 +542,18 @@ type CellProps = Pick<PluginAgentPanelProps, "theme" | "layout"> & {
   open(file: LocalFileTarget): void;
 };
 
-const Reply = memo(function Reply({ row, slice, theme, layout, agentId, root, open }: CellProps & { slice: ReviewSlice }) {
+const Reply = memo(function Reply({ row, slice, theme, layout, agentId, root, open, progress }: CellProps & {
+  slice: ReviewSlice; progress: RefObject<(() => void) | null>;
+}) {
   const t = useReviewTranslation();
   const { colors, fontSize } = theme;
   const document = useMemo(() => row.document ?? replyDocument(row), [row]);
+  useLayoutEffect(() => {
+    const reveal = slice.onMount;
+    slice.onMount = undefined;
+    if (reveal) reveal();
+    else progress.current?.();
+  }, [slice, progress]);
   const { text, paragraphs, refs, commentKey } = document;
   const { body, responseButton, commentResponse } = useReplyReview({
     agentId, data: { messageId: row.messageId ?? null, text, phase: "complete" },
@@ -414,8 +588,10 @@ const Message = memo(function Message(input: CellProps & Pick<PluginAgentPanelPr
   const { text, sender } = row;
   const timestamp = new Date(row.timestamp ?? NaN);
   const props = { theme, layout, host, agentId, timestamp, inReader: true };
-  if (row.kind === "peer" && sender) return <AgentMessageCard {...props}
-    item={{ type: "plugin", version: 1, kind: "inline-review-agent-message", data: { sender, callId: String(row.seq), text } }} />;
+  if (row.kind === "peer" && sender) {
+    const item = { type: "plugin", version: 1, kind: "inline-review-agent-message", data: { sender, callId: String(row.seq), text } } as const;
+    return row.deliveries ? <PeerGroup {...props} item={item} deliveries={row.deliveries} /> : <AgentMessageCard {...props} item={item} />;
+  }
   if (row.kind === "user" && !row.images?.length && looksLikeSentReview(text)) return <SentReviewCard {...props}
     item={{ type: "plugin", version: 1, kind: "inline-review-sent", data: { messageId: row.messageId ?? null, text } }} />;
   return <PlainMessage {...input} timestamp={timestamp} />;

@@ -35,10 +35,11 @@ export function useMessageDisclosure(
   return { kind, theme, layout, timestamp, margins, open, header, toggle, ...palette };
 }
 
-export function MessageDisclosure({ row, title, children }: {
+export function MessageDisclosure({ row, title, children, peers }: {
   row: ReturnType<typeof useMessageDisclosure>;
   title: string;
   children: ReactNode;
+  peers?: string;
 }) {
   const t = useReviewTranslation();
   const [focused, setFocused] = useState(false);
@@ -54,8 +55,8 @@ export function MessageDisclosure({ row, title, children }: {
   // Keep the count and clock together even in a split pane. The two icons
   // and the badge's padding and gap use 52 px in addition to the row spacing.
   const textWidth = width - 2 * padding - 3 * gap - 52;
-  const showLabel = !review || textWidth >= 16 * small;
-  const label = review ? t(textWidth < 20 * small ? "review" : "sentCard") : t("peerAgent");
+  const showLabel = !(review || peers) || textWidth >= 16 * small;
+  const label = review ? t(textWidth < 20 * small ? "review" : "sentCard") : t(peers ? "peerGroup" : "peerAgent");
   return (
     <View testID={review ? "inline-review-sent" : "inline-review-agent-message"} style={{
       alignSelf: "stretch", ...row.margins,
@@ -64,9 +65,10 @@ export function MessageDisclosure({ row, title, children }: {
     }}>
       <Pressable
         ref={header}
-        onLayout={review ? event => setWidth(event.nativeEvent.layout.width) : undefined}
+        onLayout={review || peers ? event => setWidth(event.nativeEvent.layout.width) : undefined}
         accessibilityRole="button"
-        accessibilityLabel={review ? t("sentMessage", { comments: title, time }) : t("peerMessage", { sender: title, time })}
+        accessibilityLabel={peers ? `${label} · ${title} · ${peers} · ${time}` :
+          review ? t("sentMessage", { comments: title, time }) : t("peerMessage", { sender: title, time })}
         aria-expanded={open}
         onPress={toggle}
         onHoverIn={() => setHovered(true)}
@@ -86,9 +88,12 @@ export function MessageDisclosure({ row, title, children }: {
           <Icon name={review ? "MessageSquareQuote" : "Bot"} size={16} color={ink} />
           {showLabel && <Text style={{ color: ink, fontWeight: "600", fontSize: small }}>{label}</Text>}
         </View>
-        <Text numberOfLines={open || (review && width !== Infinity) ? undefined : 1} style={{
+        {peers ? <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: fontSize?.base ?? 14 }}>{title}</Text>
+          <Text numberOfLines={1} style={{ color: muted, fontSize: small }}>{peers}</Text>
+        </View> : <Text numberOfLines={open || (review && width !== Infinity) ? undefined : 1} style={{
           flex: 1, minWidth: 0, textAlign: "left", color: colors.foreground, fontWeight: "600", fontSize: fontSize?.base ?? 14,
-        }}>{title}</Text>
+        }}>{title}</Text>}
         <Text style={{ color: muted, fontSize: small }}>{time}</Text>
         <Icon name={open ? "ChevronUp" : "ChevronDown"} size={17} color={ink} />
       </Pressable>

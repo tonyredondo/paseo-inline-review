@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 import { messageColors } from "../client/colors.ts";
+import { readingMark, type ReadingMark } from "../client/reader-mark.ts";
 
 type Element = { type: string | ((props: Record<string, unknown>) => unknown); props: Record<string, unknown>; key?: string };
 type Slot = { value?: unknown; cleanup?: () => void; deps?: unknown[] };
@@ -18,7 +19,9 @@ const bridge = {
   notices: [] as string[],
   copy: (_text: string): Promise<void> => Promise.reject(new Error("Missing fixture")),
   provider: "claude",
-  settings: undefined as { readInParts?: boolean } | undefined,
+  settings: undefined as { readInParts?: boolean; marks?: ReadingMark[] } | undefined,
+  positionWrites: [] as { marks: ReadingMark[] }[],
+  saving: false,
   agents: [] as { id: string; hostId: string; title: string; status?: string; cwd?: string; workspaceId?: string }[],
   send: undefined as ((message: string, options: { activeTurnBehavior: string }) => Promise<void>) | undefined,
   loadImages: async (_input: unknown) => ({ status: "ready", images: [{ path: "/daemon/photo.png", alt: "Image" }] }),
@@ -42,7 +45,8 @@ const hostModules: Record<string, string> = {
       contract.name==='review.user-image-lookups'?noBatch:contract.name==='review.user-images'?__bridge.loadImages:()=>{};
     const installation={agents:{ref:()=>({send:__bridge.send,timeline:{subscribe:()=>Object.assign(()=>{},{ready:new Promise(()=>{})})}})}};
     export const usePaseo=()=>__bridge.paseo??installation;
-    export const useSettings=contract=>__bridge.settings===undefined ? {status:'loading'} : {status:'ready',values:contract.schema.parse(__bridge.settings)};
+    export const useSettings=contract=>__bridge.settings===undefined ? {status:'loading'} : {status:'ready',saving:__bridge.saving,values:contract.schema.parse(__bridge.settings),
+      save:async values=>{__bridge.positionWrites.push(values);return true;}};
     export const useHosts=()=>[{serverId:"remote",label:"Build Mac"}],
       useAgents=({hosts,where})=>__bridge.agents.filter(a=>hosts.includes(a.hostId)&&where(a)),
       useAgent=(ref,selector)=>selector({provider:__bridge.provider,...(typeof ref==="string"
@@ -53,7 +57,7 @@ const hostModules: Record<string, string> = {
 };
 const bundle = await build({
   stdin: { contents: `
-    export { AgentMessageCard } from "./client/agent-message";
+    export { AgentMessageCard, PeerGroup } from "./client/agent-message";
     export { ReviewPanel } from "./client/panel";
     export { ResumePanel } from "./client/resume";
     export { MarkdownText } from "./client/markdown";
@@ -83,6 +87,7 @@ const bundle = await build({
 type Card = (props: Record<string, unknown>) => Element;
 const module = { exports: {} as {
   AgentMessageCard: Card;
+  PeerGroup: Card;
   DraftFields: Card;
   FinalCardControls: Card;
   ReviewPanel: Card;
@@ -185,6 +190,29 @@ class Fixture {
   async settle(): Promise<void> { await new Promise<void>(resolve => setImmediate(resolve)); this.render(); }
   dispose(): void { this.scope.dispose(); module.exports.disposeTurnIndexes(); }
 }
+
+test("large groups summarize distinct senders and mount extra deliveries only on request", () => {
+  const f = new Fixture("report", true, { id: "worker", title: "Build" });
+  const scope = new HookScope();
+  const deliveries = Array.from({ length: 19 }, (_, i) => ({
+    callId: String(i), time: i, sender: { id: String(i % 5), title: ["API", "Tests", "UI", "Docs", "CI"][i % 5] },
+    text: "report " + i,
+  }));
+  const render = () => descendants(scope.renderCard(module.exports.PeerGroup, { ...f.props, deliveries }));
+  const toggle = () => (render().find(node => node.props["aria-expanded"] !== undefined)!.props.onPress as () => void)();
+  const messages = () => render().filter(node => node.type === module.exports.AgentMessageCard);
+  try {
+    assert.ok(render().some(node => String(node.props.accessibilityLabel).includes("API · Tests · +3")));
+    assert.equal(messages().length, 0);
+    toggle();
+    assert.equal(messages().length, 12);
+    const more = render().find(node => node.type === "Pressable" && descendants(node).some(el => el.props.children === "Show more messages"))!;
+    (more.props.onPress as () => void)();
+    assert.equal(messages().length, 19);
+    toggle();
+    assert.equal(messages().length, 0);
+  } finally { scope.dispose(); f.dispose(); }
+});
 
 test("pressing quick send on a running agent queues one review without opening a chooser", async () => {
   const agentId = "quick-queue";
@@ -358,11 +386,158 @@ function readerFixture() {
     bridge.copy = originalCopy;
   };
   render();
-  return { mount, list, messages, requests, button, press, settle, dispose,
+  return { mount, list, messages, requests, button, press, settle, dispose, render,
     replace() { epoch = "replacement"; },
     current: () => (list()!.props.data as { text: string }[]).map(row => row.text).join("|"),
     emit: (type: string) => dispatch({ agentId, event: { type } }) };
 }
+
+test("reader settings are updated once after scrolling stops and never with the text of the reply", async t => {
+  bridge.settings = { marks: [] };
+  const f = readerFixture();
+  const secret = "PRIVATE TEXT ".repeat(30);
+  f.messages.push({ type: "assistant_message", text: secret, messageId: "msg" });
+  t.after(() => { f.dispose(); bridge.settings = undefined; bridge.positionWrites.length = 0; timers.clear(); });
+  await f.settle();
+  const list = f.list()!.props;
+  const item = (list.data as { slice: { anchors: Map<number, object> } }[])[1];
+  const measure = (y: number) => ({ measureInWindow: (callback: (x: number, y: number) => void) => callback(0, y) });
+  const frame = f.render().find(node => node.props.collapsable === false)!;
+  (frame.props.ref as { current: object }).current = measure(100);
+  item.slice.anchors = new Map([[0, measure(-40)], [1, measure(86)], [2, measure(195)]]);
+  (list.onViewableItemsChanged as Card)({ viewableItems: [{ item, index: 1 }] });
+  const scroll = () => (list.onScroll as Card)({ nativeEvent: { contentOffset: { y: 180 } } });
+  for (let i = 0; i < 80; i++) scroll();
+  assert.equal(bridge.positionWrites.length, 0);
+  const pending = [...timers.values()].filter(timer => timer.delay === 350);
+  assert.equal(pending.length, 1);
+  pending[0].callback();
+  assert.equal(bridge.positionWrites.length, 1);
+  const [mark] = bridge.positionWrites[0].marks;
+  assert.equal(mark.agent, "reader-blocks");
+  assert.equal(mark.prompt, 4);
+  assert.equal(mark.seq, 5);
+  assert.equal(mark.paragraph, 1);
+  assert.doesNotMatch(JSON.stringify(bridge.positionWrites), /PRIVATE TEXT/);
+  scroll();
+  await f.press("Previous block");
+  f.render();
+  for (const timer of timers.values()) if (timer.delay === 350) timer.callback();
+  assert.equal(bridge.positionWrites.length, 1, "an older view cannot overwrite the next block's marker");
+});
+
+test("overlapping saves keep only the latest settled position and merge other device markers", async t => {
+  bridge.settings = { marks: [] };
+  bridge.saving = true;
+  const f = readerFixture();
+  t.after(() => {
+    f.dispose(); bridge.settings = undefined; bridge.saving = false; bridge.positionWrites.length = 0; timers.clear();
+  });
+  f.messages.push({ type: "assistant_message", text: "One" }, { type: "assistant_message", text: "Two" });
+  await f.settle();
+  const list = f.list()!.props;
+  for (const index of [1, 2]) {
+    const item = (list.data as object[])[index];
+    (list.onViewableItemsChanged as Card)({ viewableItems: [{ item, index }] });
+    (list.onScroll as Card)({ nativeEvent: { contentOffset: { y: 180 * index } } });
+    [...timers.values()].findLast(timer => timer.delay === 350)!.callback();
+  }
+  assert.equal(bridge.positionWrites.length, 0);
+  const other = readingMark("elsewhere", "other", "x", { seq: 1, kind: "user", text: "Hi" },
+    { seq: 3, kind: "reply", text: "Hello" }, 0);
+  bridge.settings = { marks: [other] };
+  bridge.saving = false;
+  f.render();
+  assert.equal(bridge.positionWrites.length, 1);
+  assert.deepEqual(Array.from(bridge.positionWrites[0].marks, mark => mark.seq), [6, 3]);
+});
+
+test("a bookmark can land in a prior block, measuring the actual paragraph after the list mounts", async t => {
+  const mark = readingMark("host", "reader-blocks", "e", { seq: 1, kind: "user", text: "First" },
+    { seq: 2, kind: "reply", text: "Earlier answer", messageId: "reply" }, 0);
+  bridge.settings = { marks: [mark] };
+  const f = readerFixture();
+  t.after(() => { f.dispose(); bridge.settings = undefined; });
+  await f.settle();
+  const header = f.list()!.props.ListHeaderComponent as Element;
+  assert.equal(header.type, "Pressable");
+  (header.props.onPress as () => void)();
+  f.render(); await f.settle();
+  const jumps: number[] = [];
+  const list = f.list()!.props;
+  const inner = {};
+  (list.innerViewRef as { current: object }).current = inner;
+  (list.ref as { current: object }).current = { scrollToOffset: ({ offset }: { offset: number }) => jumps.push(offset) };
+  assert.equal(f.current(), "First|Earlier answer");
+  const item = (list.data as { slice: { anchors: Map<number, object>; onMount?(): void } }[])[1];
+  item.slice.anchors = new Map([[0, { measureLayout: (parent: object, read: (x: number, y: number) => void) => {
+    assert.equal(parent, inner); read(0, 1300);
+  } }]]);
+  item.slice.onMount!();
+  assert.deepEqual(jumps, [1292]);
+  // The target may be at the current, temporary bottom of a virtual list.
+  (list.onContentSizeChange as Card)({});
+  assert.deepEqual(jumps, [1292, 1292]);
+  (list.onScrollBeginDrag as Card)({});
+  (list.onContentSizeChange as Card)({});
+  assert.deepEqual(jumps, [1292, 1292], "stop jumping when the user takes over");
+  assert.equal(f.button("Next block")!.props.disabled, false);
+  assert.equal(f.list()!.props.ListHeaderComponent, null);
+});
+
+test("reader options hide progress on demand, restore the right response for pending notes and keep the latest block", async t => {
+  const f = readerFixture();
+  t.after(() => { f.dispose(); bridge.notices.length = 0; });
+  f.messages.push({ type: "assistant_message", messageId: "draft", text: "Checking" },
+    { type: "assistant_message", messageId: "done", text: "Result" });
+  await f.settle();
+  const options = async () => {
+    await f.press("Reading options");
+    const menu = f.render().find(node => typeof node.props.toggle === "function" && node.props.locate)!;
+    return menu.props as { toggle(): void; locate(comment: object): void; results: boolean };
+  };
+  (await options()).toggle();
+  assert.match(f.current(), /Last[\s\S]+\|Result$/);
+  assert.doesNotMatch(f.current(), /Checking/);
+  const menu = await options();
+  assert.ok(menu.results);
+  menu.locate({ id: "c", messageId: "draft", paragraphIndex: 0 });
+  assert.match(f.current(), /\|Checking\|Result$/);
+  assert.equal(f.requests.length, 1, "a local jump or filter must not refetch history");
+  f.emit("turn_completed");
+  assert.ok(f.button("Read updates"), "a native turn can end without another message");
+  assert.equal(f.requests.length, 1);
+  (await options()).locate({ id: "other", messageId: "gone", paragraphIndex: 0 });
+  f.render(); await f.settle();
+  assert.match(f.current(), /\|Checking\|Result$/);
+  assert.ok(bridge.notices.some(text => text.includes("no longer available")));
+});
+
+test("the options scroll with a long list of notes so a short viewport can reach the last comment", async t => {
+  const f = readerFixture();
+  const agentId = "reader-blocks";
+  const notes = Array.from({ length: 60 }, (_, i) => ({
+    agentId, id: "landscape-" + i, messageId: "reply", paragraphIndex: i, paragraphText: "Source",
+    status: "pending" as const, createdAt: "2026-01-02", text: "Note " + i, revision: 1,
+  }));
+  const menu = new HookScope(), options = new HookScope();
+  t.after(() => {
+    options.dispose(); menu.dispose(); f.dispose();
+    module.exports.hydrate(agentId, [], notes.map(note => note.id));
+  });
+  module.exports.hydrate(agentId, notes);
+  await f.settle();
+  await f.press("Reading options");
+  const panel = f.render().find(node => typeof node.props.toggle === "function" && node.props.locate)!;
+  const child = menu.renderCard(panel.type as Card, panel.props).props.children as Element;
+  const content = options.renderCard(child.type as Card, child.props);
+  const list = descendants(content).find(node => node.type === "FlatList")!;
+  assert.equal((list.props.data as object[]).length, notes.length);
+  assert.ok(descendants(list.props.ListHeaderComponent).some(node => node.props.title === "Results only"),
+    "fixed actions leave too little room to scroll in landscape");
+  assert.ok(!(list.props.contentContainerStyle as { gap?: number }).gap,
+    "the end of the render window must always intersect a measured row");
+});
 
 test("Resume copies the original user text and never offers to copy an attachment placeholder", async t => {
   const f = readerFixture();

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { PluginHandlerContext, PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import {
-  checkHistoryPage, HistoryChanged, readerPassage, READER_LIMIT, READER_PAGES,
+  atDestination, checkHistoryPage, collectTurnEnd, HistoryChanged, readerChanged, readerPassage, READER_LIMIT, READER_PAGES,
   type HistoryPage, type HistoryRequest, type HistoryScope, type HistoryUpdate,
 } from "../shared/history.ts";
 
@@ -35,10 +35,12 @@ function projectItem(item: Item, reader: boolean, compact = false): Item | undef
 export function projectHistory(page: HistoryPage, view: HistoryRequest["view"], cursor?: HistoryRequest["cursor"], compact = false): HistoryPage {
   const reader = view === "reader";
   const entries: HistoryPage["entries"] = [];
+  const ends = reader ? new Map<string, number | null>() : undefined;
   let { startCursor, hasOlder } = page;
   for (let i = page.entries.length - 1; i >= 0; i--) {
     const { item, seqStart, seqEnd, timestamp, turnId } = page.entries[i];
     if (reader && cursor && seqEnd >= cursor.seq) continue;
+    if (ends) collectTurnEnd(ends, page.entries[i]);
     const projected = projectItem(item, reader, compact);
     if (!projected) continue;
     entries.push(reader ? { seqEnd, timestamp, item: projected } : {
@@ -54,9 +56,14 @@ export function projectHistory(page: HistoryPage, view: HistoryRequest["view"], 
   }
   // Keep the original cursor even when this page consisted entirely of tools.
   const { agentId, epoch, reset, gap, staleCursor } = page;
+  const status = page.agent?.status;
+  const tail = reader && !cursor ? page.entries.at(-1)?.seqEnd : undefined;
+  entries.reverse();
   return {
-    agentId, epoch, startCursor, hasOlder, reset, gap, staleCursor, entries: entries.reverse(),
+    agentId, epoch, startCursor, hasOlder, reset, gap, staleCursor, entries,
     agent: !reader && page.agent ? { status: page.agent.status } : undefined,
+    ...(ends && { ends: [...ends], running: !cursor && (status === "running" || status === "initializing") || undefined,
+      through: tail !== entries.at(-1)?.seqEnd ? tail : undefined }),
   };
 }
 
@@ -70,6 +77,7 @@ export async function historyPage(input: HistoryRequest, { paseo }: Pick<PluginH
   const { agentId, view, readerPages, direction, cursor } = input;
   if (view === "reader" && direction === "before" && cursor && readerPages && input.limit === READER_LIMIT) {
     try {
+      if (input.find) return await locateBlock(agentId, input.find, cursor, readerPages, paseo);
       const page = await readerPage(agentId, undefined, paseo, () => false, cursor, readerPages);
       if (!page) throw new Error("Missing reader page");
       return page;
@@ -83,7 +91,43 @@ export async function historyPage(input: HistoryRequest, { paseo }: Pick<PluginH
   return singlePage(input, paseo);
 }
 
-async function singlePage({ agentId, view, receipt, readerPages, ...options }: HistoryRequest, paseo: PluginHandlerContext["paseo"]) {
+// A jump needs just the intervening prompt boundaries to reconstruct Forward.
+// Include the destination in the same response only when both boundaries
+// are on the current page. Otherwise use the normal paged reader.
+async function locateBlock(agentId: string, find: NonNullable<HistoryRequest["find"]>,
+  cursor: NonNullable<HistoryRequest["cursor"]>, budget: number, paseo: PluginHandlerContext["paseo"]): Promise<HistoryPage> {
+  const timeline = paseo.agents.ref(agentId).timeline;
+  const prompts: number[] = [];
+  for (let pages = 1; ; pages++) {
+    const page = await timeline.refetch({ direction: "before", cursor, limit: READER_LIMIT, projection: "projected" });
+    checkHistoryPage(page, agentId, cursor);
+    let found = false;
+    let before: number | undefined;
+    for (let i = page.entries.length - 1; i >= 0; i--) {
+      const row = page.entries[i];
+      if (row.seqEnd >= cursor.seq) continue;
+      if (atDestination(row, find)) { found = true; break; }
+      if (row.item.type === "user_message") {
+        before = row.seqEnd;
+        prompts.push(before);
+      }
+      if ("prompt" in find && row.seqEnd < find.prompt) {
+        return { agentId, epoch: page.epoch, entries: [], startCursor: null, hasOlder: false, pages, route: { prompts, found } };
+      }
+    }
+    if (found && before !== undefined) {
+      const block = projectHistory(page, "reader", { epoch: page.epoch, seq: before });
+      if (block.entries[0]?.item.type === "user_message") return { ...block, pages, route: { prompts, found } };
+    }
+    if (found || !page.hasOlder || pages === budget) return {
+      agentId, epoch: page.epoch, entries: [], hasOlder: page.hasOlder, startCursor: page.startCursor, pages, route: { prompts, found },
+    };
+    if (!page.startCursor) throw new HistoryChanged("Missing timeline cursor");
+    cursor = page.startCursor;
+  }
+}
+
+async function singlePage({ agentId, view, receipt, readerPages, find, ...options }: HistoryRequest, paseo: PluginHandlerContext["paseo"]) {
   const page = await paseo.agents.ref(agentId).timeline.refetch({ ...options, projection: "projected" });
   if (page.agentId !== agentId) throw new HistoryChanged("Timeline agent changed");
   if (view === "reader") checkHistoryPage(page, agentId, options.cursor);
@@ -101,16 +145,29 @@ async function readerPage(agentId: string, known: HistoryScope["resume"],
   paseo: PluginHandlerContext["paseo"], cancelled: () => boolean,
   cursor?: HistoryRequest["cursor"], maxPages = READER_PAGES): Promise<HistoryUpdate["page"]> {
   const chunks: HistoryPage["entries"][] = [];
+  const ends = new Map<string, number | null>();
+  let running: boolean | undefined, through: number | undefined;
   let size = 0;
   for (;;) {
     const page = await singlePage({ agentId, view: "reader", direction: cursor ? "before" : "tail",
       cursor, limit: READER_LIMIT }, paseo);
     if (cancelled()) return;
+    if (!chunks.length) { running = page.running; through = page.through; }
+    for (const [id, seq] of page.ends ?? []) if (!ends.has(id)) ends.set(id, seq);
     chunks.push(page.entries);
     for (const { item } of page.entries) size += item.text?.length ?? item.agentMessage?.text?.length ?? item.message?.length ?? 0;
     if (page.entries[0]?.item.type === "user_message" || !page.hasOlder ||
         chunks.length === maxPages || size >= 128 * 1024) {
       const entries = chunks.reverse().flat();
+      // The usual single-turn opening needs no extra metadata. Its last
+      // visible assistant/tool already identifies the outcome on the client.
+      page.running = running;
+      page.through = through;
+      page.ends = [...ends];
+      if (known && entries[0]?.item.type === "user_message" && ends.size <= 1) {
+        const tail = entries.findLast(row => row.item.type === "assistant_message" || row.item.type === "tool_call" || row.item.type === "error");
+        if (tail?.item.type !== "assistant_message" || ends.values().next().value === tail.seqEnd) page.ends = undefined;
+      }
       if (!known) return { ...page, pages: chunks.length, entries };
       const receipt = size >= 1024 ? signature(page, entries) : undefined;
       const reuse: { at: number; receipt: string }[] = [];
@@ -170,17 +227,12 @@ export async function publishHistory({ agentId, view, resume, batch }: HistorySc
     const { event } = message;
     const { type } = event;
     if (view === "reader" && (type === "rewind" || type === "replacement" || type === "error" || type === "subscription_restored")) invalid = true;
-    if (type === "timeline") {
-      if (view === "reader") {
-        // The reader is a fixed snapshot. It needs one "new messages"
-        // notification until the user refreshes, never the incoming text.
-        const { item } = event;
-        if (!updated && (item.type === "user_message" || item.type === "assistant_message" ||
-            item.type === "error" || (item.type === "tool_call" && item.agentMessage?.event === "message"))) {
-          updated = true;
-          send({ type: "updated" });
-        }
-      } else if ("seq" in message) {
+    // Send one notification per snapshot, never the incoming text.
+    if (view === "reader" && !updated && readerChanged(event)) {
+      updated = true;
+      send({ type: "updated" });
+    } else if (type === "timeline" && view === "cards") {
+      if ("seq" in message) {
         send({ type, seq: message.seq, epoch: message.epoch, timestamp: message.timestamp,
           turnId: event.turnId, item: projectItem(event.item, false, batch) });
       } else send({ type }); // An incomplete sequence makes the index request a fresh page.

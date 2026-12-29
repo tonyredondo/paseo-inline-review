@@ -10,8 +10,9 @@ Your messages appear in blue on the right, sized to fit their text. Sent
 reviews start collapsed in a full-width blue row with the comment count
 and send time. Expand a review to see each passage above your comment.
 Replies from the agent you’re chatting with keep the usual review controls. Messages
-from other agents start collapsed in a violet row. Select the sender to read
-the full message, copy it or collapse it again.
+from other agents start collapsed in a violet row. In chat and **Resume**,
+open **Agents** to see a group of consecutive messages. Select a sender
+to read the full message, copy it or collapse it again.
 
 ## Review a response
 
@@ -68,6 +69,24 @@ inside the block. The reader skips tool output and reasoning.
 Use the arrows at the top to move one block back or forward. **Latest**
 returns to your most recent message. New replies wait until you choose
 **Read updates**, so you can keep your place. Use **Back to chat** to reply.
+
+After you scroll into a reply and pause, the reader remembers your place.
+Next time, choose **Continue reading from** to return to the paragraph,
+even if you’ve since sent another message. The new message count covers
+only the latest block. Each device keeps up to 32 positions, scoped to
+the host and conversation. Positions contain no message text.
+
+**Reading options** in the top bar gives you three shortcuts.
+
+- Turn on **Results only** to keep your message, final answers and errors
+  visible while skipping progress updates and messages from other agents.
+  Turn it off to see the full block again.
+- Choose **Files and links** to browse the whole block, including hidden
+  messages. Opening the list uses the text already loaded. Select a
+  file to open it or a photo to browse the gallery.
+- Jump to a pending comment in **This block** or **Other blocks**.
+  If the filter hides the reply, the reader switches back to the full
+  block so you can see your note in context.
 
 The reader reuses matching text already loaded by the chat and fetches
 earlier blocks on demand. If the next search takes more than 2,400 events,

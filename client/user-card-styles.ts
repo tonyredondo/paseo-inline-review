@@ -78,6 +78,9 @@ function stylesheet(colors: UserCardStyleColors): string {
   return `[data-testid="agent-chat-scroll"] div:has(> :only-child > :only-child > [data-testid="inline-review-gallery-continuation"]:only-child) {
   padding-bottom: 0 !important;
 }
+${chat} div:has(> :only-child > :only-child > [data-testid="inline-review-peer-continuation"]:only-child) {
+  margin-bottom: 0 !important;
+}
 ${card} {
   --inline-review-padding: 16px;
   border-radius: 8px !important;

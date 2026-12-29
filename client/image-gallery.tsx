@@ -368,6 +368,9 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
       getItemLayout={(_data, itemIndex) => ({ length: stride, offset: stride * itemIndex, index: itemIndex })}
       renderItem={({ item, index: itemIndex }) => {
         const itemTarget = imageTarget(item);
+        // A block's file list may mix local previews with external originals.
+        // Reading a local photo must not fetch unrelated sites for the strip.
+        const load = enabled && (!viewerOnly || itemTarget !== null || itemIndex === index || /^data:/i.test(item.url));
         return (
           <Pressable
             accessibilityRole="button"
@@ -376,7 +379,7 @@ export function ImageGallery({ images, theme, compact, resolveFile, onLocalFileP
             onPress={() => { select(itemIndex); setEnabled(true); }}
             style={{ width: thumbnailWidth, height: THUMBNAIL_HEIGHT, marginRight: sideControls ? 0 : 8, marginBottom: sideControls ? 8 : 0, padding: 3, borderRadius: 8, borderWidth: 2, borderColor: itemIndex === index ? theme.colors.accent : theme.colors.border, backgroundColor: theme.colors.surface0, overflow: "hidden" }}
           >
-            <ImagePreview image={item} target={itemTarget} theme={theme} compact={compact} enabled={enabled} thumbnail onLoad={() => setEnabled(true)} onOpen={() => open("controls")} />
+            <ImagePreview image={item} target={itemTarget} theme={theme} compact={compact} enabled={load} thumbnail onLoad={() => setEnabled(true)} onOpen={() => open("controls")} />
           </Pressable>
         );
       }}

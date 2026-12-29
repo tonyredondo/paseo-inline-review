@@ -44,6 +44,17 @@ function fakeDocument() {
   };
 }
 
+test("a peer continuation removes only its own host gutter until the last stylesheet releases", () => {
+  const document = fakeDocument();
+  const host = { document };
+  const owner = retainUserCardStyles("You", host);
+  try {
+    assert.match(document.head.children[0].textContent,
+      /agent-chat-scroll"\] div:has\(> :only-child > :only-child > \[data-testid="inline-review-peer-continuation"\]:only-child\) \{[^}]*margin-bottom: 0 !important/);
+  } finally { releaseUserCardStyles(owner, host); }
+  assert.equal(document.head.children.length, 0);
+});
+
 test("the native picker and gallery stay on one row with a full touch target", () => {
   const document = fakeDocument();
   const host = { document };

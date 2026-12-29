@@ -15,7 +15,7 @@ import { useHistorySource } from "./use-history-source";
 import { classifyLocalFileLink, compactQuotedImages, type LocalFileTarget } from "../shared/markdown-parse";
 import { CommentInput } from "./comment-input";
 import { useActivityMargins } from "./card-spacing";
-import { AgentMessageCard, agentMessageSchema, LocalReport } from "./agent-message";
+import { TimelinePeer, agentMessageSchema, LocalReport } from "./agent-message";
 import { MessageDisclosure, timestampLabel, useMessageDisclosure, type MessageCardProps } from "./message-disclosure";
 import { FileRequest } from "./panel";
 import { useCopy } from "./use-copy";
@@ -187,6 +187,17 @@ function useCoalescedStreamingText(text: string, phase: ReviewItemData["phase"])
   return phase === "complete" ? text : coalesced;
 }
 
+// Native refs exist only while this slice is mounted. A number identifies a
+// paragraph, a string identifies the actual comment card (including replies
+// whose original paragraph has moved).
+type Anchors = Map<string | number, View | Text>;
+function anchor(layouts: CommentLayouts | Anchors | undefined, id: number | string) {
+  if (layouts instanceof Map) return (view: Text | View | null) => {
+    if (view) layouts.set(id, view);
+    else layouts.delete(id);
+  };
+}
+
 function CommentCard({
   comment,
   theme,
@@ -198,13 +209,14 @@ function CommentCard({
   comment: ReviewComment;
   theme: PluginTheme;
   targetLabel?: string;
-  commentLayouts?: CommentLayouts;
+  commentLayouts?: CommentLayouts | Anchors;
   onEdit(trigger: EditorButton): void;
   onRemove(comment: ReviewComment): void;
 }) {
   const t = useReviewTranslation();
   const editButton = useRef<View>(null);
-  useLayoutEffect(() => commentLayouts?.attach(comment.id), [commentLayouts, comment.id]);
+  const layouts = commentLayouts instanceof Map ? undefined : commentLayouts;
+  useLayoutEffect(() => layouts?.attach(comment.id), [layouts, comment.id]);
   const sent = comment.status === "sent";
   const stale = useReviewReadStatus(sent ? undefined : comment.agentId) !== "ready";
   const surface = sent ? theme.colors.surface1 : theme.colors.surface2;
@@ -236,10 +248,10 @@ function CommentCard({
     [theme, sent, surface],
   );
   return (
-    <View style={styles.card}>
-      {commentLayouts && <View pointerEvents="none" aria-hidden style={StyleSheet.absoluteFill}
+    <View ref={anchor(commentLayouts, comment.id)} style={styles.card}>
+      {layouts && <View pointerEvents="none" aria-hidden style={StyleSheet.absoluteFill}
         onLayout={({ nativeEvent: { layout } }) =>
-          commentLayouts.measure(comment.id, layout.height + 2 * (styles.card.marginVertical + styles.card.borderWidth))} />}
+          layouts.measure(comment.id, layout.height + 2 * (styles.card.marginVertical + styles.card.borderWidth))} />}
       <View style={styles.header}>
         <Text style={styles.label}>
           {[t("yourComment"), targetLabel, sent ? t("sent") + " ✓" : t("pending")].filter(Boolean).join(" \u00b7 ")}
@@ -267,7 +279,7 @@ type ParagraphProps = {
   paragraph: string;
   reading?: ReadingRow;
   onToggleSection?: (id: number) => void;
-  commentLayouts?: CommentLayouts;
+  commentLayouts?: CommentLayouts | Anchors;
   gallery?: TimelineGallery;
   index: number;
   messageId: string | null;
@@ -301,7 +313,8 @@ const ReviewParagraph = memo(function ReviewParagraph(props: ParagraphProps) {
       tokens, theme, refs, selectable: platform === "web" ? undefined : platform !== "ios",
       localFileResolver: (url, options) => classifyLocalFileLink(url, { workspaceRoot, ...options }),
       onLocalFilePress: props.onLocalFilePress,
-    }, compact, (event?: unknown) => props.onCommentPress({ paragraphIndex: index, paragraphText: paragraph }, event));
+    }, compact, (event?: unknown) => props.onCommentPress({ paragraphIndex: index, paragraphText: paragraph }, event),
+    anchor(props.commentLayouts, index));
   }
   return <ParagraphWithBlocks {...props} compiled={compiled} />;
 });
@@ -469,7 +482,7 @@ function ParagraphWithBlocks({
   );
 
   return (
-    <View style={{ gap: 4, marginTop: 2 }}>
+    <View ref={anchor(commentLayouts, index)} style={{ gap: 4, marginTop: 2 }}>
       {platform === "web" ? (
         <Pressable
           style={{ cursor: "text", userSelect: "text" } as object}
@@ -1219,6 +1232,8 @@ export type ReviewSlice = {
   editor?: Editor | null;
   view?: View | null;
   onReveal?: (view: View) => void;
+  anchors?: Anchors;
+  onMount?: () => void;
 };
 
 export function useReplyReview({
@@ -1522,13 +1537,14 @@ export function useReplyReview({
   const commentResponse = () => openEditor({
     paragraphIndex: -1, paragraphText: shortenQuote(data.text), target: { kind: "response" }, draft: "", trigger: responseButton,
   });
+  const anchors = slice && (slice.anchors ??= new Map());
   const body = (
     <>
       {!offset && (editing?.target?.kind === "response" || responseComments.length > 0) ? <View style={{ gap: 4 }}>
         {editing?.target?.kind === "response" ? editorNode : null}
         {responseComments.map(comment => (
           <CommentCard key={comment.id} comment={comment} theme={theme} targetLabel={t("entireResponse")}
-            commentLayouts={reading.commentLayouts}
+            commentLayouts={anchors ?? reading.commentLayouts}
             onEdit={trigger => openEditor({ paragraphIndex: -1, paragraphText: comment.paragraphText, target: comment.target, draft: comment.text, original: comment, trigger })}
             onRemove={removeComment} />
         ))}
@@ -1543,7 +1559,7 @@ export function useReplyReview({
           paragraph={paragraph}
           reading={reading.rows?.[index]}
           onToggleSection={reading.rows ? reading.toggle : undefined}
-          commentLayouts={byParagraph.has(index + offset) ? reading.commentLayouts : undefined}
+          commentLayouts={anchors ?? (byParagraph.has(index + offset) ? reading.commentLayouts : undefined)}
           gallery={gallery}
           index={index + offset}
           messageId={data.messageId}
@@ -1567,7 +1583,7 @@ export function useReplyReview({
       {!resolved ? editorNode : null}
       {offset + paragraphs.length === all.length && unattachedComments.map(comment => (
         <CommentCard key={comment.id} comment={comment} theme={theme}
-          commentLayouts={reading.commentLayouts}
+          commentLayouts={anchors ?? reading.commentLayouts}
           targetLabel={comment.target ? `${targetLabel(comment.target, t)} · ${t("sourceChanged")}` : t("sourceChanged")}
           onEdit={trigger => openEditor({ ...comment, draft: comment.text, original: comment, trigger })}
           onRemove={removeComment} />
@@ -1617,7 +1633,7 @@ export function registerTimeline(
     version: 1,
     schema: agentMessageSchema,
     Component: props => (
-      <AgentMessageCard key={JSON.stringify([props.host.id, props.agentId, props.item.data.callId])} {...props} />
+      <TimelinePeer key={JSON.stringify([props.host.id, props.agentId, props.item.data.callId])} {...props} />
     ),
   }));
   cleanups.push(client.addTimelineRenderer({

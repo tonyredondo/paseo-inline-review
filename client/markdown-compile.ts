@@ -1,3 +1,5 @@
+import { hashText } from "../shared/assistant.ts";
+export { completedSourceKey } from "../shared/assistant.ts";
 import { parseBlocks, parseInline, type Block, type InlineToken } from "../shared/markdown-parse.ts";
 import { isReferenceSnapshot } from "./markdown-stream.ts";
 
@@ -22,20 +24,6 @@ const MAX_CACHE_CHARACTERS = 2_000_000;
 let cachedCharacters = 0;
 let hits = 0;
 let misses = 0;
-
-function hashText(text: string): string {
-  let hash = 2166136261;
-  for (let index = 0; index < text.length; index += 1) {
-    hash ^= text.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `${text.length}:${(hash >>> 0).toString(16)}`;
-}
-
-/** Stable across virtualization, scoped to one agent by the comment store. */
-export function completedSourceKey(timestamp: number, text: string): string {
-  return `row:${timestamp}:${hashText(text)}`;
-}
 
 function referenceTable(refs: Map<string, string>) {
   const cached = tables.get(refs);

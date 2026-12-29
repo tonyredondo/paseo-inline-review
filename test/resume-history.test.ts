@@ -4,12 +4,254 @@ import { createResumeSearch, type HistorySource } from "../client/resume-history
 import { historyPage, projectHistory, publishHistory } from "../server/history.ts";
 import { historyPageRpc, historyUpdates, type HistoryPage, type HistoryUpdate } from "../shared/history.ts";
 import { rememberCardPage, registerHistory, subscribeHistory } from "../client/history-subscription.ts";
+import { collectResources, groupPeers, resultOnly, splitPending } from "../client/reader-tools.ts";
+import { completedSourceKey } from "../shared/assistant.ts";
+import { reviewCommentSchema } from "../shared/review.ts";
+import type { ReaderRow } from "../client/resume-history.ts";
+import { readingMark, resumeOffer, updateMarks } from "../client/reader-mark.ts";
 
 type Page = Awaited<ReturnType<HistorySource["refetch"]>>;
 type Entry = HistoryPage["entries"][number];
 const prompt = (seq: number, text: string): Entry => ({ seqEnd: seq, item: { type: "user_message", text } });
 const reply = (seq: number, text: string): Entry => ({ seqEnd: seq, item: { type: "assistant_message", text } });
 const tool = (seq: number): Entry => ({ seqEnd: seq, item: { type: "tool_call", status: "completed" } });
+
+test("a bookmark stores no content, survives new prompts and never crosses a host, agent, or rewind", () => {
+  const rows: ReaderRow[] = [
+    { seq: 1, kind: "user", text: "private question" },
+    { seq: 3, kind: "reply", text: "private answer", timestamp: "2026-01-02T03:04:05Z" },
+    { seq: 5, kind: "peer", text: "private report" },
+  ];
+  const mark = readingMark("host", "a", "e", rows[0], rows[1], 7);
+  assert.doesNotMatch(JSON.stringify(mark), /private/);
+  assert.deepEqual(resumeOffer([mark], "host", "a", "e", rows), { mark, count: 1 });
+  const seen = readingMark("host", "a", "e", rows[0], rows[1], 7, rows[2].seq);
+  assert.deepEqual(resumeOffer([seen], "host", "a", "e", rows), { mark: seen, count: 0 });
+  assert.equal(updateMarks([mark], seen)[0], seen);
+  assert.equal(resumeOffer([seen], "host", "a", "e", [...rows, { seq: 9, kind: "reply", text: "new" }])?.count, 1);
+  assert.deepEqual(resumeOffer([mark], "host", "a", "e", [{ ...rows[0], seq: 9 }]), { mark });
+  for (const [host, agent, epoch] of [["other", "a", "e"], ["host", "b", "e"], ["host", "a", "rewound"]]) {
+    assert.equal(resumeOffer([mark], host, agent, epoch, rows), undefined);
+  }
+  assert.equal(resumeOffer([mark], "host", "a", "e", [rows[0], { ...rows[1], text: "changed" }]), undefined);
+  assert.equal(updateMarks([mark], { ...mark, time: mark.time + 100 }).length, 1);
+  const stored = updateMarks(Array.from({ length: 60 }, (_, i) => ({ ...mark, agent: String(i) })), mark);
+  assert.ok(stored.length <= 32);
+  assert.equal(stored[0], mark);
+  assert.equal(updateMarks(stored, { ...mark, time: mark.time + 5 }), stored);
+});
+
+test("a growing reply keeps the original paragraph only when the saved prefix still matches", () => {
+  const prompt: ReaderRow = { seq: 1, kind: "user", text: "question" };
+  const reply: ReaderRow = { seq: 2, kind: "reply", messageId: "reply", text: "One\n\nTwo" };
+  const mark = readingMark("host", "a", "e", prompt, reply, 1);
+  const more = { ...reply, seq: 5, text: reply.text + "\n\nThree" };
+  const offer = (row: ReaderRow) => resumeOffer([mark], "host", "a", "e", [prompt, row,
+    { seq: 7, kind: "reply", text: "Next message" }]);
+  assert.equal(offer(more)?.mark.seq, 5);
+  assert.equal(offer(more)?.mark.paragraph, 1);
+  assert.equal(offer(more)?.count, 1);
+  assert.equal(offer({ ...more, text: "Different answer" }), undefined);
+  assert.equal(offer({ ...more, messageId: "replacement" }), undefined);
+  assert.equal(offer({ ...more, seq: 2, text: "One" }), undefined);
+});
+
+test("reader groups never cross a reply or error and result mode keeps the prompt and failures", () => {
+  const peer = (seq: number): ReaderRow => ({ seq, text: "report " + seq, kind: "peer", sender: { id: "p" } });
+  const rows: ReaderRow[] = [
+    { seq: 1, kind: "user", text: "Review:", images: [{ path: "/cover", alt: "x" }] },
+    peer(2), peer(4), { seq: 5, kind: "reply", text: "progress" }, peer(6),
+    { seq: 8, kind: "error", text: "error" }, peer(9), peer(10), { seq: 11, kind: "reply", text: "ready", result: true },
+  ];
+  const grouped = groupPeers(rows);
+  assert.deepEqual(grouped.map(item => item.seq), [1, 2, 5, 6, 8, 9, 11]);
+  assert.deepEqual(grouped[1].deliveries?.map(d => d.text), ["report 2", "report 4"]);
+  assert.equal(grouped[3], rows[4]);
+  assert.deepEqual(grouped.filter(resultOnly), [rows[0], rows[5], rows[8]]);
+  assert.equal(rows[1].text, "report 2");
+  assert.ok(!("deliveries" in rows[1]));
+  assert.equal(groupPeers(grouped.filter(resultOnly))[0], rows[0]);
+});
+
+test("block resources follow Markdown, group photos and ignore code, false positives and foreign paths", () => {
+  const rows: ReaderRow[] = [
+    { seq: 1, kind: "user", text: "", images: [{ alt: "photo", path: "/photo" }] },
+    { seq: 2, kind: "reply", text: [
+      "[![Cover](./Imagen)](https://docs.example.com) ![cover](./Imagen) ![photo](/photo)",
+      "", "**[video](demo.mp4)** and [notes][pdf].", "", "[pdf]: ./notes.pdf",
+      "", "```js", "const file = '/secret.txt'; // https://code.example.org", "```",
+      "", "| file | other |", "| --- | --- |", "| `src/x.ts:42` | [notes](notes.pdf) |",
+      "", "<details><summary>More</summary>", "", "- [preview](http://localhost:5000)", "", "</details>",
+      "", "`cat release.md` [unsafe](javascript:alert(1))",
+    ].join("\n") },
+    { seq: 3, kind: "peer", text: "file:///etc/hidden [leak](host.txt) ![file](/private) https://public.example.org",
+      sender: { id: "a", serverId: "other" } },
+    { seq: 4, kind: "peer", text: "[report](host.txt)", sender: { id: "a" } },
+  ];
+  const assets = collectResources(rows, "host", "/workspace", new Map([["a", "/sender"]]));
+  assert.deepEqual(assets.map(a => [a.kind, typeof a.target === "string" ? a.target : a.target.path]), [
+    ["image", "/photo"], ["image", "/workspace/Imagen"], ["link", "https://docs.example.com"],
+    ["media", "/workspace/demo.mp4"], ["file", "/workspace/notes.pdf"], ["file", "/workspace/src/x.ts"],
+    ["link", "http://localhost:5000"], ["link", "https://public.example.org"], ["file", "/sender/host.txt"],
+  ]);
+  assert.deepEqual(assets[5].target, { path: "/workspace/src/x.ts", lineStart: 42, lineEnd: undefined });
+});
+
+test("standalone provider images, inline photos and the home directory are discoverable without a file suffix", () => {
+  const uri = "data:image/png;base64,AAAA";
+  const rows: ReaderRow[] = [
+    { seq: 1, kind: "reply", text: "![Imagen](Imagen)" },
+    { seq: 2, kind: "reply", text: "`~`" },
+    { seq: 3, kind: "reply", text: "![Chart](" + uri + ") ![Broken](data:image/png;base64,AAA…)" },
+    { seq: 4, kind: "reply", text: "![Web](https://img.example.org/image.png)" },
+    { seq: 5, kind: "peer", text: "http://localhost:3000 ![Local](http://127.0.0.1:8080/private)",
+      sender: { id: "p", serverId: "foreign" } },
+  ];
+  assert.deepEqual(collectResources(rows, "this", "/work").map(row => [row.kind, row.title,
+    typeof row.target === "string" ? row.target : row.target.path]), [
+    ["image", "Imagen", "/work/Imagen"], ["file", "~", "~"], ["image", "Chart", uri],
+    ["image", "Web", "https://img.example.org/image.png"],
+  ]);
+});
+
+test("pending jumps match stable identifiers or anonymous sources and ignore sent comments", () => {
+  const rows: ReaderRow[] = [{ seq: 1, kind: "user", text: "ask" },
+    { seq: 2, kind: "reply", text: "work", messageId: "a" },
+    { seq: 3, kind: "reply", text: "ok", timestamp: "2026-01-02T03:04:05Z" }];
+  const base = reviewCommentSchema.parse({ id: "1", status: "pending", agentId: "a", messageId: "a",
+    paragraphIndex: 0, paragraphText: "work", text: "fix", createdAt: "2026-12-01" });
+  const other = { ...base, id: "2", messageId: "old" };
+  const anonymous = { ...base, id: "3", messageId: null, sourceKey: completedSourceKey(Date.parse(rows[2].timestamp!), "ok") };
+  const unknown = { ...anonymous, id: "4", sourceKey: null };
+  const { here, elsewhere } = splitPending(rows, [base, other, anonymous, unknown, { ...base, status: "sent" }]);
+  assert.deepEqual(here, [base, anonymous]);
+  assert.deepEqual(elsewhere, [other, unknown]);
+});
+
+test("the results filter keeps only answers that close a turn, including across sparse pages", async () => {
+  const turn = (id: string, entry: Entry) => ({ ...entry, turnId: id });
+  const entries = [
+    prompt(1, "question"), turn("one", reply(2, "working")), turn("one", tool(3)),
+    turn("one", reply(4, "first result")), turn("two", reply(5, "not a result")),
+    ...Array.from({ length: 205 }, (_, i) => turn("two", tool(i + 6))),
+    turn("three", reply(211, "second result")), turn("active", reply(212, "in progress")),
+  ];
+  for (const status of ["running", "idle"]) {
+    const raw = history(entries).source;
+    const search = createResumeSearch({ async refetch(options) {
+      const page = await raw.refetch(options);
+      return historyPageRpc.output.parse(JSON.parse(JSON.stringify(projectHistory(historyPageRpc.output.parse({ ...page, agent: { status } }),
+        "reader", options.cursor))));
+    } }, "a");
+    const block = await search.read();
+    assert.equal(block.kind, "ready");
+    assert.deepEqual(block.rows.filter(row => row.result).map(row => row.seq), status === "running" ? [4, 211] : [4, 211, 212]);
+    assert.equal(block.rows.length, 6);
+  }
+});
+
+test("results ignore invisible separators and never promote a progress note before an error", async () => {
+  const entries = [
+    prompt(1, "ask"), { ...reply(2, "done"), turnId: "ok" }, { ...reply(3, "---"), turnId: "ok" },
+    { ...reply(4, "getting started"), turnId: "failed" },
+    { seqEnd: 5, turnId: "failed", item: { type: "error", message: "no access" } },
+  ];
+  const { source } = history(entries);
+  const { first } = readerHost(source);
+  for (const data of [source, { refetch: () => first([]) }]) {
+    const block = await createResumeSearch(data, "a").read();
+    assert.equal(block.kind, "ready");
+    assert.deepEqual(block.rows.filter(resultOnly).map(row => row.text), ["ask", "done", "no access"]);
+  }
+});
+
+test("a forward jump to an evicted block keeps its original tool and running boundaries", async () => {
+  for (const running of [false, true]) {
+    const entries = [prompt(1, "first"), prompt(2, "next"), reply(3, "a".repeat(132 * 1024))];
+    if (!running) entries.push(tool(4));
+    const { source } = history(entries);
+    const { first, paseo } = readerHost({ async refetch(options) {
+      return { ...await source.refetch(options), agent: { status: running ? "running" : "idle" } };
+    } });
+    const search = createResumeSearch({ async refetch(options) {
+      if (options.direction === "tail") return first([]);
+      return historyPage(historyPageRpc.input.parse({ ...options, view: "reader", agentId: "a" }), { paseo });
+    } }, "a");
+    const latest = await search.read();
+    assert.equal(latest.kind, "ready");
+    assert.deepEqual(latest.rows.filter(resultOnly).map(row => row.seq), [2]);
+    assert.equal((await search.read("previous")).kind, "ready");
+    entries.push(reply(5, "sent later"));
+    const again = await search.read("next");
+    assert.equal(again.kind, "ready");
+    assert.deepEqual(again.rows.map(row => row.seq), [2, 3]);
+    assert.deepEqual(again.rows.filter(resultOnly).map(row => row.seq), [2]);
+  }
+});
+
+test("a late message ID does not break anonymous comments or force a second download", async () => {
+  const text = "formerly anonymous", timestamp = "2026-02-02T00:00:00Z";
+  const entries = [prompt(1, "old"), { seqEnd: 2, timestamp,
+    item: { type: "assistant_message", text, messageId: "confirmed" } }, prompt(3, "latest")];
+  const { source, calls } = history(entries);
+  const search = createResumeSearch(source, "a");
+  await search.read();
+  const target = await search.read({ sourceKey: completedSourceKey(Date.parse(timestamp), text) });
+  assert.equal(target.kind, "ready");
+  assert.equal(target.position.seq, 1);
+  await search.read("next");
+  const before = calls.length;
+  assert.equal((await search.read({ messageId: "confirmed" })).kind, "ready");
+  assert.equal(calls.length, before);
+});
+
+test("jumping to an older pending comment downloads only the matching block and keeps both arrows", async () => {
+  const entries = Array.from({ length: 70 }, (_, i) => [prompt(i * 2 + 1, "question " + i),
+    { seqEnd: i * 2 + 2, item: { type: "assistant_message", text: "answer " + i, messageId: "reply-" + i } }]).flat();
+  const timeline = history(entries).source;
+  const paseo = { agents: { ref: () => ({ timeline }) } } as unknown as Parameters<typeof historyPage>[1]["paseo"];
+  const wire: string[] = [];
+  const search = createResumeSearch({ async refetch(options) {
+    const page = await historyPage(historyPageRpc.input.parse({ ...options, view: "reader", agentId: "a" }), { paseo });
+    wire.push(JSON.stringify(page));
+    return historyPageRpc.output.parse(JSON.parse(wire.at(-1)!));
+  } }, "a");
+  assert.equal((await search.read()).kind, "ready");
+  const target = await search.read({ messageId: "reply-4" });
+  assert.equal(target.kind, "ready");
+  assert.equal(target.rows[0].text, "question 4");
+  assert.equal(wire.length, 2, "one opening and one jump when the daemon already has the destination block");
+  assert.doesNotMatch(wire.join(""), /answer 30|question 55|reply-22/);
+  assert.equal((await search.read({ messageId: "deleted" })).kind, "missing");
+  for (const [step, seq] of [["next", 11], ["previous", 9], ["previous", 7], [{ prompt: 119 }, 119], ["next", 121]] as const) {
+    const result = await search.read(step);
+    assert.equal(result.kind, "ready");
+    assert.equal(result.rows[0].seq, seq);
+  }
+});
+
+test("a jump never returns the last fragment of a block or skips the first half on page boundaries", async () => {
+  const entries = [
+    prompt(1, "old"), { ...reply(2, "target"), item: { ...reply(2, "target").item, messageId: "note" } },
+    ...Array.from({ length: 244 }, (_, i) => tool(i + 3)), reply(247, "last"),
+    prompt(248, "newer"), reply(249, "skip me"), prompt(250, "latest"),
+  ];
+  const { source } = history(entries);
+  const { paseo } = readerHost(source);
+  const wire: HistoryPage[] = [];
+  const search = createResumeSearch({ async refetch(options) {
+    const page = await historyPage(historyPageRpc.input.parse({ ...options, view: "reader", agentId: "a" }), { paseo });
+    wire.push(historyPageRpc.output.parse(JSON.parse(JSON.stringify(page))));
+    return wire.at(-1)!;
+  } }, "a");
+  await search.read();
+  const jump = await search.read({ messageId: "note" });
+  assert.equal(jump.kind, "ready");
+  assert.deepEqual(jump.rows.map(row => row.text), ["old", "target", "last"]);
+  assert.doesNotMatch(JSON.stringify(wire), /skip me/);
+  assert.equal(jump.position.next?.seq, 248);
+  assert.equal(jump.position.next?.next?.seq, 250);
+});
 
 test("live delivery waits for agent membership, strips tool output and preserves every card sequence and lifecycle boundary", async () => {
   for (const view of ["cards", "reader"] as const) {
@@ -65,6 +307,27 @@ test("live delivery waits for agent membership, strips tool output and preserves
     assert.equal(stopped, 1);
     assert.equal(sent.length, count);
   }
+});
+
+test("finishing an already visible response notifies the reader once without sending the text again", async () => {
+  const controller = new AbortController();
+  const out: HistoryUpdate[] = [];
+  let emit!: (message: object) => void;
+  const timeline = { subscribe(handler: typeof emit) {
+    emit = handler;
+    return Object.assign(() => {}, { ready: Promise.resolve() });
+  } };
+  await publishHistory({ agentId: "a", view: "reader" }, {
+    paseo: { agents: { ref: () => ({ timeline }) } } as unknown as Parameters<typeof publishHistory>[1]["paseo"],
+    signal: controller.signal, async push(value) {
+      out.push(value);
+      if (value.type !== "ready") return;
+      emit({ agentId: "a", event: { type: "turn_completed" } });
+      emit({ agentId: "a", event: { type: "turn_completed" } });
+      controller.abort();
+    },
+  });
+  assert.deepEqual(out, [{ type: "ready" }, { type: "updated" }]);
 });
 
 test("history subscriptions are scoped by installation and reconcile lost membership before resuming", async () => {

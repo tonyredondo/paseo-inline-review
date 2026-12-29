@@ -1,6 +1,6 @@
 import { useAgent, useAgents, useHosts, type AgentRef } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View, type StyleProp, type TextStyle } from "react-native";
 import { z } from "zod";
 import { classifyLocalFileLink, type LocalFileTarget } from "../shared/markdown-parse";
@@ -9,6 +9,9 @@ import { MessageDisclosure, useMessageDisclosure, type MessageCardProps } from "
 import { FileRequest } from "./panel";
 import { useReviewTranslation } from "./translations";
 import { useCopy } from "./use-copy";
+import type { PeerDelivery } from "./peer-groups";
+import { getPeerGroup, retainTurnIndex, subscribePeerGroup, turnFinalScopeKey } from "./turn-final-store";
+import { useHistorySource } from "./use-history-source";
 
 export const agentMessageSchema = z.object({
   callId: z.string(),
@@ -18,6 +21,51 @@ export const agentMessageSchema = z.object({
 
 type Props = MessageCardProps<z.output<typeof agentMessageSchema>>;
 type RowProps = Props & { open: boolean; setOpen(open: boolean): void };
+
+export function TimelinePeer(props: Props) {
+  const { agentId, host, item, timestamp } = props;
+  const scope = turnFinalScopeKey(host.id, agentId);
+  const timeline = useHistorySource(agentId);
+  const { sender: { id, title, serverId }, text, callId } = item.data;
+  const time = timestamp.getTime();
+  const delivery = useMemo(() => ({ callId, time, sender: { id, title, serverId }, text }),
+    [callId, time, id, title, serverId, text]);
+  const listen = useCallback((notify: () => void) => {
+    const release = retainTurnIndex(scope, timeline());
+    const stop = subscribePeerGroup(scope, delivery, notify);
+    return () => { stop(); release(); };
+  }, [scope, timeline, delivery]);
+  const group = useSyncExternalStore(listen, () => getPeerGroup(scope, delivery));
+  if (group === null) return <View testID="inline-review-peer-continuation" collapsable={false} style={{ height: 1 }} />;
+  return group ? <PeerGroup {...props} deliveries={group} /> : <AgentMessageCard {...props} />;
+}
+
+export function PeerGroup({ deliveries, ...props }: Props & { deliveries: PeerDelivery[] }) {
+  const [open, setOpen] = useState(false);
+  const [limit, setLimit] = useState(12);
+  const t = useReviewTranslation();
+  const row = useMessageDisclosure("peer", props, deliveries[0].callId, open, setOpen);
+  const names = useMemo(() => {
+    const distinct = new Set<string>();
+    for (const { sender } of deliveries) distinct.add(sender.title?.trim() || sender.id);
+    const labels = [...distinct];
+    if (labels.length > 3) labels.splice(2, labels.length - 2, "+" + (labels.length - 2));
+    return labels.join(" · ");
+  }, [deliveries]);
+  return <MessageDisclosure row={{ ...row, timestamp: new Date(deliveries[deliveries.length - 1].time) }}
+    title={t("peerCount", { count: deliveries.length })} peers={names}>
+    {open && <View style={{ paddingVertical: 4 }}>
+      {deliveries.slice(0, limit).map(data => (
+        <AgentMessageCard key={data.callId} {...props} inReader timestamp={new Date(data.time)}
+          item={{ ...props.item, data }} />
+      ))}
+      {limit < deliveries.length && <Pressable accessibilityRole="button" onPress={() => setLimit(n => n + 12)}
+        style={{ minHeight: 44, justifyContent: "center" }}>
+        <Text style={{ color: row.ink, fontSize: props.theme.fontSize?.base ?? 14 }}>{t("morePeers")}</Text>
+      </Pressable>}
+    </View>}
+  </MessageDisclosure>;
+}
 
 export function AgentMessageCard(props: Props) {
   // A sender may go offline while the recipient is reading the message.

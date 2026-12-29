@@ -117,9 +117,10 @@ type InlineProps = {
 
 /** A plain review paragraph is already a text press target. It needs no
  * block containers, separate press responder or comment layout. */
-export function renderReviewLine(props: Omit<InlineProps, "styles">, compact: boolean, press: (event: unknown) => void) {
+export function renderReviewLine(props: Omit<InlineProps, "styles">, compact: boolean, press: (event: unknown) => void,
+  anchor?: (view: Text | null) => void) {
   const styles = markdownStyles(props.theme, compact);
-  return <Text style={styles.reviewLine} selectable={props.selectable} onPress={press}
+  return <Text ref={anchor} style={styles.reviewLine} selectable={props.selectable} onPress={press}
     {...(Platform.OS === "web" && { tabIndex: 0 })}>
     {renderInline({ ...props, styles })}
   </Text>;

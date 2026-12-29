@@ -1,5 +1,6 @@
 import { defineRpc, defineSubscription, type SubscriptionEvent } from "@getpaseo/plugin";
 import { z } from "zod";
+import { completedSourceKey, visibleReplyText } from "./assistant.ts";
 
 const cursor = z.object({ epoch: z.string(), seq: z.number() });
 const optionalText = z.string().optional();
@@ -7,6 +8,13 @@ const receipt = z.string().length(43);
 export const READER_PAGES = 12;
 export const READER_LIMIT = 200;
 const pageCount = z.number().int().min(1).max(READER_PAGES);
+// Seek by identity only. Never send the user's comment or its quoted text.
+const destination = z.union([
+  z.object({ prompt: z.number().int() }),
+  z.object({ messageId: z.string().min(1) }),
+  z.object({ sourceKey: z.string().min(1) }),
+]);
+export type ReaderDestination = z.output<typeof destination>;
 const entry = z.object({
   seqStart: z.number().optional(), seqEnd: z.number(), timestamp: optionalText, turnId: optionalText,
   item: z.object({
@@ -27,17 +35,51 @@ export const historyPageRpc = defineRpc({
     direction: z.enum(["tail", "before"]), cursor: cursor.optional(),
     limit: z.number().int().min(1).max(200), wholeTurns: z.boolean().optional(),
     receipt: z.boolean().optional(), readerPages: pageCount.optional(),
+    find: destination.optional(),
   }),
   output: z.object({
     agentId: z.string(), epoch: z.string(), startCursor: cursor.nullable(), hasOlder: z.boolean(),
     reset: z.boolean().optional(), gap: z.boolean().optional(), staleCursor: z.boolean().optional(),
     agent: z.object({ status: optionalText }).nullish(), entries: z.array(entry),
     receipt: receipt.optional(), pages: pageCount.optional(),
+    route: z.object({ prompts: z.array(z.number()), found: z.boolean() }).optional(),
+    ends: z.array(z.tuple([z.string(), z.number().nullable()])).optional(),
+    running: z.boolean().optional(), through: z.number().optional(),
   }),
 });
 
 export type HistoryPage = z.output<typeof historyPageRpc.output>;
 export type HistoryRequest = z.output<typeof historyPageRpc.input>;
+
+// A turn may finish after the final text has already arrived. The reader
+// needs to recheck the result even when no further message is appended.
+export function readerChanged({ type, item }: {
+  type: string; item?: { type: string; agentMessage?: { event: string } | null };
+}) {
+  return type === "updated" || type === "turn_completed" || type === "turn_failed" || type === "turn_canceled" ||
+    (type === "timeline" && (item?.type === "user_message" || item?.type === "assistant_message" ||
+      item?.type === "error" || (item?.type === "tool_call" && item.agentMessage?.event === "message")));
+}
+
+type ReaderEvent = { seqEnd: number; timestamp?: string; turnId?: string;
+  item: { type: string; messageId?: string; text?: string } };
+
+export function atDestination({ item, timestamp, seqEnd }: ReaderEvent, target: ReaderDestination) {
+  if ("prompt" in target) return item.type === "user_message" && seqEnd === target.prompt;
+  if (item.type !== "assistant_message") return false;
+  if ("messageId" in target) return item.messageId === target.messageId;
+  return completedSourceKey(Date.parse(timestamp ?? ""), visibleReplyText(item.text ?? "")) === target.sourceKey;
+}
+
+// Visit newest first. As in the chat, a tool after the last answer rules
+// it out, even when the tool is filtered from the wire or in a later page.
+// Anonymous turns share the enclosing user block.
+export function collectTurnEnd(ends: Map<string, number | null>, { item, turnId, seqEnd }: ReaderEvent) {
+  const key = turnId || "";
+  if (ends.has(key)) return;
+  if (item.type === "tool_call" || item.type === "error") ends.set(key, null);
+  else if (item.type === "assistant_message" && visibleReplyText(item.text ?? "")) ends.set(key, seqEnd);
+}
 
 // Only the common reader fields can cross from the chat index. A delivery
 // or error between these rows will make the daemon send the full passage.

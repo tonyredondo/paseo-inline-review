@@ -844,6 +844,24 @@ test("user attachment viewers open the selected daemon image without adding anot
   } finally { scope.dispose(); hooks.platform.OS = "web"; }
 });
 
+test("the block viewer does not load external photos while viewing a local file", () => {
+  const images = ["/local/image.png", "https://example.com/a.png", "https://example.com/b.png"].map(
+    url => ({ type: "image", url, alt: "preview" }));
+  for (const initialIndex of [0, 1]) {
+    const scope = new HookScope();
+    try {
+      const tree = scope.render(module.exports.ImageGallery, { images, theme, compact: true, viewerOnly: true,
+        initialIndex, resolveFile: classifyLocalFileLink });
+      const strip = descendants(tree).find(el => el.props.data === images)!;
+      const previews = images.map((item, index) => {
+        const tile = (strip.props.renderItem as Component)({ item, index });
+        return descendants(tile).find(el => typeof el.type === "function" && el.type.name === "ImagePreview")!.props.enabled;
+      });
+      assert.deepEqual(previews, [true, initialIndex === 1, false]);
+    } finally { scope.dispose(); }
+  }
+});
+
 test("expanded galleries download the selected original in bounded chunks while navigation stays usable", async () => {
   for (const compact of [true, false]) {
     hooks.platform.OS = "web";

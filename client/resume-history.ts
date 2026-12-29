@@ -1,11 +1,15 @@
 import type { UserImageResult } from "../shared/review.ts";
-import { checkHistoryPage, HistoryChanged, READER_LIMIT, READER_PAGES } from "../shared/history.ts";
-import { visibleReplyText } from "./turn-final-store.ts";
+import {
+  atDestination, checkHistoryPage, collectTurnEnd, HistoryChanged, READER_LIMIT, READER_PAGES,
+  type HistoryPage, type ReaderDestination,
+} from "../shared/history.ts";
+import { completedSourceKey, visibleReplyText } from "../shared/assistant.ts";
 
 type Cursor = { epoch: string; seq: number };
 type Sender = { id: string; title?: string; serverId?: string };
 type Entry = {
   seqEnd: number;
+  turnId?: string;
   timestamp?: string;
   item: {
     type: string;
@@ -18,9 +22,11 @@ type Entry = {
   };
 };
 export type HistorySource = {
-  refetch(input: { direction: "tail" | "before"; cursor?: Cursor; projection: "projected"; limit: number; readerPages?: number }): Promise<{
+  refetch(input: { direction: "tail" | "before"; cursor?: Cursor; projection: "projected"; limit: number;
+    readerPages?: number; find?: ReaderDestination }): Promise<{
     agentId: string; epoch: string; hasOlder: boolean; startCursor: Cursor | null;
     reset?: boolean; gap?: boolean; staleCursor?: boolean; entries: Entry[]; pages?: number;
+    ends?: HistoryPage["ends"]; running?: boolean; through?: number; agent?: HistoryPage["agent"]; route?: HistoryPage["route"];
   }>;
 };
 
@@ -29,16 +35,23 @@ export type ReaderRow = {
   timestamp?: string;
   text: string;
   kind: "user" | "reply" | "peer" | "error";
+  result?: boolean;
   images?: UserImageResult["images"];
   messageId?: string;
   sender?: Sender;
 };
-// Only numeric boundaries and the timeline epoch survive eviction. "until"
-// is exclusive, so a new prompt cannot make Forward skip a visited block.
-export type ReaderPosition = Cursor & { until: number; next?: ReaderPosition };
+// Keep only snapshot boundaries and status on eviction. "until" includes
+// trailing hidden tools, so Forward cannot turn progress into a final answer.
+export type ReaderPosition = Cursor & { until: number; running?: boolean; next?: ReaderPosition };
 export type ReaderDirection = "previous" | "next";
+export type ReaderStep = ReaderDirection | ReaderDestination;
 type Block = { kind: "ready"; epoch: string; rows: ReaderRow[]; position: ReaderPosition; hasPrevious: boolean };
-export type SearchResult = { kind: "empty" | "older" | "cancelled" } | Block;
+export type SearchResult = { kind: "empty" | "older" | "cancelled" | "missing" } | Block;
+
+export function matchesReply(row: ReaderRow, target: { messageId?: string | null; sourceKey?: string | null }) {
+  return row.kind === "reply" && (target.messageId != null ? row.messageId === target.messageId
+    : !!target.sourceKey && completedSourceKey(Date.parse(row.timestamp ?? ""), row.text) === target.sourceKey);
+}
 
 function message({ seqEnd: seq, timestamp, item }: Entry): ReaderRow | null {
   if (item.type === "user_message") return {
@@ -64,16 +77,20 @@ function message({ seqEnd: seq, timestamp, item }: Entry): ReaderRow | null {
  */
 export function createResumeSearch(timeline: HistorySource, agentId: string, restore?: ReaderPosition) {
   let position = restore;
+  let latest = restore;
+  while (latest?.next) latest = latest.next;
   let firstPrompt: number | undefined;
   let cancelled = false, reading = false;
   let pending: ReturnType<typeof start> | undefined;
   const recent = new Map<number, Block>();
-  function start(direction?: ReaderDirection) {
-    const target = direction === "previous" ? undefined : direction === "next" ? position?.next : restore;
+  function start(direction?: ReaderStep) {
+    const find = typeof direction === "object" ? direction : undefined;
+    const target = find ? latest : direction === "previous" ? undefined : direction === "next" ? position?.next : restore;
     const next = direction === "previous" ? position : target?.next;
     const cursor = target ? { epoch: target.epoch, seq: target.until }
       : next ? { epoch: next.epoch, seq: next.seq } : undefined;
-    return { direction, cursor, until: cursor?.seq, next, target, rows: [] as ReaderRow[] };
+    return { direction, cursor, until: cursor?.seq, next, target: find ? undefined : target, find, rows: [] as ReaderRow[],
+      ends: new Map<string, number | null>(), running: target?.running ?? false };
   }
   // Keep the last few small blocks in this panel only. Never cache mounted
   // cells, editors or image data. Large reports can be read by cursor again.
@@ -90,23 +107,65 @@ export function createResumeSearch(timeline: HistorySource, agentId: string, res
     if (recent.size > 4) recent.delete(recent.keys().next().value!);
   }
   async function scan(request: ReturnType<typeof start>): Promise<SearchResult> {
-    const { rows, target, until, next } = request;
-    const cached = until === undefined ? undefined : recent.get(until);
-    if (cached) return cached;
+    const { rows, target, ends } = request;
     let remaining = READER_PAGES;
     while (remaining > 0) {
       if (cancelled) return { kind: "cancelled" };
-      const { cursor } = request;
+      const { cursor, until, find } = request;
+      const cached = until === undefined ? undefined : recent.get(until);
+      if (cached && !find) return cached;
+      if (find) {
+        for (const block of recent.values()) {
+          if ("prompt" in find ? block.position.seq === find.prompt : block.rows.some(row => matchesReply(row, find))) return block;
+        }
+      }
       const page = await timeline.refetch({
         direction: cursor ? "before" : "tail", cursor, limit: READER_LIMIT, projection: "projected",
-        ...(cursor && { readerPages: remaining }),
+        ...(cursor && { readerPages: remaining }), ...(find && { find }),
       });
       if (cancelled) return { kind: "cancelled" };
       checkHistoryPage(page, agentId, cursor);
       remaining -= page.pages ?? 1;
+      if (find && cursor) {
+        // Older daemons and native timelines can return an ordinary page
+        // instead of the compact route. Apply exactly the same boundaries.
+        const prompts = page.route?.prompts ?? [];
+        let found = page.route?.found;
+        if (!page.route) for (let i = page.entries.length - 1; i >= 0; i--) {
+          const entry = page.entries[i];
+          if (entry.seqEnd >= cursor.seq) continue;
+          if (atDestination(entry, find)) { found = true; break; }
+          if (entry.item.type === "user_message") prompts.push(entry.seqEnd);
+        }
+        for (const seq of prompts) {
+          if (seq >= request.until! || seq >= cursor.seq) throw new HistoryChanged("Invalid reader route");
+          request.next = seq === latest?.seq ? latest : { epoch: cursor.epoch, seq, until: request.until!, next: request.next };
+          request.until = seq;
+          request.running = false;
+        }
+        if (found) {
+          request.find = undefined;
+          if (!page.route || !page.entries.length) {
+            request.cursor = { epoch: cursor.epoch, seq: request.until! };
+            continue;
+          }
+        } else {
+          if (!page.hasOlder) return { kind: "missing" };
+          if (!page.startCursor) throw new HistoryChanged("Missing timeline cursor");
+          request.cursor = page.startCursor;
+          continue;
+        }
+      }
+      if (!cursor) {
+        request.running = !!page.running || page.agent?.status === "running" || page.agent?.status === "initializing";
+        const tail = page.through ?? page.entries.at(-1)?.seqEnd;
+        if (tail !== undefined) request.until = tail + 1;
+      }
+      if (page.ends) for (const [id, seq] of page.ends) if (!ends.has(id)) ends.set(id, seq);
       for (let i = page.entries.length - 1; i >= 0; i--) {
         const entry = page.entries[i];
         if (cursor && entry.seqEnd >= cursor.seq) continue;
+        if (!page.ends) collectTurnEnd(ends, entry);
         const row = message(entry);
         if (!row) continue;
         rows.push(row);
@@ -117,13 +176,17 @@ export function createResumeSearch(timeline: HistorySource, agentId: string, res
           // previous user message was filtered out of the same page.
           let hasPrevious = page.hasOlder || (i === 0 && (page.startCursor?.seq ?? row.seq) < row.seq);
           for (let j = i - 1; !hasPrevious && j >= 0; j--) hasPrevious = page.entries[j].item.type === "user_message";
-          const location = target ?? { epoch, seq: row.seq, until: until ?? rows[0].seq + 1, next };
+          const location = target ?? { epoch, seq: row.seq, until: request.until ?? rows[0].seq + 1, next: request.next,
+            ...(request.running && { running: true }) };
+          const outcomes = new Set(ends.values());
+          if (request.running) outcomes.delete(ends.values().next().value ?? null);
+          for (const reply of rows) if (reply.kind === "reply" && outcomes.has(reply.seq)) reply.result = true;
           return { kind: "ready", epoch, rows: rows.reverse(), hasPrevious, position: location };
         }
       }
       if (!page.hasOlder) {
         if (target) throw new HistoryChanged("Missing reader prompt");
-        firstPrompt = next?.seq;
+        firstPrompt = request.next?.seq;
         return { kind: "empty" };
       }
       if (!page.startCursor) throw new HistoryChanged("Missing timeline cursor");
@@ -131,9 +194,9 @@ export function createResumeSearch(timeline: HistorySource, agentId: string, res
     }
     return { kind: "older" };
   }
-  async function read(direction?: ReaderDirection): Promise<SearchResult> {
+  async function read(direction?: ReaderStep): Promise<SearchResult> {
     if (cancelled || reading || (direction === "next" && !position?.next) ||
-        (direction === "previous" && !position)) return { kind: "cancelled" };
+        (direction && !position)) return { kind: "cancelled" };
     reading = true;
     try {
       if (!pending || (direction && direction !== pending.direction)) pending = start(direction);
@@ -142,6 +205,7 @@ export function createResumeSearch(timeline: HistorySource, agentId: string, res
       if (result.kind !== "older") pending = undefined;
       if (result.kind === "ready") {
         position = result.position;
+        if (!position.next) latest = position;
         remember(result);
         if (firstPrompt === position.seq && result.hasPrevious) return { ...result, hasPrevious: false };
       }

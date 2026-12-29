@@ -1,6 +1,6 @@
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { useLayoutEffect, useRef } from "react";
-import { ActionSheetIOS, Platform, type View } from "react-native";
+import { ActionSheetIOS, Platform, type Text, type View } from "react-native";
 import { encodeBytes } from "./bytes";
 import { MAX_DOWNLOAD_BYTES } from "../shared/review";
 import { DownloadCancelledError } from "./file-download";
@@ -34,8 +34,8 @@ type Header = {
   scrollIntoView(options: { block: string; behavior: string }): void;
 };
 
-export function centerEditor(view: View) {
-  (view as unknown as Partial<Header>).scrollIntoView?.({ block: "center", behavior: "instant" });
+export function centerEditor(view: View | Text, block = "center") {
+  (view as unknown as Partial<Header>).scrollIntoView?.({ block, behavior: "instant" });
 }
 
 function chatPane(header: Header) {

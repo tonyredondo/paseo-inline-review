@@ -1,3 +1,5 @@
+import { ASSISTANT_EDGE_SEPARATOR, hasNonSeparatorLine, stripTrailingHiddenAssistantMetadata } from "../shared/assistant.ts";
+import { createPeerGroups, type PeerDelivery } from "./peer-groups.ts";
 import { disposeTimelineUsers, forgetTimelineUsers, hasTimelineUser, publishTimelineUsers, type TimelineUser } from "./timeline-users.ts";
 import { createTimelineGalleries, type GallerySource } from "./timeline-gallery.ts";
 import { hasTextPrefix } from "./stream-text.ts";
@@ -175,35 +177,6 @@ function sameMap<T>(
   return true;
 }
 
-const ASSISTANT_EDGE_SEPARATOR = /^(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/;
-const MEMORY_CITATION_START = "<oai-mem-citation>";
-const MEMORY_CITATION_END = "</oai-mem-citation>";
-
-/** Mirrors Paseo hiding from the first memory marker through a valid trailing close. */
-function stripTrailingHiddenAssistantMetadata(text: string): string {
-  if (!text.includes(MEMORY_CITATION_END)) return text;
-  const normalized = text.replace(/\r\n/g, "\n");
-  const closing = normalized.lastIndexOf(MEMORY_CITATION_END);
-  if (closing < 0 || normalized.slice(closing + MEMORY_CITATION_END.length).trim().length > 0) {
-    return text;
-  }
-  const opening = normalized.indexOf(MEMORY_CITATION_START);
-  if (opening < 0 || opening > closing) return text;
-
-  const visibleLines = normalized.slice(0, opening).split("\n");
-  while (visibleLines.length > 0 && visibleLines[visibleLines.length - 1].trim().length === 0) {
-    visibleLines.pop();
-  }
-  return visibleLines.join("\n");
-}
-
-// Reader snapshots come straight from the daemon, before Paseo hides
-// metadata and the chat discards standalone formatting rows.
-export function visibleReplyText(text: string): string {
-  const visible = stripTrailingHiddenAssistantMetadata(text);
-  return hasRenderableText(visible) ? visible : "";
-}
-
 /**
  * Older/native clients can expose the visible assistant row without the
  * formatting-only rule that remains in the daemon's merged timeline text.
@@ -266,6 +239,7 @@ interface AgentTurnIndex {
   readonly version: number;
   activity(key: string): Activity;
   readonly galleries: ReturnType<typeof createTimelineGalleries>;
+  readonly peers: ReturnType<typeof createPeerGroups>;
   start(): void;
   pause(): void;
   resume(): void;
@@ -332,6 +306,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
   const olderEntries = new Map<number, Entry>();
   const tailEntries = new TimelineWindow<Entry>();
   const galleries = createTimelineGalleries(seq => tailEntries.get(seq) ?? olderEntries.get(seq));
+  const peers = createPeerGroups(allEntries);
   const liveEntries = new TimelineWindow<Entry | null>();
   let orderedEntries: Entry[] | null = null;
   let knownAssistantIds = new Set<string>();
@@ -625,6 +600,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       }
     }
     galleries.publish(messages, nextTextById);
+    peers.publish();
     // A new prompt can follow an already final answer. Wake spacing readers
     // without invalidating the fragment cache or reading plan for every reply.
     const nextActivity = activity && cardActivity(deduped, selection);
@@ -1118,6 +1094,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
 
   return {
     galleries,
+    peers,
     activity(key) {
       if (!activity) {
         const entries = allEntries();
@@ -1277,17 +1254,7 @@ function hasRenderableText(text: string, previous?: TurnFinalFragment): boolean 
     if (previous.visible) return true;
     text = text.slice(previous.text.length);
   }
-  let lineStart = 0;
-  while (lineStart <= text.length) {
-    const newline = text.indexOf("\n", lineStart);
-    const lineEnd = newline === -1 ? text.length : newline;
-    const line = text.slice(lineStart, lineEnd);
-    const trimmed = line.trim();
-    if (trimmed.length > 0 && !ASSISTANT_EDGE_SEPARATOR.test(trimmed)) return true;
-    if (newline === -1) break;
-    lineStart = newline + 1;
-  }
-  return false;
+  return hasNonSeparatorLine(text);
 }
 
 function affectedFragmentSources(
@@ -1575,6 +1542,14 @@ export function subscribeTimelineGallery(scope: string, source: GallerySource, l
 
 export function getTimelineGallery(scope: string, source: GallerySource) {
   return stores.get(scope)?.index.galleries.get(source);
+}
+
+export function subscribePeerGroup(scope: string, row: PeerDelivery, listener: () => void) {
+  return stores.get(scope)?.index.peers.subscribe(row, listener) ?? (() => {});
+}
+
+export function getPeerGroup(scope: string, row: PeerDelivery) {
+  return stores.get(scope)?.index.peers.get(row);
 }
 
 /** Retains one shared index per agent and keeps it warm across virtualized remounts. */
