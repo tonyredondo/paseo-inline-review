@@ -96,6 +96,7 @@ import { finalCardHoverStore } from "./final-card-hover";
 import { ToolSummary } from "./tool-summary";
 import { gallerySource, type TimelineGallery } from "./timeline-gallery";
 import { updateGallerySpacing } from "./native-gallery-spacing";
+import { trackGalleryRow } from "./native-gallery-tools";
 
 /** Data for the dotted compaction divider replacing the host's hairline. */
 const compactionDividerSchema = z.object({
@@ -140,11 +141,14 @@ function useMessageComments(agentId: string, data: ReviewItemData, sourceKey: st
     : NO_COMMENTS, [comments, gallery, owner]);
 }
 
-function useTimelineGallery(scope: string, id: string | null, text: string, paragraphs: string[], refs: Map<string, string>) {
+function useTimelineGallery(scope: string, id: string | null, text: string, paragraphs: string[], refs: Map<string, string>, virtualized: boolean) {
   // The host can leave the last photo streaming until the next activity.
   // Only the text actually displayed can match the timeline's snapshot.
-  const source = useMemo(() => id ? gallerySource(id, text, paragraphs, refs) : undefined,
-    [id, text, paragraphs, refs]);
+  const source = useMemo(() => {
+    const row = id ? gallerySource(id, text, paragraphs, refs) : undefined;
+    if (row && virtualized) row.virtualized = true;
+    return row;
+  }, [id, text, paragraphs, refs, virtualized]);
   const subscribe = useCallback((listener: () => void) =>
     source ? subscribeTimelineGallery(scope, source, listener) : () => {}, [scope, source]);
   const read = useCallback(() => source && getTimelineGallery(scope, source), [scope, source]);
@@ -1046,9 +1050,10 @@ export function SentReviewCard(props: SentProps) {
 
 const galleryMarker = { testID: "inline-review-gallery-continuation", collapsable: false, style: { height: 1 } };
 
-function IOSGalleryContinuation() {
+function IOSGalleryContinuation({ scope, id }: { scope: string; id: string }) {
   const marker = useRef<View>(null);
   const gap = useRef<ReturnType<typeof updateGallerySpacing>>(undefined);
+  useLayoutEffect(() => trackGalleryRow(marker.current, { scope, id, kind: "marker" }), [scope, id]);
   useLayoutEffect(() => {
     gap.current = updateGallerySpacing(marker.current, gap.current);
   });
@@ -1178,7 +1183,7 @@ function ReviewAssistantMessage({
   useLayoutEffect(() => {
     if (commentKey !== sourceKey) finishStreamingComments(agentId, sourceKey, commentKey, data.messageId);
   }, [agentId, sourceKey, commentKey, data.messageId]);
-  const gallery = useTimelineGallery(turnScopeId, data.messageId, revealed, paragraphs, refs);
+  const gallery = useTimelineGallery(turnScopeId, data.messageId, revealed, paragraphs, refs, layout.platform === "ios");
   const follower = gallery && gallery.owner.id !== data.messageId;
   const fragmentRole = reviewFragmentRole(turnScopeId, sourceKey);
   const review = useReplyReview({
@@ -1250,8 +1255,16 @@ function ReviewAssistantMessage({
 
   // Paseo keeps the previous measurement when a virtualized row disappears.
   // Give the host a real, small measurement and retain each source's editor.
-  if (follower && !review.editing && !filePreview) {
-    return layout.platform === "ios" ? <IOSGalleryContinuation /> : <View {...galleryMarker} />;
+  const marker = follower && !review.editing && !filePreview;
+  const nativeKind = !gallery ? "reply" : !follower ? "gallery" : undefined;
+  useLayoutEffect(() => {
+    if (layout.platform === "ios" && data.messageId && nativeKind) {
+      return trackGalleryRow(hostCardAnchor.current, { scope: turnScopeId, id: data.messageId, kind: nativeKind });
+    }
+  }, [layout.platform, turnScopeId, data.messageId, nativeKind, hostCardAnchor]);
+  if (marker) {
+    return layout.platform === "ios" && data.messageId
+      ? <IOSGalleryContinuation scope={turnScopeId} id={data.messageId} /> : <View {...galleryMarker} />;
   }
   return (
     <>
@@ -1287,8 +1300,9 @@ function ReviewAssistantMessage({
           </View>
         ) : null}
         {review.body}
-        {layout.platform === "web" && !follower && gallery?.tools && (
-          <ToolSummary key={gallery.tools.turnId} tools={gallery.tools} theme={theme} compact={layout.compact} />
+        {(layout.platform === "web" || layout.platform === "ios") && !follower && gallery?.tools && (
+          <ToolSummary key={gallery.tools.turnId} tools={gallery.tools} theme={theme} compact={layout.compact}
+            nativeScope={layout.platform === "ios" ? turnScopeId : undefined} />
         )}
       {finalCardPosition === "start" || finalCardPosition === "middle" ? (
         <View pointerEvents="none" style={styles.cardBridge} />

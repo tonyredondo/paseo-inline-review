@@ -8,6 +8,7 @@ export type GallerySource = {
   paragraph: string;
   refs: Map<string, string>;
   images: GalleryImage[];
+  virtualized?: boolean;
 };
 
 /** Resolve reference labels within each message, before combining the images. */
@@ -101,11 +102,11 @@ export function combine(sources: GallerySource[], owner: GallerySource, selectio
 
 export type TimelineGallery = ReturnType<typeof combine> & { tools?: GalleryTools };
 
-/** One per host/agent. Intermediate galleries always have a mounted owner.
- * The final answer stays outside Paseo's collapsible turn details. */
+/** One per host/agent. The final answer stays outside Paseo's collapsible turn details. */
 export function createTimelineGalleries(
   previousMessage: (seq: number) => Entry | undefined,
-  toolsFor?: (start: number, sources: GallerySource[]) => GalleryTools | undefined,
+  toolsFor?: (start: number, sources: GallerySource[], native: boolean) => GalleryTools | undefined,
+  nextMessage?: (start: number) => Entry | undefined,
 ) {
   const listeners = new Map<GallerySource, () => void>();
   const selection: { current?: Selection } = {};
@@ -114,6 +115,64 @@ export function createTimelineGalleries(
   let entries: ReadonlyMap<string, Entry | null> = new Map();
   let finals: ReadonlyMap<string, string> = new Map();
   const collapsed = new WeakMap<Entry, GallerySource | null>();
+  const projected = new Map<Entry, TimelineGallery | undefined>();
+
+  function indexedSource(entry?: Entry) {
+    if (!entry?.id || !entry.idSafe || !entry.turnId || !entry.text || entries.get(entry.id) !== entry) return;
+    let source = collapsed.get(entry);
+    if (source === undefined) {
+      source = entry.text.includes("![") ? gallerySource(entry.id, entry.text) ?? null : null;
+      collapsed.set(entry, source);
+    }
+    return source;
+  }
+
+  function groupFor(run: GallerySource[], old?: TimelineGallery, native = false) {
+    // Keep a single carousel's selection ready for the next image.
+    if (!run.length || (run.length === 1 && run[0].images.length < 2)) return;
+    const last = run[run.length - 1];
+    const owner = finals.has(last.id) ? last : run[0];
+    // A timeline refetch can replace the entries without changing a pixel.
+    // Only the virtualized rows use canonical, independently parsed sources.
+    const same = old && old.owner.id === owner.id && old.sources.length === run.length &&
+      old.sources.every((row, i) => row === run[i] || (native && row.id === run[i].id && row.text === run[i].text));
+    const group: TimelineGallery = same ? old : combine(run, owner, selection);
+    // When a photo ends a turn, Paseo already folds the preceding work.
+    let tools: GalleryTools | undefined;
+    if (run.length > 1 && owner === run[0]) {
+      const first = entries.get(owner.id)!;
+      tools = toolsFor?.(first.seqStart ?? first.seq, run, native);
+      const id = tools?.rows.at(-1);
+      const end = typeof id === "string" ? entries.get(id) : undefined;
+      if (!end || (native && (!end.idSafe || !end.text?.trim() || indexedSource(end)))) tools = undefined;
+    }
+    return sameTools(group.tools, tools) ? group : { ...group, tools };
+  }
+
+  // LegendList mounts a window in either direction. Resolve the whole run
+  // before the first measurement, even when only its last row is mounted.
+  function virtualGroup(row: GallerySource): TimelineGallery | undefined {
+    const current = entries.get(row.id);
+    if (!current || row.text !== current.text) return;
+    if (projected.has(current)) return projected.get(current);
+    if (!indexedSource(current)) return;
+    let first = current;
+    for (;;) {
+      const earlier = previousMessage(first.seq);
+      if (!earlier || !indexedSource(earlier)) break;
+      first = earlier;
+    }
+    const run: GallerySource[] = [];
+    for (let entry: Entry | undefined = first; entry; entry = nextMessage?.(entry.seqStart ?? entry.seq)) {
+      const source = indexedSource(entry);
+      if (!source) break;
+      run.push(source);
+    }
+    const group = groupFor(run, groups.get(row), true);
+    for (const source of run) projected.set(entries.get(source.id)!, group);
+    // Both directions must agree before replacing this row with a marker.
+    return projected.get(current);
+  }
 
   function refresh() {
     spans.length = 0;
@@ -121,8 +180,14 @@ export function createTimelineGalleries(
       groups.clear();
       return;
     }
+    const next = new Map<GallerySource, TimelineGallery>();
     const mounted = new Map<number, GallerySource | null>();
     for (const row of listeners.keys()) {
+      if (row.virtualized) {
+        const group = virtualGroup(row);
+        if (group) next.set(row, group);
+        continue;
+      }
       const entry = entries.get(row.id);
       if (!entry?.turnId || !entry.idSafe) continue;
       // A stale or duplicated row is a barrier, even in a collapsed turn.
@@ -131,7 +196,7 @@ export function createTimelineGalleries(
     // A collapsed turn can mount just its final image. Follow the same
     // message boundaries we use when all the photos are on screen.
     for (const row of listeners.keys()) {
-      if (!finals.has(row.id)) continue;
+      if (row.virtualized || !finals.has(row.id)) continue;
       let entry = entries.get(row.id);
       if (!entry || mounted.get(entry.seq) !== row) continue;
       while (true) {
@@ -139,42 +204,18 @@ export function createTimelineGalleries(
         if (!previous?.id || !previous.idSafe || !previous.text ||
             entries.get(previous.id) !== previous || mounted.get(previous.seq) === null) break;
         if (!mounted.has(previous.seq)) {
-          let source = collapsed.get(previous);
-          if (source === undefined) {
-            source = previous.text.includes("![") ? gallerySource(previous.id, previous.text) ?? null : null;
-            collapsed.set(previous, source);
-          }
+          const source = indexedSource(previous);
           if (!source) break;
           mounted.set(previous.seq, source);
         }
         entry = previous;
       }
     }
-    const next = new Map<GallerySource, TimelineGallery>();
     let run: GallerySource[] = [];
     function finish() {
-      // One message can itself contain a carousel. Keep its selection ready
-      // if another image arrives and becomes the final row.
-      if (!run.length || (run.length === 1 && run[0].images.length < 2)) return;
-      const last = run[run.length - 1];
-      const owner = finals.has(last.id) ? last : run[0];
-      if (!listeners.has(owner)) return;
-      const old = groups.get(owner);
-      let group: TimelineGallery = old?.owner === owner && old.sources.length === run.length &&
-        old.sources.every((row, i) => row === run[i]) ? old : combine(run, owner, selection);
-      // When a photo ends a turn, Paseo already folds the preceding work.
-      let tools: GalleryTools | undefined;
-      if (run.length > 1) {
-        const first = entries.get(run[0].id)!;
-        const start = first.seqStart ?? first.seq;
-        if (owner === run[0]) tools = toolsFor?.(start, run);
-        const id = tools?.rows.at(-1);
-        const boundary = typeof id === "string" ? entries.get(id) : undefined;
-        if (!boundary) tools = undefined;
-        // Include the message sealing the last group, but no later replies.
-        spans.push({ start, end: Math.max(entries.get(last.id)!.seq, boundary?.seq ?? 0) });
-      }
-      if (!sameTools(group.tools, tools)) group = { ...group, tools };
+      if (!run.length) return;
+      const group = groupFor(run, groups.get(run[0]) ?? groups.get(run[run.length - 1]));
+      if (!group || !listeners.has(group.owner)) return;
       for (const row of run) next.set(row, group);
     }
     let previous: Entry | undefined;
@@ -190,6 +231,15 @@ export function createTimelineGalleries(
       previous = entry;
     }
     finish();
+    for (const group of new Set(next.values())) {
+      if (group.sources.length < 2) continue;
+      const first = entries.get(group.sources[0].id)!;
+      const last = entries.get(group.sources.at(-1)!.id)!;
+      // Include the message sealing the last group, but no later replies.
+      const id = group.tools?.rows.at(-1);
+      const boundary = typeof id === "string" ? entries.get(id) : undefined;
+      spans.push({ start: first.seqStart ?? first.seq, end: Math.max(last.seq, boundary?.seq ?? 0) });
+    }
     const before = groups;
     groups = next;
     for (const [row, listener] of listeners) {
@@ -201,19 +251,22 @@ export function createTimelineGalleries(
     // A projected command may finish after the run that contains it.
     covers(seqStart: number) {
       for (const span of spans) {
-        if (span.start > seqStart) return false;
-        if (span.end >= seqStart) return true;
+        if (span.start <= seqStart && span.end >= seqStart) return true;
       }
       return false;
     },
     publish(messages: ReadonlyMap<string, Entry | null>, completed: ReadonlyMap<string, string>) {
       entries = messages;
       finals = completed;
+      projected.clear();
       const saved = selection.current;
       if (saved && entries.get(saved.id)?.text !== saved.text) selection.current = undefined;
       refresh();
     },
     subscribe(source: GallerySource, listener: () => void) {
+      // The virtualized snapshot was already available during render.
+      const current = source.virtualized && virtualGroup(source);
+      if (current) groups.set(source, current);
       listeners.set(source, listener);
       refresh();
       return () => {
@@ -221,6 +274,6 @@ export function createTimelineGalleries(
         refresh();
       };
     },
-    get: (source: GallerySource) => groups.get(source),
+    get: (source: GallerySource) => source.virtualized ? virtualGroup(source) : groups.get(source),
   };
 }

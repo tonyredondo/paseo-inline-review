@@ -238,8 +238,10 @@ stay in the editor while you wait.
   two or more attached images to browse them together. You can still open
   individual attachments in Paseo’s viewer.
 - In chat and **Resume**, image-only messages in the same turn share a
-  gallery even when the agent runs commands between photos. In chat,
-  you can still expand the tool summaries.
+  gallery even when the agent runs commands between photos. On iOS,
+  two or more completed tool rows can share a summary below the gallery.
+  Tap it to reveal Paseo’s original controls. The plugin leaves the rows
+  visible if it cannot verify the whole group or a call needs attention.
   Text, messages from other agents, notices and unfinished or unsuccessful
   calls separate galleries. On compact screens, select **Load previews**
   to see the photos. Each comment stays with the selected image in its

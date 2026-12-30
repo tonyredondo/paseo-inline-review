@@ -35,7 +35,8 @@ const USER_CARD_STYLE_STATE = Symbol.for("paseo.inline-review.user-card-styles.v
 
 // Until a host's transformer is active, Paseo can render a peer in a native
 // user row. Its sender precedes the bubble and the trailing controls.
-export const HOST_SENDER = ':has(> * > * + * + [data-testid="user-message-trailing-row"])';
+const SENDER_CONTENT = '> * > * + * + [data-testid="user-message-trailing-row"]';
+export const HOST_SENDER = `:has(${SENDER_CONTENT})`;
 
 function stateFor(host: UserCardStyleHost): UserCardStyleState {
   const existing = host[USER_CARD_STYLE_STATE] as UserCardStyleState | undefined;
@@ -64,7 +65,11 @@ function stylesheet(colors: UserCardStyleColors): string {
   // Paseo marks timeline rows with data-message-id. A universal sibling
   // here invalidates unrelated lists on every insert. Keep specificity.
   const messageRow = ':where([data-message-id])';
-  const prompt = `[data-testid="user-message"]:not(${HOST_SENDER})`;
+  const user = '[data-testid="user-message"]';
+  const prompt = `${user}:not(${HOST_SENDER})`;
+  // :has() cannot nest. Exclude native peer senders on the same adjacent row.
+  const nextUser = `+ ${messageRow} > * > ${user}`;
+  const beforePrompt = `${messageRow}:has(${nextUser}):not(:has(${nextUser} ${SENDER_CONTENT}))`;
   const card = `${chat} ${prompt}`;
   const tool = ':is([data-testid="tool-call-badge"], [data-testid="tool-call-group"])';
   const pluginRow = ':has(> * > * > * > :is([data-testid="inline-review-root"], [data-testid="inline-review-agent-message"], [data-testid="inline-review-sent"]))';
@@ -241,10 +246,10 @@ ${card}:focus-within [data-testid="user-message-trailing-row"] {
     margin-inline: var(--inline-review-margin) !important;
     max-width: calc(100% - 2 * var(--inline-review-margin)) !important;
   }
-  /* Web prompts keep Paseo's attachment row and controls. Match only
-     immediately adjacent activity, leaving consecutive bubbles alone. */
-  ${chat} :has(> [data-testid="turn-footer"]) + ${messageRow} > * > ${prompt} {
-    margin-top: var(--inline-review-after-turn) !important;
+  /* Keep the gap on the incoming footer. Prepending older turns must
+     not shrink the prompt the reader is already looking at. */
+  ${chat} ${beforePrompt} > [data-testid="turn-footer"] {
+    margin-bottom: var(--inline-review-after-turn) !important;
   }
   ${chat} :has(+ * > * > :is([data-testid="turn-summary"], ${tool})) > * > ${prompt} {
     margin-bottom: var(--inline-review-before-work) !important;

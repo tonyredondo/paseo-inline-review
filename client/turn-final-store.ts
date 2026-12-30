@@ -21,6 +21,8 @@ type TimelineItem = {
   clientMessageId?: string;
   callId?: string;
   name?: string;
+  detail?: { type?: string };
+  error?: unknown;
   agentMessage?: { event: string };
   images?: readonly { path: string; fileName: string }[];
   status?: string;
@@ -75,6 +77,7 @@ type Entry = {
   finished?: boolean;
   work?: "tool" | "trigger" | "progress";
   completedTool?: boolean;
+  nativeBadge?: boolean;
   toolKind?: "command" | "other";
   liveToolId?: string;
   timestamp?: number;
@@ -101,6 +104,7 @@ export function timelineCardKey(kind: TimelineCard, id: string | null | undefine
 const TRIGGER_TOOLS = new Set([
   "agent_finished", "agent_errored", "agent_needs_permission", "agent_closed", "heartbeat",
 ]);
+const SPECIAL_TOOL = /^(?:plan|speak)$|permission/i;
 
 function workRow(item: TimelineItem): Entry["work"] {
   if (item.type !== "tool_call") return;
@@ -311,7 +315,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
   const finalAnswers = new WeakMap<Entry, { visible: string; canonical: string }>();
   const olderEntries = new Map<number, Entry>();
   const tailEntries = new TimelineWindow<Entry>();
-  const galleries = createTimelineGalleries(previousGalleryMessage, galleryTools);
+  const galleries = createTimelineGalleries(previousGalleryMessage, galleryTools, nextGalleryMessage);
   let publishedMessages = new Map<string, Entry | null>();
   let projection: Entry[] | undefined;
   let liveTools: Map<string, Entry> | undefined;
@@ -389,6 +393,8 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       work,
       finished: work === "trigger" && (item.agentMessage ? item.agentMessage.event === "finished" : item.name === "agent_finished"),
       completedTool: work === "tool" && toolStatus(item) === "completed",
+      nativeBadge: work === "tool" && typeof item.name === "string" && !!item.name.trim() && item.error == null &&
+        !SPECIAL_TOOL.test(item.name.trim()) && !SPECIAL_TOOL.test(item.detail?.type ?? ""),
       toolKind: work === "tool" && (item.status === "completed" || item.status === "failed")
         ? /^(?:shell|[Bb]ash|exec|exec_command|command)$/.test(item.name ?? "") ? "command" : "other"
         : undefined,
@@ -497,6 +503,20 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     }
   }
 
+  function nextGalleryMessage(start: number): Entry | undefined {
+    const rows = projection ??= projectedRows();
+    const i = projectionIndex(rows, start);
+    const current = rows[i];
+    if (!current?.turnId || current.seqStart !== start) return;
+    for (let j = i + 1; j < rows.length; ++j) {
+      const next = rows[j];
+      if (next.turnId !== current.turnId) return;
+      if (next.kind === "assistant") {
+        return previousGalleryMessage(next.seq) === current ? next : undefined;
+      }
+    }
+  }
+
   // The host orders parallel calls by launch, even when they finish in
   // reverse. Most pages are already in order and need no copy or sort.
   function projectedRows() {
@@ -557,7 +577,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
 
   // Only fold complete intervals between identified messages. An open tail
   // can acquire more commands or a permission request in the same host row.
-  function galleryTools(startSeq: number, sources: GallerySource[]): GalleryTools | undefined {
+  function galleryTools(startSeq: number, sources: GallerySource[], native: boolean): GalleryTools | undefined {
     const rows = projection ??= projectedRows();
     const start = projectionIndex(rows, startSeq);
     const first = rows[start];
@@ -572,6 +592,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
         if (!done?.toolKind || done.turnId !== row.turnId || done.seq <= row.seq) break;
         pendingUntil = Math.max(pendingUntil, done.seq);
       } else if (row.toolKind) {
+        if (native && (!row.nativeBadge || !row.completedTool)) return;
         if (row.toolKind === "command") commands++;
         else others++;
         if (!row.completedTool) failed++;
@@ -581,7 +602,9 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
         if (row.kind !== "assistant" || !row.id || pendingUntil >= row.seqStart) break;
         const next = sources[source];
         const calls = commands + others;
-        if (next ? !row.idSafe || row.id !== next.id : !calls) break;
+        // Native cells need a closing reply even when the last tool
+        // preceded the last photo. The web binds only up to the last call.
+        if (next ? !row.idSafe || row.id !== next.id : !native && !calls) break;
         if (calls) {
           groups++;
           result.rows.push(calls);

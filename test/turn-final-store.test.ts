@@ -28,7 +28,7 @@ import {
   turnIndexVersion,
   updateTurnAgentStatus,
 } from "../client/turn-final-store.ts";
-import { gallerySource, type GallerySource } from "../client/timeline-gallery.ts";
+import { createTimelineGalleries, gallerySource, type GallerySource } from "../client/timeline-gallery.ts";
 
 afterEach(() => disposeTurnIndexes());
 
@@ -404,6 +404,116 @@ test("a stale mounted photo is not restored from the collapsed turn index", asyn
 function command(seqStart: number, seqEnd = seqStart, status = "completed", name = "shell") {
   return { seqStart, seqEnd, turnId: "turn", item: { type: "tool_call", name, status } };
 }
+
+test("virtualized photos have one stable owner before mount and across both scroll directions", async t => {
+  const scope = "virtual-gallery";
+  const photos = [1, 2, 5, 9].map((seq, i) => photo("p" + i, seq));
+  const entries = [
+    ...photos.slice(0, 2), command(3), command(4, 4, "completed", "read"), photos[2],
+    command(6), command(7), command(8), photos[3], command(10), command(11), command(12),
+    command(13, 13, "completed", "read"), photo("end", 14, "turn", "Here are the results"),
+  ];
+  t.after(retainTurnIndex(scope, {
+    subscribe: () => () => {}, refetch: async () => ({ entries, agent: { status: "idle" } }),
+  }, 0));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const sources = photos.map(p => ({ ...imageSource(p), virtualized: true }));
+  const [, middle, , last] = sources;
+  const initial = getTimelineGallery(scope, last);
+  assert.equal(initial?.owner.id, "p0", "the first paint of the bottom photo is a marker");
+  assert.deepEqual(initial?.tools, {
+    commands: 7, others: 2, failed: 0, turnId: "turn", rows: ["p0", "p1", 2, "p2", 3, "p3", 4, "end"],
+  });
+  let changes = 0;
+  const watch = (s: GallerySource) => subscribeTimelineGallery(scope, s, () => { changes++; });
+  const removeLast = watch(last);
+  const removeMiddle = watch(middle);
+  const mounted = changes;
+  for (const source of [sources[0], sources[2], sources[0]]) {
+    const leave = watch({ ...source });
+    assert.equal(getTimelineGallery(scope, middle), initial);
+    leave();
+    assert.equal(getTimelineGallery(scope, last), initial);
+  }
+  assert.equal(changes, mounted);
+  assert.equal(getTimelineGallery(scope, { ...middle, text: "edited" }), undefined);
+  initial?.position.remember(2, false, false);
+  removeMiddle();
+  removeLast();
+  const remount = getTimelineGallery(scope, { ...sources[0] });
+  assert.equal(remount?.position.read()?.index, 2);
+  assert.equal(remount?.anchor(2)?.galleryId, "p2");
+});
+
+test("a refreshed iOS projection keeps a measured gallery, but never hides an unreachable photo", () => {
+  const rows = ["a", "b", "c"].map((id, i) => ({ ...imageSource(photo(id, i + 1)), virtualized: true }));
+  let entries = rows.map(({ id, text }, i) => ({ id, text, seq: i + 1, turnId: "turn", idSafe: true }));
+  let through = entries.length;
+  const store = createTimelineGalleries(seq => entries[seq - 2], undefined, seq => seq < through ? entries[seq] : undefined);
+  const publish = () => store.publish(new Map(entries.map(row => [row.id, row])), new Map());
+  publish();
+  const before = store.get(rows[2]);
+  assert.equal(before?.images.length, 3);
+  let updates = 0;
+  const release = store.subscribe(rows[2], () => { updates++; });
+  entries = structuredClone(entries);
+  publish();
+  assert.equal(updates, 0);
+  assert.equal(store.get(rows[2]), before);
+  through = 2;
+  publish();
+  assert.equal(store.get(rows[2]), undefined);
+  assert.equal(updates, 1);
+  release();
+});
+
+test("native folding requires a reply and a complete run of successful, ordinary tools", async t => {
+  const first = photo("a", 1), second = photo("b", 3);
+  const source = { ...imageSource(first), virtualized: true };
+  const reply = photo("last", 7, "turn", "Here are the results");
+  const variants = [
+    { status: "running" }, { status: "failed" }, { status: "canceled" },
+    { detail: { type: "shell", exitCode: 1 } }, { error: "failed" },
+    { name: "ask_permission" }, { name: "speak" }, { detail: { type: "plan" } },
+    { detail: { type: "permission_request" } }, { name: "   " },
+    { name: "agent_finished" }, { type: "notification" }, { type: "permission_request" },
+  ];
+  for (const [i, override] of variants.entries()) {
+    const scope = "unsafe-gallery-" + i;
+    const entries = [first, command(2), second, command(4), {
+      ...command(5), item: { ...command(5).item, ...override },
+    }, command(6), reply];
+    t.after(retainTurnIndex(scope, {
+      subscribe: () => () => {}, refetch: async () => ({ entries }),
+    }, 0));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const gallery = getTimelineGallery(scope, source);
+    assert.equal(gallery?.images.length, 2);
+    assert.equal(gallery?.tools, undefined, JSON.stringify(override));
+  }
+  const third = photo("c", 5);
+  const scope = "unsealed-gallery";
+  t.after(retainTurnIndex(scope, {
+    subscribe: () => () => {}, refetch: async () => ({
+      entries: [first, command(2), second, command(4), third], agent: { status: "running" },
+    }),
+  }, 0));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(getTimelineGallery(scope, source)?.images.length, 3);
+  assert.equal(getTimelineGallery(scope, source)?.tools, undefined);
+  updateTurnAgentStatus(scope, "idle");
+  assert.equal(getTimelineGallery(scope, source)?.owner.id, "c", "a final image remains outside folded work");
+
+  const sealed = "sealed-after-photo";
+  t.after(retainTurnIndex(sealed, {
+    subscribe: () => () => {}, refetch: async () => ({
+      entries: [first, command(2), second, command(4), third, photo("reply", 6, "turn", "All done.")],
+      agent: { status: "idle" },
+    }),
+  }, 0));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(getTimelineGallery(sealed, source)?.tools?.rows, ["a", 1, "b", 1, "c", "reply"]);
+});
 
 test("one gallery spans eight and four completed tools and retains all seven comment targets", async () => {
   const photos = [1, 2, 3, 17, 25, 26, 27].map((seq, i) => photo(`p${i}`, seq));

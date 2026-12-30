@@ -10,6 +10,7 @@ import { readingMark, type ReadingMark } from "../client/reader-mark.ts";
 type Element = { type: string | ((props: Record<string, unknown>) => unknown); props: Record<string, unknown>; key?: string };
 type Slot = { value?: unknown; cleanup?: () => void; deps?: unknown[] };
 const timers = new Map<number, { callback(): void; delay: number }>();
+let frames: Set<() => void> | undefined;
 const device: { maxTouchPoints?: number } = {};
 let nextTimer = 0;
 const bridge = {
@@ -73,6 +74,8 @@ const bundle = await build({
     export { publishTimelineUsers } from "./client/timeline-users";
     export { disposeTurnIndexes, retainTurnIndex } from "./client/turn-final-store";
     export { bindToolRows, peerSlot, revealExpandedHeader } from "./client/web";
+    export { bindNativeToolRows, trackGalleryRow } from "./client/native-gallery-tools";
+    export { updateGallerySpacing } from "./client/native-gallery-spacing";
   `, resolveDir: process.cwd(), loader: "tsx" },
   bundle: true, write: false, format: "cjs", platform: "node", jsx: "automatic",
   plugins: [{ name: "user-copy-host", setup(builder) {
@@ -107,6 +110,9 @@ const module = { exports: {} as {
   SentReviewCard: Card;
   revealExpandedHeader(view: unknown): (() => void) | undefined;
   bindToolRows: typeof import("../client/web.ts").bindToolRows;
+  bindNativeToolRows: typeof import("../client/native-gallery-tools.ts").bindNativeToolRows;
+  trackGalleryRow: typeof import("../client/native-gallery-tools.ts").trackGalleryRow;
+  updateGallerySpacing: typeof updateGallerySpacing;
   peerSlot: typeof import("../client/web.ts").peerSlot;
   publishTimelineUsers(scope: string, rows: unknown[]): void;
   retainTurnIndex: typeof import("../client/turn-final-store.ts").retainTurnIndex;
@@ -114,7 +120,12 @@ const module = { exports: {} as {
 } };
 runInNewContext(`(function(module,exports){${bundle.outputFiles[0].text}})(module,module.exports);`, {
   module, __bridge: bridge, navigator: device, URL, AbortController,
-  requestAnimationFrame: (fn: () => void) => fn(),
+  requestAnimationFrame(fn: () => void) {
+    if (!frames) return fn();
+    frames.add(fn);
+    return fn;
+  },
+  cancelAnimationFrame(fn: () => void) { frames?.delete(fn); },
   setTimeout(callback: () => void, delay: number) { const id = ++nextTimer; timers.set(id, { callback, delay }); return id; },
   clearTimeout(id: number) { timers.delete(id); },
 });
@@ -2412,6 +2423,254 @@ test("native gallery cleanup respects a host gap change and detached or unavaila
   const stale = galleryCell();
   stale.wrapper.setNativeProps = () => { throw new Error("unavailable"); };
   assert.equal(updateGallerySpacing(stale.marker), undefined);
+});
+
+function nativeToolRun() {
+  class View {
+    tagName = "RN:View";
+    id = "";
+    isConnected = true;
+    childNodes: View[] = [];
+    parentElement?: View;
+    style: Record<string, unknown> = {};
+    constructor(bounds: { x: number; y: number; width: number; height: number }, parent?: View) {
+      this.box = bounds;
+      this.parentElement = parent;
+      parent?.childNodes.push(this);
+    }
+    box: { x: number; y: number; width: number; height: number };
+    getBoundingClientRect() { return this.box; }
+    setNativeProps({ style }: { style: object }) { Object.assign(this.style, style); }
+  }
+  const screen = { x: 0, y: 0, width: 402, height: 812 };
+  const scroll = new View(screen);
+  scroll.id = "agent-chat-scroll-native-virtualized";
+  scroll.tagName = "RN:ScrollView";
+  const list = new View(screen, new View(screen, scroll));
+  const row = (y: number, height: number) => new View({ x: 12, y, width: 378, height }, list);
+  const root = (y: number, height: number) => new View(screen, new View(screen, row(y, height)));
+  const badge = (y: number, height = 32) => {
+    const wrapper = new View({ x: 12, y, width: 378, height }, row(y, height + 16));
+    const control = new View({ x: 7, y, width: 388, height }, wrapper);
+    const button = new View(screen, new View(screen, control));
+    const icon = new View({ x: 16, y: y + 5, width: 22, height: height - 10 }, button);
+    new View(screen, icon);
+    const labels = new View(screen, button);
+    new View(screen, labels).tagName = "RN:Paragraph";
+    return { wrapper, control, labels };
+  };
+  // LegendList's physical order is independent of the timeline.
+  const end = root(498, 120), marker = root(449, 1), start = root(53, 348);
+  const second = badge(450), first = badge(401, 31.999999999999943);
+  const header = new View(screen, start);
+  const track = module.exports.trackGalleryRow;
+  const unmount = [
+    track(start, { scope: "a", id: "p1", kind: "gallery" }),
+    track(marker, { scope: "a", id: "p2", kind: "marker" }),
+    track(end, { scope: "a", id: "end", kind: "reply" }),
+  ];
+  const plan = { turnId: "t", commands: 3, others: 0, failed: 0, rows: ["p1", 1, "p2", 2, "end"] };
+  let visible = false;
+  const bind = (open = false) => module.exports.bindNativeToolRows(header, "a", plan, open, value => { visible = value; });
+  return { first, second, plan, bind, scroll, list, unmount, visible: () => visible };
+}
+
+test("buffered iOS galleries do not resize distant moving cells or fold a discarded window", () => {
+  const run = nativeToolRun();
+  const count = timers.size;
+  const advance = () => {
+    assert.equal(timers.size, count + 1);
+    const timer = timers.get(nextTimer)!;
+    timers.delete(nextTimer);
+    timer.callback();
+  };
+  run.scroll.box = { ...run.scroll.box, y: 3000 };
+  let release = run.bind();
+  try {
+    assert.equal(run.visible(), false);
+    run.scroll.box.y -= 200;
+    advance();
+    assert.equal(run.first.control.style.display, undefined);
+    release?.();
+    assert.equal(timers.size, count);
+    release = run.bind();
+    // At this speed (two viewports per sample), waiting for the owner
+    // to get closer would fold the controls on top of a visible reply.
+    run.scroll.box.y = 1360;
+    advance();
+    assert.equal(run.visible(), true);
+    assert.equal(run.first.control.style.display, "none");
+    release?.();
+    release = run.bind(true);
+    assert.equal(run.visible(), true);
+    assert.equal(run.first.control.style.display, "flex");
+    assert.equal(timers.size, count);
+  } finally { release?.(); }
+});
+
+test("the first positioned iOS frame compacts visible photos and their tools without the prefetch delay", () => {
+  const { updateGallerySpacing: measure } = module.exports;
+  const before = timers.size;
+  const run = nativeToolRun();
+  const row = galleryCell();
+  Object.assign(row.cell, { parentElement: run.list });
+  run.scroll.box = { ...run.scroll.box, y: 3000 };
+  frames = new Set();
+  const frame = () => {
+    for (const fn of [...frames!]) if (frames!.delete(fn)) fn();
+  };
+  const release = run.bind();
+  frame();
+  const active = measure(row.marker);
+  try {
+    frame(); // The first pass may still position each photo at its estimated height.
+    assert.equal(run.visible(), false);
+    assert.equal(row.cell.box.height, 17);
+    run.scroll.box.y = 0;
+    frame();
+    assert.equal(row.cell.box.height, 1);
+    assert.equal(run.visible(), true);
+    assert.equal(timers.size, before);
+  } finally { measure(null, active); release?.(); frames = undefined; }
+});
+
+test("reversing the scroll through distant iOS markers leaves their first measurements intact", () => {
+  const { updateGallerySpacing: measure } = module.exports;
+  const count = timers.size;
+  const scroll = {
+    tagName: "RN:ScrollView", id: "agent-chat-scroll-native-virtualized",
+    y: 3400, getBoundingClientRect() { return { y: this.y, height: 812 }; },
+  };
+  const list = { parentElement: { parentElement: scroll } };
+  const rows = Array.from({ length: 15 }, () => galleryCell());
+  for (const { cell } of rows) Object.assign(cell, { parentElement: list });
+  const active = rows.map(row => measure(row.marker));
+  assert.ok(rows.every(row => row.cell.box.height === 17));
+  const advance = () => {
+    assert.equal(timers.size, count + 1);
+    const timer = timers.get(nextTimer)!;
+    timers.delete(nextTimer);
+    timer.callback();
+  };
+  scroll.y -= 160;
+  advance();
+  assert.ok(rows.every(row => row.writes.length === 0));
+  measure(null, active[0]);
+  rows[1].wrapper.childNodes.push(galleryCell().marker);
+  rows[2].cell.childNodes.push(galleryCell().wrapper);
+  scroll.y = 0;
+  advance();
+  assert.equal(timers.size, count);
+  assert.deepEqual(rows.slice(0, 4).map(row => row.cell.box.height), [17, 17, 17, 1]);
+  rows.forEach((_, i) => measure(null, active[i]));
+  assert.ok(rows.slice(0, 3).every(row => !row.writes.length));
+  assert.ok(rows.every(row => row.cell.box.height === 17));
+});
+
+test("native gallery rows tolerate Fabric rounding and restore all original controls on detach", () => {
+  const run = nativeToolRun();
+  const release = run.bind();
+  try {
+    assert.ok(run.visible());
+    for (const badge of [run.first, run.second]) {
+      assert.equal(badge.control.style.display, "none");
+      assert.equal(badge.wrapper.style.marginBottom, 1);
+    }
+    run.unmount[1]?.();
+    assert.equal(run.visible(), false);
+    for (const badge of [run.first, run.second]) {
+      assert.equal(badge.control.style.display, "flex");
+      assert.equal(badge.wrapper.style.marginBottom, 16);
+    }
+  } finally { release?.(); }
+});
+
+test("the same iOS conversation in two panes owns two independent tool disclosures", () => {
+  const first = nativeToolRun();
+  const release = first.bind();
+  const second = nativeToolRun();
+  const close = second.bind();
+  try {
+    assert.ok(first.visible() && second.visible());
+    second.unmount[2]?.();
+    assert.equal(second.visible(), false);
+    assert.equal(second.first.wrapper.style.marginBottom, 16);
+    assert.equal(first.visible(), true);
+    assert.equal(first.first.wrapper.style.marginBottom, 1);
+  } finally { close?.(); release?.(); }
+});
+
+test("unrecognized or unsealed native runs keep every badge visible", () => {
+  const cases: ((run: ReturnType<typeof nativeToolRun>) => void)[] = [
+    run => { run.plan.failed = 1; },
+    run => { run.scroll.id = "other-scroll"; },
+    run => { run.second.control.childNodes.push(run.second.labels); },
+    run => { run.second.labels.childNodes.push(run.second.labels); },
+    run => { run.second.control.box.width -= 1; },
+    run => { run.plan.rows[2] = "unknown"; },
+    run => { run.first.wrapper.setNativeProps = () => { throw Error("detached"); }; },
+    run => { run.second.control.setNativeProps = () => { throw Error("lost second badge"); }; },
+    run => { run.first.control.isConnected = false; },
+    run => { run.plan.rows[1] = 0; },
+    run => { run.plan.rows[3] = 1; },
+    run => { run.first.labels.childNodes[0].tagName = "RN:View"; },
+    run => { run.second.control.parentElement!.childNodes.push(run.second.labels); },
+    run => { run.list.childNodes[0].box.y += 1; },
+  ];
+  for (const change of cases) {
+    const run = nativeToolRun();
+    change(run);
+    const release = run.bind();
+    try {
+      assert.equal(run.visible(), false, String(change));
+      for (const badge of [run.first, run.second]) {
+        assert.notEqual(badge.control.style.display, "none");
+        assert.notEqual(badge.wrapper.style.marginBottom, 1);
+      }
+    } finally { release?.(); }
+  }
+});
+
+test("the iPhone gallery offers its sealed tools without moving onto the next visible photo", async t => {
+  const render = registeredCards().get("inline-review")!;
+  const photos = Array.from({ length: 16 }, (_, i) => ({
+    type: "assistant_message", messageId: "pic" + i, text: "![Picture](/" + i + ".png)",
+  }));
+  const shell = (count: number) => Array.from({ length: count }, (_, i) => ({
+    ...work, name: i === 4 ? "read" : "shell",
+  }));
+  const items = [prompt, ...photos.slice(0, 6), ...shell(1), ...photos.slice(6, 10), ...shell(2),
+    ...photos.slice(10, 13), ...shell(5), ...photos.slice(13), ...shell(1), answer];
+  const entries = items.map((item, i) => ({
+    item: item.type === "tool_call" ? { ...item, callId: "tool-" + i } : item,
+    turnId: "turn", seqStart: i + 1, seqEnd: i + 1,
+  }));
+  const release = module.exports.retainTurnIndex("4:hostagent", {
+    subscribe: () => () => {}, refetch: async () => ({ agent: { status: "idle" }, entries }),
+  }, 0);
+  bridge.subscribeToStores = true;
+  const scopes = photos.map(() => new HookScope());
+  t.after(() => {
+    bridge.subscribeToStores = false;
+    scopes.forEach(scope => scope.dispose());
+    release();
+    module.exports.disposeTurnIndexes();
+  });
+  const row = (i: number) => scopes[i].renderCard(render, {
+    agentId: "agent", host: { id: "host" }, timestamp: new Date(i * 1000),
+    item: { data: { ...photos[i], phase: "complete" } }, layout: { platform: "ios", compact: true },
+    theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) },
+  });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  for (let i = photos.length - 1; i > 0; --i) assert.equal(row(i).props.testID, "inline-review-gallery-continuation");
+  const summary = descendants(row(0)).find(node => node.props.tools)?.props.tools;
+  assert.deepEqual(structuredClone(summary), {
+    commands: 8, others: 1, failed: 0, turnId: "turn",
+    rows: ["pic0", "pic1", "pic2", "pic3", "pic4", "pic5", 1, "pic6", "pic7", "pic8", "pic9", 2,
+      "pic10", "pic11", "pic12", 5, "pic13", "pic14", "pic15", 1, "reply"],
+  });
+  scopes[0].dispose();
+  assert.equal(row(1).props.testID, "inline-review-gallery-continuation");
 });
 
 test("grouping photos across tool calls only attaches native spacing to empty iOS rows", async t => {

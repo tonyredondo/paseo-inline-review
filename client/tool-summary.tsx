@@ -3,21 +3,29 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { useLayoutEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { readableInk } from "./colors";
+import { bindNativeToolRows } from "./native-gallery-tools";
 import type { PeerActivity } from "./peer-groups";
 import type { GalleryTools } from "./timeline-gallery";
 import { useReviewTranslation } from "./translations";
 import { bindToolRows, useDisclosureHeader } from "./web";
 
-export function ToolSummary({ tools, theme, compact }: { tools: GalleryTools | PeerActivity; theme: PluginTheme; compact: boolean }) {
+export function ToolSummary({ tools, theme, compact, nativeScope }: {
+  tools: GalleryTools | PeerActivity; theme: PluginTheme; compact: boolean; nativeScope?: string;
+}) {
   const t = useReviewTranslation();
   const [visible, setVisible] = useState(false);
   const [open, setOpen] = useState<boolean>();
   const [hovered, setHovered] = useState(false);
   const { header, toggle } = useDisclosureHeader(!!open, setOpen);
-  useLayoutEffect(() => bindToolRows(header.current, tools, open, (show, preserve) => {
-    if (preserve) setOpen(true);
-    setVisible(show);
-  }), [header, tools, open]);
+  useLayoutEffect(() => {
+    if (nativeScope && !("finished" in tools)) {
+      return bindNativeToolRows(header.current, nativeScope, tools, !!open, setVisible);
+    }
+    return bindToolRows(header.current, tools, open, (show, preserve) => {
+      if (preserve) setOpen(true);
+      setVisible(show);
+    });
+  }, [header, tools, open, nativeScope]);
   const peer = "finished" in tools;
   const failures = peer ? 0 : tools.failed;
   const counts = [
@@ -37,8 +45,9 @@ export function ToolSummary({ tools, theme, compact }: { tools: GalleryTools | P
       style={({ pressed }) => ({
         display: visible ? "flex" : "none", flexDirection: "row", alignItems: "center",
         alignSelf: "flex-start", maxWidth: "100%", gap: compact ? 5 : 8, minHeight: 44,
-        // The host and the measured photo markers still separate these rows.
-        ...(peer ? { marginTop: 8 } : { marginBottom: -16 }), borderRadius: 10, paddingHorizontal: compact ? 5 : 10, paddingVertical: 6,
+        // On iOS keep all 44 points inside the card's touchable bounds.
+        ...(peer ? { marginTop: 8 } : { marginBottom: nativeScope ? -10 : -16 }),
+        borderRadius: 10, paddingHorizontal: compact ? 5 : 10, paddingVertical: 6,
         backgroundColor: pressed || hovered ? colors.surface2 : colors.surface1,
       })}>
       <Icon name="Wrench" size={15} color={ink} />

@@ -137,7 +137,14 @@ test("only touch prompts adjacent to activity adjust their vertical margins", ()
     assert.ok(touch > 0 && css.indexOf('[data-testid="turn-footer"]') > touch);
     assert.ok(css.indexOf('[data-testid="turn-summary"]') > touch);
     assert.ok(css.indexOf('[data-testid="tool-call-badge"]') > touch);
-    assert.match(css, /:has\(> \[data-testid="turn-footer"\]\) \+ :where\(\[data-message-id\]\) > [^{]*user-message"[^{}]*\{\s*margin-top:/);
+    // Prepending a page must not change the first visible prompt's height.
+    assert.doesNotMatch(css, /turn-footer"[^{}]*user-message"[^{}]*\{\s*margin-top:/);
+    const next = '+ :where([data-message-id]) > * > [data-testid="user-message"]';
+    const sender = next + ' > * > * + * + [data-testid="user-message-trailing-row"]';
+    const previous = ':has(' + next + '):not(:has(' + sender + ')) > [data-testid="turn-footer"]';
+    assert.ok(css.slice(touch).replace(/\s+/g, " ").includes(
+      previous + ' { margin-bottom: var(--inline-review-after-turn) !important;',
+    ));
     assert.match(css, /:has\(\+ [^{]*turn-summary"[^{]*user-message"[^{}]*\{\s*margin-bottom:/);
     // The existing 44px copy button reaches 8px past the bubble.
     assert.match(css, /width < 600px[\s\S]*--inline-review-before-work: -6px/);
