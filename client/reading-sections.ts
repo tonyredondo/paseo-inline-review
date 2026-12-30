@@ -40,6 +40,10 @@ function isBody(block: Block) {
   return true;
 }
 
+export function hasReadingHeading(source: string) {
+  return /^(?: {0,3}#{1,6}\s|(?:=+|-+)[ \t]*$)/m.test(source);
+}
+
 /** Work only on finished cards. Use the same parsed blocks and identities as
  * MarkdownText, including when headings and their bodies share a paragraph. */
 export function buildReadingPlan(
@@ -47,7 +51,7 @@ export function buildReadingPlan(
 ): ReadingPlan | null {
   // Inspect indentation before paragraph trimming. HTML code examples
   // aren't recognized by our block parser.
-  if (!/^(?: {0,3}#{1,6}\s|(?:=+|-+)[ \t]*$)/m.test(source) ||
+  if (!hasReadingHeading(source) ||
       /^(?:[ \t]*<(?:pre|code)\b|(?: {4}|\t)[ \t]*#{1,6}\s)/im.test(source)) return null;
 
   const headings: Extract<Block, { kind: "heading" }>[] = [];

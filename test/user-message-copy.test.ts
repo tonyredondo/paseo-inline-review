@@ -11,6 +11,7 @@ type Element = { type: string | ((props: Record<string, unknown>) => unknown); p
 type Slot = { value?: unknown; cleanup?: () => void; deps?: unknown[] };
 const timers = new Map<number, { callback(): void; delay: number }>();
 let frames: Set<() => void> | undefined;
+let frameTime = 0;
 const device: { maxTouchPoints?: number } = {};
 let nextTimer = 0;
 const bridge = {
@@ -76,6 +77,7 @@ const bundle = await build({
     export { bindToolRows, peerSlot, revealExpandedHeader } from "./client/web";
     export { bindNativeToolRows, trackGalleryRow } from "./client/native-gallery-tools";
     export { updateGallerySpacing } from "./client/native-gallery-spacing";
+    export * as nativeGallery from "./client/native-gallery-spacing";
   `, resolveDir: process.cwd(), loader: "tsx" },
   bundle: true, write: false, format: "cjs", platform: "node", jsx: "automatic",
   plugins: [{ name: "user-copy-host", setup(builder) {
@@ -113,6 +115,7 @@ const module = { exports: {} as {
   bindNativeToolRows: typeof import("../client/native-gallery-tools.ts").bindNativeToolRows;
   trackGalleryRow: typeof import("../client/native-gallery-tools.ts").trackGalleryRow;
   updateGallerySpacing: typeof updateGallerySpacing;
+  nativeGallery: typeof import("../client/native-gallery-spacing.ts");
   peerSlot: typeof import("../client/web.ts").peerSlot;
   publishTimelineUsers(scope: string, rows: unknown[]): void;
   retainTurnIndex: typeof import("../client/turn-final-store.ts").retainTurnIndex;
@@ -120,6 +123,7 @@ const module = { exports: {} as {
 } };
 runInNewContext(`(function(module,exports){${bundle.outputFiles[0].text}})(module,module.exports);`, {
   module, __bridge: bridge, navigator: device, URL, AbortController,
+  performance: { now: () => frameTime },
   requestAnimationFrame(fn: () => void) {
     if (!frames) return fn();
     frames.add(fn);
@@ -1137,6 +1141,7 @@ test("phone and tablet user cards copy the original Markdown and confirm only cl
       assert.ok(fixture.button());
       const bubble = descendants(fixture.tree).find(node => node.props.testID === "inline-review-user-message");
       assert.ok(bubble);
+      assert.equal(bubble.props.collapsable, OS === "ios" ? false : undefined);
       const card = bubble.props.style as Record<string, number | string>;
       assert.equal(card.paddingHorizontal, compact ? 8 : 12);
       assert.equal(((fixture.tree as Element).props.style as { marginHorizontal: number }).marginHorizontal, -8);
@@ -1546,6 +1551,53 @@ test("adjacent disclosures, unknown neighbors and other hosts keep the original 
       }
     } finally { release(); incoming.dispose(); }
   }
+});
+
+test("iOS gives text its own native card so moving a row does not repaint its paragraphs", () => {
+  const f = draftFixture(true);
+  try {
+    for (const platform of ["ios", "android", "web"]) {
+      f.layout.platform = platform;
+      const shell = f.elements().find(node => "hoverKey" in node.props)!;
+      const root = (shell.type as Card)(shell.props);
+      assert.equal(root.props.testID, "inline-review-root");
+      assert.equal(root.props.collapsable, platform === "ios" ? false : undefined);
+    }
+  } finally { f.dispose(); }
+});
+
+test("iOS measures a long structured reply inside its initial estimate without clipping the settled card", () => {
+  const f = draftFixture(true);
+  f.layout.platform = "ios";
+  f.data.text = "## One\n\nFirst\n\n## Two\n\nSecond";
+  const mount = () => f.elements().find(node => "hoverKey" in node.props)!;
+  const card = new HookScope();
+  const render = () => {
+    const shell = mount();
+    return card.renderCard(shell.type as Card, shell.props);
+  };
+  frames = new Set();
+  try {
+    const outer = render();
+    const inner = outer.props.children as Element;
+    assert.equal(inner.props.testID, "inline-review-root");
+    assert.equal((outer.props.style as { maxHeight: number }).maxHeight + 16, 480);
+    assert.equal((inner.props.style as { maxHeight?: number }).maxHeight, undefined, "measure full content");
+    for (let i = 0; i < 3; i++) {
+      for (const fn of [...frames]) if (frames.delete(fn)) fn();
+    }
+    const next = render();
+    assert.equal(next.props.ref, outer.props.ref);
+    assert.equal(next.props.style, undefined, "release even when there is no layout event");
+    assert.equal((next.props.children as Element).type, inner.type);
+    assert.equal(frames.size, 0);
+    const recycled = new HookScope();
+    const shell = mount();
+    recycled.renderCard(shell.type as Card, shell.props);
+    assert.equal(frames.size, 1);
+    recycled.dispose();
+    assert.equal(frames.size, 0, "an unmounted row cannot resize the next one");
+  } finally { card.dispose(); f.dispose(); frames = undefined; }
 });
 
 test("only final replies expand into the touch gutter, including after a resize", async () => {
@@ -2431,11 +2483,11 @@ function nativeToolRun() {
     id = "";
     isConnected = true;
     childNodes: View[] = [];
-    parentElement?: View;
+    parentElement: View | null;
     style: Record<string, unknown> = {};
     constructor(bounds: { x: number; y: number; width: number; height: number }, parent?: View) {
       this.box = bounds;
-      this.parentElement = parent;
+      this.parentElement = parent ?? null;
       parent?.childNodes.push(this);
     }
     box: { x: number; y: number; width: number; height: number };
@@ -2475,6 +2527,87 @@ function nativeToolRun() {
   return { first, second, plan, bind, scroll, list, unmount, visible: () => visible };
 }
 
+test("first measurements of an iOS photo burst share a resize budget with the tool disclosure", () => {
+  const { markerHeight, stageMarker } = module.exports.nativeGallery;
+  const run = nativeToolRun();
+  const tick = (ms: number) => {
+    frameTime += ms;
+    for (const fn of [...frames!]) if (frames!.delete(fn)) fn();
+  };
+  // Place the tools beyond the protected area below the viewport so
+  // the first frame competes with the photos for the same allowance.
+  run.scroll.box = { ...run.scroll.box, y: -900 };
+  const tokens = Array.from({ length: 5 }, () => ({}));
+  const done: number[] = [];
+  frames = new Set();
+  const cancel = tokens.map((token, i) => {
+    const row = galleryCell();
+    Object.assign(row.cell, { parentElement: run.list });
+    // Even the last photo just outside the viewport needs the allowance.
+    row.marker.box.y = i === 3 ? -1135 : -2000;
+    row.marker.box.height = markerHeight(token);
+    assert.equal(row.marker.box.height + 16, 240);
+    return stageMarker(row.marker, token, () => done.push(i));
+  });
+  const unbind = run.bind();
+  try {
+    cancel[4]?.();
+    tick(16);
+    assert.deepEqual(done, [0, 1]);
+    assert.equal(run.first.control.style.display, undefined, "do not collapse both sets in one frame");
+    tick(16);
+    assert.deepEqual(done, [0, 1]);
+    tick(16);
+    assert.deepEqual(done, [0, 1, 2, 3]);
+    tick(32);
+    assert.equal(run.visible(), true);
+    assert.equal(run.first.control.style.display, "none");
+    assert.equal(markerHeight(tokens[1]), 1, "recycled rows keep the small height");
+    assert.equal(markerHeight(tokens[4]), 224, "a never-committed measurement is not cached");
+    assert.equal(frames.size, 0);
+  } finally {
+    unbind?.();
+    cancel.forEach(stop => stop?.());
+    frames = undefined;
+    run.unmount.forEach(stop => stop?.());
+  }
+});
+
+test("the iOS photo resize budget never holds a visible row, an unknown layout or a second pane", () => {
+  const { stageMarker } = module.exports.nativeGallery;
+  const a = nativeToolRun(), b = nativeToolRun();
+  const done: number[] = [];
+  frames = new Set();
+  const start = (i: number, list?: object, y = -1400) => {
+    const row = galleryCell();
+    if (list) Object.assign(row.cell, { parentElement: list });
+    Object.assign(row.marker.box, { height: 224, y });
+    const stop = stageMarker(row.marker, {}, () => done.push(i));
+    return { row, stop };
+  };
+  const cases = [start(0, a.list), start(1, a.list), start(2, a.list), start(3, a.list, 80),
+    start(4), start(5, b.list), start(6, a.list)];
+  const tick = () => {
+    for (const fn of [...frames!]) if (frames!.delete(fn)) fn();
+  };
+  try {
+    assert.deepEqual(done, [3, 4]);
+    tick();
+    assert.deepEqual(done, [3, 4, 0, 1, 5]);
+    cases[2].row.marker.box.y = -10;
+    tick();
+    assert.equal(done.at(-1), 2);
+    frameTime += 350;
+    tick();
+    assert.equal(done.at(-1), 6);
+    assert.equal(frames.size, 0);
+  } finally {
+    cases.forEach(({ stop }) => stop?.());
+    frames = undefined;
+    for (const run of [a, b]) run.unmount.forEach(stop => stop?.());
+  }
+});
+
 test("buffered iOS galleries do not resize distant moving cells or fold a discarded window", () => {
   const run = nativeToolRun();
   const count = timers.size;
@@ -2508,7 +2641,157 @@ test("buffered iOS galleries do not resize distant moving cells or fold a discar
   } finally { release?.(); }
 });
 
-test("the first positioned iOS frame compacts visible photos and their tools without the prefetch delay", () => {
+test("iOS uses the first positioned frames to compact approaching galleries before their tools come into view", () => {
+  const { updateGallerySpacing: measure } = module.exports;
+  const run = nativeToolRun();
+  const row = galleryCell();
+  Object.assign(row.cell, { parentElement: run.list });
+  run.scroll.box = { ...run.scroll.box, y: 1900 };
+  frames = new Set();
+  const frame = () => {
+    for (const fn of [...frames!]) if (frames!.delete(fn)) fn();
+  };
+  const release = run.bind();
+  frame();
+  const active = measure(row.marker);
+  try {
+    // Fabric can report the same position with fractional rounding.
+    run.scroll.box.y -= 1e-12;
+    frame();
+    assert.equal(run.visible(), false, "two equal layout frames do not establish that scrolling has stopped");
+    assert.equal(row.cell.box.height, 17);
+    run.scroll.box.y = 1710;
+    frame();
+    // Both rows are still over a screen away, moving into the next screen.
+    assert.deepEqual([run.visible(), row.cell.box.height], [true, 1]);
+    assert.equal(run.first.control.style.display, "none");
+  } finally { measure(null, active); release?.(); frames = undefined; }
+});
+
+function advanceNativePrefetch(elapsed = 50) {
+  const timer = timers.get(nextTimer)!;
+  assert.equal(timer.delay, 50);
+  timers.delete(nextTimer);
+  frameTime += elapsed;
+  timer.callback();
+}
+
+test("a recycled iOS disclosure cannot take an older row's timer for an idle scroll", () => {
+  const first = nativeToolRun();
+  const second = nativeToolRun();
+  const before = timers.size;
+  const release = first.bind();
+  frameTime += 47;
+  const close = second.bind();
+  try {
+    assert.equal(timers.size, before + 1, "both rows share the native poll");
+    advanceNativePrefetch(3);
+    assert.ok(first.visible());
+    assert.equal(second.visible(), false);
+    assert.equal(second.first.control.style.display, undefined);
+    advanceNativePrefetch();
+    assert.ok(second.visible());
+    assert.equal(timers.size, before);
+  } finally { close?.(); release?.(); }
+});
+
+test("a long iOS fling does not exhaust the resize limit before any controls shrink", () => {
+  const run = nativeToolRun();
+  run.scroll.box = { ...run.scroll.box };
+  const release = run.bind();
+  try {
+    for (let i = 0; i < 12; i++) {
+      run.scroll.box.y -= 15;
+      advanceNativePrefetch();
+    }
+    // Two distant photos have just used the allowance for this frame.
+    frames = new Set();
+    frameTime += 49;
+    assert.ok(module.exports.nativeGallery.allowGalleryResize(run.scroll, run.scroll.box.height, 446));
+    advanceNativePrefetch(1);
+    assert.equal(run.first.control.style.display, undefined);
+    assert.equal(frames.size, 1);
+    frameTime += 26;
+    for (const fn of [...frames]) if (frames.delete(fn)) fn();
+    assert.equal(run.first.control.style.display, "none");
+    assert.equal(frames.size, 0);
+  } finally { release?.(); frames = undefined; }
+});
+
+test("iOS waits when folding the approaching tool run would remove over a quarter of the screen", () => {
+  const count = timers.size;
+  const run = nativeToolRun();
+  // Two badges and a short viewport, as with the keyboard open.
+  run.scroll.box = { ...run.scroll.box, height: 355, y: 1500 };
+  const release = run.bind();
+  try {
+    run.scroll.box.y = 964;
+    advanceNativePrefetch();
+    assert.equal(run.first.control.style.display, undefined, "allow the moving window to finish recycling");
+    advanceNativePrefetch();
+    assert.equal(run.first.control.style.display, "none", "still compact the controls once settled");
+    assert.equal(timers.size, count);
+  } finally { release?.(); }
+});
+
+test("iOS does not fold controls across the reading position during a fling or reversal", () => {
+  const count = timers.size;
+  const run = nativeToolRun();
+  // The last badge starts less than one screen above the reader.
+  run.scroll.box = { ...run.scroll.box, y: 1080 };
+  const release = run.bind();
+  try {
+    for (const y of [860, 540, 489, 418, 330, 405, 450, 0]) {
+      assert.equal(run.first.control.style.display, undefined);
+      assert.equal(run.visible(), false);
+      run.scroll.box.y = y;
+      advanceNativePrefetch();
+    }
+    assert.equal(run.visible(), false);
+    advanceNativePrefetch();
+    assert.equal(run.visible(), true, "fold once the visible controls stop moving");
+    assert.equal(run.first.control.style.display, "none");
+    assert.equal(timers.size, count);
+  } finally { release?.(); }
+});
+
+test("iOS keeps the reading position when a swipe stops inside a gallery's tool rows", () => {
+  const count = timers.size;
+  const run = nativeToolRun();
+  run.scroll.box = { ...run.scroll.box, y: 1080 };
+  const release = run.bind();
+  try {
+    run.scroll.box.y = 450;
+    advanceNativePrefetch();
+    advanceNativePrefetch();
+    assert.equal(run.first.control.style.display, undefined, "a late fold would displace the visible reply");
+    assert.equal(timers.size, count, "no idle polling");
+    run.scroll.box.y = 0;
+    module.exports.trackGalleryRow({}, { scope: "b", id: "another", kind: "reply" })?.();
+    assert.equal(timers.size, count, "activity in another conversation leaves this run alone");
+    module.exports.trackGalleryRow({}, { scope: "a", id: "next", kind: "reply" })?.();
+    advanceNativePrefetch();
+    assert.equal(run.first.control.style.display, "none", "fold once the gallery is back in view");
+    assert.equal(timers.size, count);
+  } finally { release?.(); }
+});
+
+test("a tool that changes while waiting for the iOS scroll to settle stays visible", () => {
+  const count = timers.size;
+  const run = nativeToolRun();
+  const release = run.bind();
+  try {
+    assert.equal(run.visible(), false);
+    run.second.control.childNodes.push(run.second.labels);
+    advanceNativePrefetch();
+    assert.equal(run.visible(), false);
+    assert.equal(run.first.control.style.display, undefined);
+    assert.equal(run.second.control.style.display, undefined);
+    assert.equal(timers.size, count);
+  } finally { release?.(); }
+});
+
+test("the first positioned iOS frame compacts empty markers but waits to fold visible tools", () => {
   const { updateGallerySpacing: measure } = module.exports;
   const before = timers.size;
   const run = nativeToolRun();
@@ -2529,6 +2812,9 @@ test("the first positioned iOS frame compacts visible photos and their tools wit
     run.scroll.box.y = 0;
     frame();
     assert.equal(row.cell.box.height, 1);
+    assert.equal(run.visible(), false);
+    frame();
+    advanceNativePrefetch();
     assert.equal(run.visible(), true);
     assert.equal(timers.size, before);
   } finally { measure(null, active); release?.(); frames = undefined; }
@@ -2567,10 +2853,68 @@ test("reversing the scroll through distant iOS markers leaves their first measur
   assert.ok(rows.every(row => row.cell.box.height === 17));
 });
 
+test("recycled iOS markers keep the measured one-point gap on their first frame", () => {
+  const run = nativeToolRun();
+  const row = galleryCell();
+  run.scroll.box = { ...run.scroll.box, y: 3900 };
+  Object.assign(row.cell, { parentElement: run.list });
+  const measure = module.exports.updateGallerySpacing;
+  const active = measure(row.marker, undefined, true);
+  try {
+    assert.equal(row.cell.box.height, 1);
+    assert.equal(row.writes.length, 1);
+  } finally { measure(null, active); }
+  assert.equal(row.cell.box.height, 17);
+});
+
+test("iOS does not expand the last folded tool cells as they cross the top edge", () => {
+  for (const owner of [0, 1]) {
+    const run = nativeToolRun();
+    const release = run.bind();
+    advanceNativePrefetch();
+    // The disappearing gallery leaves its zero-height controls in 1pt
+    // cells for two native frames. Restoring them here pushes the reply.
+    run.scroll.box = { ...run.scroll.box, y: 403 };
+    Object.assign(run.first.wrapper.parentElement!.box, { y: 401, height: 1 });
+    Object.assign(run.second.wrapper.parentElement!.box, { y: 403, height: 1 });
+    frames = new Set();
+    try {
+      run.unmount[owner]?.();
+      release?.();
+      for (let i = 0; i < 2; i++) {
+        assert.equal(run.first.control.style.display, "none");
+        assert.equal(run.second.wrapper.style.marginBottom, 1);
+        run.scroll.box.y += 53;
+        for (const fn of [...frames]) if (frames.delete(fn)) fn();
+      }
+      assert.equal(frames.size, 0);
+      assert.equal(run.first.control.style.display, "flex");
+      assert.equal(run.second.wrapper.style.marginBottom, 16);
+    } finally { frames = undefined; run.unmount.forEach(stop => stop?.()); }
+  }
+});
+
+test("a user opening the iOS disclosure at the top still gets the original controls immediately", () => {
+  const run = nativeToolRun();
+  const release = run.bind();
+  advanceNativePrefetch();
+  run.scroll.box = { ...run.scroll.box, y: 403 };
+  run.first.wrapper.parentElement!.box.height = 1;
+  frames = new Set();
+  try {
+    release?.();
+    run.bind(true)?.();
+    assert.equal(frames.size, 0);
+    assert.equal(run.first.control.style.display, "flex");
+    assert.equal(run.first.wrapper.style.marginBottom, 16);
+  } finally { frames = undefined; run.unmount.forEach(stop => stop?.()); }
+});
+
 test("native gallery rows tolerate Fabric rounding and restore all original controls on detach", () => {
   const run = nativeToolRun();
   const release = run.bind();
   try {
+    advanceNativePrefetch();
     assert.ok(run.visible());
     for (const badge of [run.first, run.second]) {
       assert.equal(badge.control.style.display, "none");
@@ -2588,9 +2932,11 @@ test("native gallery rows tolerate Fabric rounding and restore all original cont
 test("the same iOS conversation in two panes owns two independent tool disclosures", () => {
   const first = nativeToolRun();
   const release = first.bind();
+  advanceNativePrefetch();
   const second = nativeToolRun();
   const close = second.bind();
   try {
+    advanceNativePrefetch();
     assert.ok(first.visible() && second.visible());
     second.unmount[2]?.();
     assert.equal(second.visible(), false);
@@ -2605,6 +2951,7 @@ test("a verified iOS gallery restores failed tool controls on expand and on list
   run.plan.failed = 3;
   let release = run.bind();
   try {
+    advanceNativePrefetch();
     assert.ok(run.visible());
     assert.equal(run.first.control.style.display, "none");
     assert.equal(run.second.control.style.display, "none");
@@ -2614,6 +2961,7 @@ test("a verified iOS gallery restores failed tool controls on expand and on list
     assert.equal(run.second.control.style.display, "flex");
     release?.();
     release = run.bind();
+    advanceNativePrefetch();
     run.unmount[1]?.();
     assert.equal(run.visible(), false);
     assert.equal(run.first.control.style.display, "flex");

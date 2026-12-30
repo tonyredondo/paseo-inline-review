@@ -1,5 +1,5 @@
 import {
-  GAP, LAYOUT_FRAMES, afterPrefetch, distantTop, galleryScroll, samePoint, soleParent, type NativeView,
+  GAP, LAYOUT_FRAMES, afterPrefetch, allowGalleryResize, distantTop, galleryClock, galleryScroll, samePoint, soleParent, type NativeView,
 } from "./native-gallery-spacing.ts";
 import type { GalleryTools } from "./timeline-gallery";
 
@@ -45,7 +45,7 @@ function closedBadge(wrapper: NativeView, badge: NativeView, calls: number) {
     samePoint(mark.width, 22) && samePoint(mark.height, 22) && samePoint(mark.x, box.x + 9);
 }
 
-function match(header: NativeView, scope: string, tools: GalleryTools, previousTop?: number) {
+function match(header: NativeView, scope: string, tools: GalleryTools, extent: number, previousTop?: number, waited = false) {
   if (!header.isConnected) return;
   const root = header.parentElement;
   const wrapper = root && soleParent(root);
@@ -56,7 +56,7 @@ function match(header: NativeView, scope: string, tools: GalleryTools, previousT
   const box = first.getBoundingClientRect();
   const viewport = scroll.getBoundingClientRect();
   if (!(viewport.height > 0) || !(box.height > 0)) return;
-  const top = distantTop(box, viewport, previousTop);
+  const top = distantTop(box, viewport, previousTop, waited, extent);
   if (top !== undefined) return { top };
   // LegendList reuses its absolute-positioned containers in arbitrary order.
   // Require a contiguous slice with every photo and the reply mounted.
@@ -67,6 +67,7 @@ function match(header: NativeView, scope: string, tools: GalleryTools, previousT
   const matches: Badge[] = [];
   const owners = new Set<Anchor>();
   let calls = 0;
+  let points = 0;
   let bottom = cells[start].box.y;
   for (const [i, expected] of tools.rows.entries()) {
     const { cell, box } = cells[start + i];
@@ -85,13 +86,50 @@ function match(header: NativeView, scope: string, tools: GalleryTools, previousT
       calls += expected;
       const bounds = body.getBoundingClientRect();
       if (!samePoint(bounds.y, box.y) || !samePoint(box.height, bounds.height + GAP) || !closedBadge(body, child, expected)) return;
+      points += box.height - 1;
       matches.push({ wrapper: body, badge: child });
     }
   }
-  return matches.length >= (tools.failed ? 1 : 2) && calls === tools.commands + tools.others ? { matches, owners } : undefined;
+  if (matches.length >= (tools.failed ? 1 : 2) && calls === tools.commands + tools.others) {
+    // The gallery may remount while its controls are still in view. Keep
+    // the whole changing range clear of the reader during a fling, with
+    // a short lead for pending native layouts. Recheck after it settles.
+    const y = box.y - viewport.y;
+    const end = cells[start + tools.rows.length - 1].box.y - viewport.y;
+    const margin = Math.min(420, viewport.height * 0.6);
+    const settled = waited && previousTop !== undefined && samePoint(y, previousTop);
+    // Large folds can move a buffered gallery out of the list and
+    // immediately back in at full height. Keep the whole approach
+    // window stable for these, even when the reply is still offscreen.
+    const lead = points > viewport.height / 4 ? 2 : 1;
+    if (!settled && y + box.height < viewport.height + margin && end > -lead * viewport.height) return { top: y };
+    return { matches, owners, scroll, points, height: viewport.height, crossesTop: y < 0 && end > 0 };
+  }
 }
 
-function restore(rows: Badge[]) {
+function crossingTop({ wrapper, badge }: Badge) {
+  try {
+    const cell = wrapper.parentElement;
+    const scroll = cell && galleryScroll(cell);
+    if (!scroll || !wrapper.isConnected || onlyChild(wrapper) !== badge) return false;
+    const box = cell.getBoundingClientRect();
+    const viewport = scroll.getBoundingClientRect();
+    const top = box.y - viewport.y;
+    return samePoint(box.height, 1) && top > -viewport.height * 0.2 && top < viewport.height * 0.15;
+  } catch {
+    return false;
+  }
+}
+
+function restore(rows: Badge[], remainingFrames = 0) {
+  // During recycling the photo can leave up to two frames before its
+  // folded badges. Expanding those cells at y=0 pushes the reader down.
+  // Explicit opens and any unrecognized structure restore immediately.
+  if (remainingFrames > 0 && rows.some(crossingTop)) {
+    const leaving = rows.splice(0);
+    requestAnimationFrame(() => restore(leaving, remainingFrames - 1));
+    return;
+  }
   for (const { wrapper, badge } of rows) {
     try {
       if (badge.isConnected) badge.setNativeProps({ style: { display: "flex" } });
@@ -115,16 +153,43 @@ export function bindNativeToolRows(view: unknown, scope: string, tools: GalleryT
   let deferred: (() => void) | undefined;
   let owners: Set<Anchor> | undefined;
   const hidden: Badge[] = [];
+  // The last badge, not the gallery, reaches the reader first on the
+  // way up. This estimate only decides when to inspect the actual cells.
+  const extent = tools.rows.slice(1, -1).reduce<number>((sum, row) =>
+    sum + (typeof row === "number" ? 32 + GAP : 1), 0);
   let attempts = 0;
-  function check(previousTop?: number) {
+  let resizeWaits = 0;
+  let lastMotion = 0;
+  let moved = false;
+  let paused = false;
+  function check(previousTop?: number, waited = false) {
     frame = undefined;
     deferred = undefined;
     try {
-      const found = match(view as NativeView, scope, tools, previousTop);
+      const found = match(view as NativeView, scope, tools, extent, previousTop, waited);
       if (found) {
-        if ("top" in found) {
-          if (previousTop === undefined && ++attempts < LAYOUT_FRAMES) frame = requestAnimationFrame(() => check());
-          else deferred = afterPrefetch(() => check(found.top));
+        if (found.top !== undefined) {
+          // A recycled row can join a shared 50ms timer just as it fires.
+          // Require a quiet interval for this row before assuming a stop.
+          if (previousTop === undefined || !samePoint(previousTop, found.top)) {
+            lastMotion = galleryClock();
+            if (previousTop !== undefined) moved = true;
+          }
+          if (++attempts < LAYOUT_FRAMES) frame = requestAnimationFrame(() => check(found.top));
+          else deferred = afterPrefetch(() => check(found.top, galleryClock() - lastMotion >= 42));
+          return;
+        }
+        // A stop inside the group leaves part of the reply on screen.
+        // Don't pull it up under the reader. A change to this timeline's
+        // mounted window will trigger a fresh check, without idle polling.
+        if (moved && found.crossesTop) {
+          paused = true;
+          show(false);
+          return;
+        }
+        if (resizeWaits < 11 && !allowGalleryResize(found.scroll, found.height, found.points)) {
+          resizeWaits++;
+          frame = requestAnimationFrame(() => check(previousTop, waited));
           return;
         }
         for (const row of found.matches) {
@@ -149,12 +214,15 @@ export function bindNativeToolRows(view: unknown, scope: string, tools: GalleryT
     show(false);
   }
   function schedule(anchor?: Anchor) {
-    if (anchor && (anchor.scope !== scope || !tools.rows.includes(anchor.id))) return;
+    if (anchor && (anchor.scope !== scope || (!paused && !tools.rows.includes(anchor.id)))) return;
     // The same thread can be open in a second pane.
     if (anchor && owners && !owners.has(anchor)) return;
+    const recycling = anchor && owners?.has(anchor) && anchor.kind !== "reply";
+    paused = false;
     owners = undefined;
-    restore(hidden);
+    restore(hidden, recycling ? 2 : 0);
     attempts = 0;
+    resizeWaits = 0;
     deferred?.();
     if (frame === undefined) frame = requestAnimationFrame(() => check());
   }

@@ -445,6 +445,136 @@ test("virtualized photos have one stable owner before mount and across both scro
   assert.equal(remount?.anchor(2)?.galleryId, "p2");
 });
 
+test("paging past a parallel command keeps existing message IDs indexed and tools in launch order", async t => {
+  const agentId = "parallel-history";
+  const a = photo("first", 1), b = photo("middle", 3), c = photo("recent", 5);
+  const end = photo("last", 7, "turn", "Finished");
+  t.after(retainTurnIndex(agentId, {
+    subscribe: () => () => {},
+    async refetch({ direction }) {
+      const older = direction === "before";
+      return {
+        entries: older ? [a, command(2, 8), b] : [command(4), c, command(6), end],
+        startCursor: { epoch: "one", seq: older ? 1 : 4 }, hasOlder: !older,
+        agent: { status: "idle" },
+      };
+    },
+  }, 0));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const last = { ...imageSource(c), virtualized: true };
+  t.after(subscribeTimelineGallery(agentId, last, () => {}));
+  const insert = t.mock.method(Set.prototype, "add");
+  t.after(mountTurnFinalFragment({
+    agentId, sourceKey: "older", phase: "complete", timestamp: 1,
+    messageId: a.item.messageId, text: a.item.text,
+  }).release);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const ids = insert.mock.calls.map(call => call.arguments[0]);
+  insert.mock.restore();
+  assert.equal(getTimelineGallery(agentId, last)?.owner.id, "first");
+  assert.deepEqual(getTimelineGallery(agentId, last)?.tools?.rows, ["first", 1, "middle", 1, "recent", 1, "last"]);
+  assert.equal(isTurnFinalMessage(agentId, "last"), true);
+  assert.ok(ids.includes("first"));
+  assert.ok(!ids.includes("recent"), "reading a disjoint page must not re-index the entire conversation");
+});
+
+test("scrolling towards a split iOS gallery resolves its owner before measuring the next photo", async t => {
+  const agentId = "ios-page-edge";
+  const a = photo("a", 1), b = photo("b", 3), c = photo("c", 5);
+  const notes = Array.from({ length: 10 }, (_, i) => photo("note" + i, 7 + i, "turn", "Step " + i));
+  const requests: string[] = [];
+  let answer!: () => void;
+  const pending = new Promise<void>(resolve => { answer = resolve; });
+  t.after(retainTurnIndex(agentId, {
+    subscribe: () => () => {},
+    async refetch({ direction, cursor }) {
+      requests.push(cursor ? direction + ":" + cursor.seq : direction);
+      const older = direction === "before";
+      if (older) await pending;
+      return {
+        entries: older ? [a, command(2), b] : [command(4), c, command(6), ...notes],
+        startCursor: { epoch: "one", seq: older ? 1 : 4 }, hasOlder: true,
+        agent: { status: "idle" },
+      };
+    },
+  }, 0));
+  const mount = (i: number, virtualized = true) => {
+    const { item, seqEnd } = notes[i];
+    const row = mountTurnFinalFragment({
+      agentId, sourceKey: "card" + seqEnd, phase: "complete", timestamp: seqEnd,
+      messageId: item.messageId, text: item.text, virtualized,
+    });
+    t.after(row.release);
+    return row.release;
+  };
+  await new Promise<void>(resolve => setImmediate(resolve));
+  mount(9);
+  mount(8);
+  mount(0, false)();
+  assert.deepEqual(requests, ["tail"], "no extra read at the end or for non-virtualized rows");
+  mount(2);
+  mount(1);
+  assert.deepEqual(requests, ["tail", "before:4"], "share the page already on the way");
+  answer();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const last = { ...imageSource(c), virtualized: true };
+  const gallery = getTimelineGallery(agentId, last);
+  assert.equal(gallery?.owner.id, "a");
+  assert.deepEqual(gallery?.tools?.rows, ["a", 1, "b", 1, "c", 1, "note0"]);
+  assert.deepEqual(requests, ["tail", "before:4"], "never walk the history speculatively");
+});
+
+for (const demand of ["before", "after"]) {
+  test(`iOS retries a failed lookahead only for real demand arriving ${demand} the failure`, async t => {
+    const agentId = "ios-lost-connection-" + demand;
+    const notes = Array.from({ length: 10 }, (_, i) => photo("note" + i, 3 + i, "turn", "Step " + i));
+    const first = photo("first", 1), last = photo("last", 2);
+    let fail!: () => void;
+    const pending = new Promise<void>(resolve => { fail = resolve; });
+    let attempts = 0;
+    t.after(retainTurnIndex(agentId, {
+      subscribe: () => () => {},
+      async refetch({ direction }) {
+        if (direction === "tail") return {
+          entries: [last, ...notes], startCursor: { epoch: "one", seq: 2 }, hasOlder: true,
+          agent: { status: "idle" },
+        };
+        if (++attempts === 1) {
+          await pending;
+          throw new Error("Offline");
+        }
+        return { entries: [first], hasOlder: false };
+      },
+    }, 0));
+    const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+    const mount = async ({ item, seqEnd }: ReturnType<typeof photo>) => {
+      t.after(retainTurnFinalFragment({
+        agentId, sourceKey: "card" + seqEnd, phase: "complete", timestamp: seqEnd,
+        messageId: item.messageId, text: item.text, virtualized: true,
+      }));
+      await settle();
+    };
+    await settle();
+    await mount(notes[9]);
+    await mount(notes[1]);
+    if (demand === "before") await mount(first);
+    assert.equal(attempts, 1, "an older row joins the pending read");
+    fail();
+    await settle();
+    const source = { ...imageSource(last), virtualized: true };
+    if (demand === "before") assert.equal(attempts, 2, "the older row still needs its page");
+    await mount(notes[0]);
+    await mount(last);
+    if (demand === "after") {
+      assert.equal(attempts, 1);
+      assert.equal(getTimelineGallery(agentId, source), undefined, "an unverified photo stays visible");
+      await mount(first);
+    }
+    assert.equal(attempts, 2);
+    assert.equal(getTimelineGallery(agentId, source)?.owner.id, "first");
+  });
+}
+
 test("a refreshed iOS projection keeps a measured gallery, but never hides an unreachable photo", () => {
   const rows = ["a", "b", "c"].map((id, i) => ({ ...imageSource(photo(id, i + 1)), virtualized: true }));
   let entries = rows.map(({ id, text }, i) => ({ id, text, seq: i + 1, turnId: "turn", idSafe: true }));
@@ -699,6 +829,134 @@ test("scrolling back to known photos and replies in a running turn does not relo
   await show(photo("report", 5, "turn", "Revised report"));
   assert.equal(calls, 3, "a changed message can be a new final reply");
   release();
+});
+
+test("live commands don't rewind an iOS history walk or lose evicted rows on the way back", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const agentId = "ios-live-history";
+  const rows = Array.from({ length: 315 }, (_, i) => ({
+    ...photo("row" + i, i + 1, "turn", i === 214 || i === 215 ? undefined : "Step " + i),
+    timestamp: new Date(i + 1).toISOString(),
+  }));
+  const pages: number[] = [];
+  let send!: Parameters<Parameters<typeof retainTurnIndex>[1]["subscribe"]>[0];
+  const append = (seq: number) => send({ epoch: "live", seq, event: {
+    type: "timeline", item: command(seq).item, turnId: "turn",
+  } });
+  t.after(retainTurnIndex(agentId, {
+    subscribe(handler) { send = handler; return () => {}; },
+    async refetch({ cursor, limit, wholeTurns }) {
+      const end = cursor ? cursor.seq - 1 : rows.length;
+      const start = Math.max(0, end - limit);
+      pages.push(wholeTurns ? -1 : end);
+      return {
+        entries: rows.slice(start, end), hasOlder: start > 0, agent: { status: "running" },
+        startCursor: { epoch: "live", seq: start + 1 },
+      };
+    },
+  }, 0));
+  const mount = async (i: number) => {
+    const { item, seqEnd } = rows[i];
+    t.after(retainTurnFinalFragment({
+      agentId, sourceKey: item.messageId, messageId: item.messageId, text: item.text,
+      timestamp: seqEnd, phase: "complete", virtualized: true,
+    }));
+    await advance(t, 0);
+  };
+  await advance(t, 0);
+  await mount(280);
+  await mount(218);
+  assert.deepEqual(pages, [315, 215]);
+  append(316);
+  await advance(t, 50);
+  const last = { ...imageSource(rows[215]), virtualized: true };
+  assert.equal(getTimelineGallery(agentId, last)?.owner.id, "row214", "retain the seam until its first measurement");
+  await mount(23);
+  assert.deepEqual(pages, [315, 215, 15], "keep a longer lead once the user is paging through history");
+  await mount(18);
+  assert.deepEqual(pages, [315, 215, 15], "keep the cursor below the 200 rows already read");
+  for (let seq = 317; seq <= 329; seq++) append(seq);
+  await advance(t, 50);
+  await mount(225);
+  assert.deepEqual(pages, [315, 215, 15, 229], "fill a later gap only on return");
+});
+
+test("an iOS scroll ahead of a slow history page doesn't restart a running tail", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const agentId = "ios-slow-active";
+  const old = { ...photo("early", 1), timestamp: new Date(1000).toISOString() };
+  const recent = { ...photo("recent", 2), timestamp: new Date(2000).toISOString() };
+  const latest = { ...photo("latest", 4, "turn", "Done"), timestamp: new Date(3000).toISOString() };
+  const reads: string[] = [];
+  let answer!: () => void;
+  const pending = new Promise<void>(resolve => { answer = resolve; });
+  t.after(retainTurnIndex(agentId, {
+    subscribe: () => () => {},
+    async refetch({ direction, wholeTurns }) {
+      reads.push(wholeTurns ? "whole" : direction);
+      if (direction === "before") {
+        await pending;
+        return { entries: [old], hasOlder: false };
+      }
+      if (wholeTurns) return { entries: [old, recent, command(3), latest], agent: { status: "idle" }, hasOlder: false };
+      return {
+        entries: [recent, command(3, 3, "running")], agent: { status: "running" },
+        startCursor: { epoch: "one", seq: 2 }, hasOlder: true,
+      };
+    },
+  }, 0));
+  const mount = ({ item, timestamp }: typeof old) => {
+    const snapshot = { messageId: item.messageId, text: item.text, timestamp: Date.parse(timestamp), phase: "complete" as const };
+    const row = mountTurnFinalFragment({ agentId, sourceKey: item.messageId, virtualized: true, ...snapshot });
+    t.after(row.release);
+    row.update(snapshot); // The renderer's update effect also runs on the initial mount.
+  };
+  await advance(t, 0);
+  mount(recent);
+  mount(old);
+  await advance(t, 0);
+  assert.deepEqual(reads, ["tail", "before"]);
+  answer();
+  await advance(t, 0);
+  assert.equal(getTimelineGallery(agentId, { ...imageSource(recent), virtualized: true })?.owner.id, "early");
+  mount(latest);
+  await advance(t, 0);
+  assert.deepEqual(reads, ["tail", "before", "whole"], "new replies must still check for a missed close");
+  assert.equal(getTurnFinalCardPosition(agentId, "latest"), "single");
+});
+
+test("scrolling through known rows behind a tool does not repeatedly fetch the running turn", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const agentId = "scroll-behind-tool";
+  const older = photo("older", 1, "previous");
+  const notes = photo("notes", 4, "turn", "Checking the results");
+  const first = photo("first", 5), last = photo("last", 7);
+  const entries = [
+    older, photo("done", 2, "previous", "Done"), notes, first, command(6), last,
+    command(8, 8, "running"),
+  ];
+  const reads: boolean[] = [];
+  t.after(retainTurnIndex(agentId, {
+    subscribe: () => () => {},
+    async refetch({ wholeTurns }) {
+      reads.push(!!wholeTurns);
+      return { entries, agent: { status: "running" }, hasOlder: false };
+    },
+  }, 0));
+  await advance(t, 0);
+  const visit = async ({ item, seqEnd }: ReturnType<typeof photo>) => {
+    const row = mountTurnFinalFragment({
+      agentId, sourceKey: "card" + seqEnd, phase: "complete", timestamp: seqEnd,
+      messageId: item.messageId, text: item.text,
+    });
+    await advance(t, 0);
+    row.release();
+  };
+  for (const row of [last, first, notes, older, notes, first, last]) await visit(row);
+  assert.deepEqual(reads, [false]);
+  await visit(photo("last", 7, "turn", "Revised result"));
+  await visit(photo("new", 9, "turn", "The final answer"));
+  assert.deepEqual(reads, [false, true, true], "still reconcile changed and unknown replies");
 });
 
 test("a tool summary never absorbs a live tail, a permission, an interruption or a different turn", async () => {
@@ -1533,6 +1791,25 @@ test("fragment topology changes notify only siblings sharing the message id", ()
   other.release();
   last.release();
   first.release();
+});
+
+test("mounting independent chat rows skips rebuilding every visible card position", async t => {
+  const agentId = "position-simple";
+  const entries = [photo("image", 1), photo("answer", 2, "turn", "Done")];
+  t.after(retainTurnIndex(agentId, {
+    subscribe: () => () => {},
+    async refetch() { return { entries, agent: { status: "idle" }, hasOlder: false }; },
+  }, 0));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  for (const { item, seqEnd } of entries) {
+    const sourceKey = item.messageId;
+    assert.equal(getTurnFinalCardPosition(agentId, sourceKey), "none");
+    t.after(retainTurnFinalFragment({
+      agentId, sourceKey, messageId: sourceKey, text: item.text, timestamp: seqEnd, phase: "complete",
+    }));
+    assert.equal(getTurnFinalCardPosition(agentId, sourceKey), sourceKey === "image" ? "none" : "single");
+  }
+  assert.equal(turnFinalFragmentDiagnostics(agentId).positionBuilds, 0);
 });
 
 test("final card positions are built once per fragment and index version", async () => {

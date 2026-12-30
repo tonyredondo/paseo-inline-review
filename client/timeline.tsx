@@ -79,7 +79,7 @@ import {
 } from "./review-store";
 import { compileMarkdown, completedSourceKey, type CompiledMarkdown } from "./markdown-compile";
 import { singleLineTokens } from "./markdown-line";
-import { buildReadingPlan, type ReaderSections, type ReadingRow } from "./reading-sections";
+import { buildReadingPlan, hasReadingHeading, type ReaderSections, type ReadingRow } from "./reading-sections";
 import { useReading, type CommentLayouts } from "./reading";
 import { MarkdownText, renderReviewLine } from "./markdown";
 import { HtmlPreviewButton, isHtmlDocument } from "./html-preview";
@@ -95,7 +95,7 @@ import { isReviewTargetAtPath } from "../shared/review-target";
 import { finalCardHoverStore } from "./final-card-hover";
 import { ToolSummary } from "./tool-summary";
 import { gallerySource, type TimelineGallery } from "./timeline-gallery";
-import { updateGallerySpacing } from "./native-gallery-spacing";
+import { GAP, markerHeight, stageMarker, updateGallerySpacing } from "./native-gallery-spacing";
 import { trackGalleryRow } from "./native-gallery-tools";
 
 /** Data for the dotted compaction divider replacing the host's hairline. */
@@ -616,10 +616,31 @@ function CompactionDivider({
   );
 }
 
+// The native list estimates at most 480pt for a new plugin row. Measure
+// the full card inside that footprint until finality, the full layout and
+// the Sections choice have settled. Never wait on a missing layout event.
+function IOSReadingFrame({ rootRef, children }: { rootRef: Ref<View>; children: ReactNode }) {
+  const [measuring, setMeasuring] = useState(true);
+  useLayoutEffect(() => {
+    let remaining = 3;
+    let frame: number;
+    const advance = () => {
+      if (--remaining) frame = requestAnimationFrame(advance);
+      else setMeasuring(false);
+    };
+    frame = requestAnimationFrame(advance);
+    return () => cancelAnimationFrame(frame);
+  }, []);
+  return <View ref={rootRef} style={measuring ? { maxHeight: 480 - GAP, overflow: "hidden" } : undefined}>
+    {children}
+  </View>;
+}
+
 /** Keeps hover subscriptions inside the controls so markdown never rerenders. */
 const FinalCardShell = memo(function FinalCardShell({
   children,
   footer,
+  measureOnMount,
   rootRef,
   style,
   timestamp,
@@ -631,6 +652,7 @@ const FinalCardShell = memo(function FinalCardShell({
 }: {
   children: ReactNode;
   footer?: ReactNode;
+  measureOnMount: boolean;
   rootRef: Ref<View>;
   style: StyleProp<ViewStyle>;
   timestamp: Date;
@@ -640,10 +662,13 @@ const FinalCardShell = memo(function FinalCardShell({
   compact: boolean;
   hoverKey: string | null;
 }) {
-  return (
+  // Keep the text under the card in Fabric. Otherwise moving a list
+  // container can recreate every flattened paragraph in the buffer.
+  const card = (
     <View
-      ref={rootRef}
+      ref={measureOnMount ? undefined : rootRef}
       testID="inline-review-root"
+      collapsable={platform === "ios" ? false : undefined}
       style={style}
       onPointerMove={hoverKey !== null && platform === "web"
         ? () => finalCardHoverStore.show(hoverKey)
@@ -666,6 +691,7 @@ const FinalCardShell = memo(function FinalCardShell({
       ) : null}
     </View>
   );
+  return measureOnMount ? <IOSReadingFrame rootRef={rootRef}>{card}</IOSReadingFrame> : card;
 });
 
 export const FinalCardControls = memo(function FinalCardControls({
@@ -859,7 +885,7 @@ function UserMessageCard({
   );
   return (
     <View style={styles.row}>
-      <View testID="inline-review-user-message" style={styles.root}>
+      <View testID="inline-review-user-message" collapsable={layout.platform === "ios" ? false : undefined} style={styles.root}>
         <Text style={styles.sender}>{t("you")}</Text>
         {images.length > 0 ? <UserImageAttachments images={images} theme={theme} compact={layout.compact} /> : null}
         {hasText ? <Markdown>{text}</Markdown> : null}
@@ -1050,19 +1076,23 @@ export function SentReviewCard(props: SentProps) {
 
 const galleryMarker = { testID: "inline-review-gallery-continuation", collapsable: false, style: { height: 1 } };
 
-function IOSGalleryContinuation({ scope, id }: { scope: string; id: string }) {
+function IOSGalleryContinuation({ scope, id, token }: { scope: string; id: string; token: object }) {
   const marker = useRef<View>(null);
   const gap = useRef<ReturnType<typeof updateGallerySpacing>>(undefined);
-  useLayoutEffect(() => trackGalleryRow(marker.current, { scope, id, kind: "marker" }), [scope, id]);
+  const [height, setHeight] = useState(() => markerHeight(token));
+  const recycled = useRef(height === 1);
+  useLayoutEffect(() => height > 1
+    ? stageMarker(marker.current, token, () => setHeight(1))
+    : trackGalleryRow(marker.current, { scope, id, kind: "marker" }), [scope, id, token, height]);
   useLayoutEffect(() => {
-    gap.current = updateGallerySpacing(marker.current, gap.current);
+    if (height === 1) gap.current = updateGallerySpacing(marker.current, gap.current, recycled.current);
   });
   // Restore after Fabric commits the replacement (e.g. the photo editor).
   // A layout cleanup can still be writing to the outgoing tree.
   useEffect(() => () => {
     gap.current = updateGallerySpacing(null, gap.current);
   }, []);
-  return <View {...galleryMarker} ref={marker} />;
+  return <View {...galleryMarker} ref={marker} style={height === 1 ? galleryMarker.style : { height }} />;
 }
 
 function ReviewAssistantMessage({
@@ -1151,6 +1181,7 @@ function ReviewAssistantMessage({
     const handle = mountTurnFinalFragment({
       agentId: turnScopeId,
       sourceKey,
+      virtualized: layout.platform === "ios",
       messageId: data.messageId,
       text: revealed,
       timestamp: timestampValue,
@@ -1192,6 +1223,9 @@ function ReviewAssistantMessage({
     canSection: data.phase === "complete" && finalCardPosition === "single" && fragmentRole === "only" && !gallery,
   });
   const { reading, responseButton, commentResponse } = review;
+  // Keep the frame stable through streaming, mode switches and editing.
+  const [measureOnMount] = useState(() => layout.platform === "ios" && data.phase === "complete" &&
+    typeof requestAnimationFrame === "function" && hasReadingHeading(data.text));
   const spacing = messageCardSpacing(layout);
   const touch = layout.compact || hasTouchInput(layout);
   const footerHeight = touch ? 38 : 28;
@@ -1264,12 +1298,14 @@ function ReviewAssistantMessage({
   }, [layout.platform, turnScopeId, data.messageId, nativeKind, hostCardAnchor]);
   if (marker) {
     return layout.platform === "ios" && data.messageId
-      ? <IOSGalleryContinuation scope={turnScopeId} id={data.messageId} /> : <View {...galleryMarker} />;
+      ? <IOSGalleryContinuation scope={turnScopeId} id={data.messageId}
+          token={gallery?.byId.get(data.messageId)?.images ?? data} /> : <View {...galleryMarker} />;
   }
   return (
     <>
       <FinalCardShell
         rootRef={hostCardAnchor.attach}
+        measureOnMount={measureOnMount}
         style={reading.selector ? [styles.root, { paddingTop: 6, paddingBottom: Math.max(footerHeight, 36) }] : styles.root}
         footer={reading.footer}
         timestamp={timestamp}

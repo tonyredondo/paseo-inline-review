@@ -68,6 +68,8 @@ interface TimelineHandle {
 
 const INITIAL_TAIL_ENTRIES = 100;
 const HISTORICAL_PAGE_ENTRIES = 200;
+const IOS_TAIL_LEAD = 8;
+const IOS_HISTORY_LEAD = 10;
 const INCREMENTAL_PUBLISH_MS = 50;
 
 type Entry = {
@@ -256,7 +258,7 @@ interface AgentTurnIndex {
   finalText(messageId: string | null, text: string | null): string | null;
   trackLiveCandidate(sourceKey: string, messageId: string | null, text: string | null): void;
   watchUser(id: string | null, timestamp: number): () => void;
-  ensureKnown(sourceKey: string, messageId: string | null, text: string | null): void;
+  ensureKnown(sourceKey: string, messageId: string | null, text: string | null, iosMountTime?: number): void;
   forgetKnown(sourceKey: string): void;
   diagnostics(): { tailEntries: number; liveEntries: number };
 }
@@ -313,6 +315,10 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
   const tailEntries = new TimelineWindow<Entry>();
   const galleries = createTimelineGalleries(previousGalleryMessage, galleryTools, nextGalleryMessage, pendingGalleryEnd);
   let publishedMessages = new Map<string, Entry | null>();
+  let terminalCandidate: Entry | null = null;
+  let historyLeadEnd = Number.NEGATIVE_INFINITY;
+  let lastBackfillStart = Number.POSITIVE_INFINITY;
+  let firstPageThrough = Number.NEGATIVE_INFINITY;
   let projection: Entry[] | undefined;
   let liveTools: Map<string, Entry> | undefined;
   // The host updates the row where a call started. Keep its result for as
@@ -325,6 +331,9 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
   let knownAssistantTexts: string[] | Set<string> = [];
   let olderComplete = false;
   let olderCursor: TimelineCursor | null = null;
+  // Live eviction can move olderCursor forward to a more recent gap.
+  // Keep the edge of the pages already read for continued upward scroll.
+  let historyEdge: TimelineCursor | null = null;
   let timelineEpoch: string | null = null;
   let timelineAgentStatus: string | undefined;
   let snapshotAgentStatus: string | undefined;
@@ -636,21 +645,25 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     return groups >= 2 || result.failed > 0 ? result : undefined;
   }
 
-  function selectFinalEntries(entries: Entry[], agentStatus: string | undefined): Entry[] {
+  function selectFinalEntries(entries: Entry[], agentStatus: string | undefined) {
     const selected: Entry[] = [];
+    let hasAnonymous = false;
+    let candidate: Entry | null = null;
     const turns = new Map<string, {
-      firstSeq: number;
       lastAssistant: Entry | null;
       lastToolSeq: number;
     }>();
     for (const entry of entries) {
-      if (!entry.turnId || entry.kind === "notice" || entry.kind === "reasoning") continue;
-      const turn = turns.get(entry.turnId) ?? {
-        firstSeq: entry.seq,
-        lastAssistant: null,
-        lastToolSeq: Number.NEGATIVE_INFINITY,
-      };
-      turn.firstSeq = Math.min(turn.firstSeq, entry.seq);
+      if (entry.kind === "notice" || entry.kind === "reasoning") continue;
+      if (!entry.turnId) {
+        if (entry.kind === "assistant") hasAnonymous = true;
+        continue;
+      }
+      let turn = turns.get(entry.turnId);
+      if (!turn) {
+        turn = { lastAssistant: null, lastToolSeq: Number.NEGATIVE_INFINITY };
+        turns.set(entry.turnId, turn);
+      }
       if (entry.kind === "assistant") turn.lastAssistant = entry;
       if (entry.kind === "tool") {
         // A late result updates an existing control. It must not strip
@@ -658,10 +671,10 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
         const launch = galleryCalls.get(entry)?.launch ?? entry;
         turn.lastToolSeq = Math.max(turn.lastToolSeq, launch.seqStart);
       }
-      turns.set(entry.turnId, turn);
     }
 
-    const orderedTurns = [...turns.values()].sort((a, b) => a.firstSeq - b.firstSeq);
+    // The snapshot is in sequence order. A turn enters the map at its first row.
+    const orderedTurns = [...turns.values()];
     const active = agentStatus === "running" || agentStatus === "initializing";
     const latestTurnClosed = agentStatus !== undefined && !active;
     for (let index = 0; index < orderedTurns.length; index += 1) {
@@ -669,10 +682,13 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       const assistantEndsTurn = turn.lastAssistant !== null && turn.lastAssistant.seq > turn.lastToolSeq;
       if (!assistantEndsTurn) continue;
       const isLatestTurn = index === orderedTurns.length - 1;
+      if (isLatestTurn) candidate = turn.lastAssistant;
       if (!isLatestTurn || latestTurnClosed) {
         selected.push(turn.lastAssistant!);
       }
     }
+
+    if (!hasAnonymous) return { selected, candidate };
 
     // Older providers may omit turnId. Retain the user-boundary fallback, but
     // still require that no tool call follows the candidate assistant.
@@ -697,7 +713,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     if (anonymousAssistant && anonymousAssistant.seq > anonymousToolSeq) {
       if (latestTurnClosed) selected.push(anonymousAssistant);
     }
-    return selected;
+    return { selected, candidate };
   }
 
   function invalidateEntries(): void {
@@ -706,15 +722,43 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     knownAssistantIds = new Set();
     // Keep the exact snapshot, including shadowed rows from older pages.
     // Hash long replies only when an anonymous row actually asks for one.
-    const texts: string[] = [];
-    knownAssistantTexts = texts;
-    const indexAssistant = (entry: Entry): void => {
-      if (entry.kind !== "assistant") return;
-      if (entry.id !== null) knownAssistantIds.add(entry.id);
-      if (entry.text !== null) texts.push(entry.text);
-    };
+    knownAssistantTexts = [];
     for (const entry of olderEntries.values()) indexAssistant(entry);
     for (const entry of tailEntries.values()) indexAssistant(entry);
+  }
+
+  function indexAssistant(entry: Entry): void {
+    if (entry.kind !== "assistant") return;
+    if (entry.id !== null) knownAssistantIds.add(entry.id);
+    if (entry.text === null) return;
+    if (Array.isArray(knownAssistantTexts)) knownAssistantTexts.push(entry.text);
+    else knownAssistantTexts.add(entry.text);
+  }
+
+  function prependHistory(entries: Entry[]): void {
+    let fresh = !incrementalDirty;
+    for (const entry of entries) {
+      if (tailEntries.has(entry.seq)) {
+        fresh = false;
+        continue;
+      }
+      if (olderEntries.has(entry.seq)) fresh = false;
+      olderEntries.set(entry.seq, entry);
+    }
+    // A disjoint history page leaves all known IDs intact. Overlays
+    // and replacements still need a full snapshot for anonymous matches.
+    if (!fresh || !orderedEntries?.length) {
+      invalidateEntries();
+      return;
+    }
+    for (const entry of entries) indexAssistant(entry);
+    orderedEntries = entries.concat(orderedEntries).sort((a, b) => a.seq - b.seq);
+    // Launch order can differ from result order even across pages.
+    if (projection?.length && entries.length) {
+      const prefix = entries.sort((a, b) => a.seqStart - b.seqStart || a.seq - b.seq);
+      projection = prefix[prefix.length - 1].seqStart < projection[0].seqStart
+        ? prefix.concat(projection) : undefined;
+    }
   }
 
   function allEntries(): Entry[] {
@@ -758,6 +802,11 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     earliestTime = deduped.find(entry => entry.timestamp !== undefined)?.timestamp ?? 0;
     publishTimelineUsers(scope, deduped);
     const messages = new Map<string, Entry | null>();
+    // Keep the first load small. A sustained upward swipe needs more
+    // runway when the next page also contains several compact galleries.
+    const lead = historyEdge ? IOS_HISTORY_LEAD : IOS_TAIL_LEAD;
+    let remaining = olderCursor && !olderComplete ? lead : 0;
+    historyLeadEnd = Number.NEGATIVE_INFINITY;
     liveTools = undefined;
     for (const entry of deduped) {
       if (entry.liveToolId) {
@@ -773,6 +822,12 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
         (liveTools ??= new Map()).set(entry.liveToolId, entry);
       }
       if (entry.kind === "assistant" && entry.id) {
+        // A run of photos may occupy just one row. Allow a few text
+        // replies for the older page to arrive before iOS measures it.
+        if (remaining > 0) {
+          historyLeadEnd = entry.seq;
+          if (!entry.text?.includes("![")) remaining--;
+        }
         messages.set(entry.id, messages.has(entry.id) ? null : entry);
       }
     }
@@ -781,7 +836,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     const nextTextById = new Map<string, string>();
     const nextTextByReusedId = new Map<string, Map<string, string>>();
     const nextTextByCanonicalText = new Map<string, string>();
-    const selection = selectFinalEntries(deduped, effectiveAgentStatus());
+    const { selected: selection, candidate } = selectFinalEntries(deduped, effectiveAgentStatus());
     for (const entry of selection) {
       if (!entry.text) continue;
       nextTexts.add(entry.text);
@@ -803,6 +858,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       }
     }
     publishedMessages = messages;
+    terminalCandidate = candidate;
     galleries.publish(messages, nextTextById);
     peers.publish();
     // A new prompt can follow an already final answer. Wake spacing readers
@@ -841,21 +897,40 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     return false;
   }
 
-  function startBackfill(): void {
+  function approachHistory(row: Entry): void {
+    // Only advance from a new mount above a later, still mounted reply.
+    // After an attempt, wait for a row from the older page or real demand.
+    const cursor = historyEdge ?? olderCursor;
+    if (!cursor || row.seq > historyLeadEnd ||
+        row.seqStart < cursor.seq || row.seqStart >= lastBackfillStart) return;
+    for (const other of mountedMessages.values()) {
+      const later = other.id && publishedMessages.get(other.id);
+      if (later && later.seq > row.seq) {
+        startBackfill(cursor);
+        return;
+      }
+    }
+  }
+
+  function startBackfill(ahead?: TimelineCursor): void {
     if (
       stopped || !active || olderComplete || backfillInFlight || backfillBlockedByRpc ||
-      !olderCursor || !needsHistory()
+      !olderCursor || (!ahead && !needsHistory())
     ) return;
     const generation = historyVersion;
+    // The first older page can complete a gallery whose other half is
+    // about to leave the live tail. Preserve only that initial prefix.
+    if (ahead && lastBackfillStart === Number.POSITIVE_INFINITY) firstPageThrough = historyLeadEnd;
+    let pages = 0;
     const run = async (): Promise<void> => {
-      let pages = 0;
       try {
-        while (!stopped && active && !olderComplete && needsHistory() && pages < 12) {
-          const cursor = olderCursor;
+        while (!stopped && active && !olderComplete && ((ahead && pages === 0) || needsHistory()) && pages < 12) {
+          const cursor = (pages === 0 && ahead) || olderCursor;
           if (!cursor) {
             olderComplete = true;
             break;
           }
+          lastBackfillStart = cursor.seq;
           const outcome = await refetchWithTimeout(
             timeline,
             { direction: "before", cursor, limit: HISTORICAL_PAGE_ENTRIES },
@@ -879,15 +954,20 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
             invalidateEntries();
             olderComplete = false;
             olderCursor = null;
+            historyEdge = null;
             scheduleRefresh(0);
             return;
           }
-          for (const entry of parseEntries(page)) {
-            if (!tailEntries.has(entry.seq)) olderEntries.set(entry.seq, entry);
+          prependHistory(parseEntries(page));
+          const next = page.startCursor ?? null;
+          if (!historyEdge || !next || next.seq <= historyEdge.seq) {
+            historyEdge = page.hasOlder === false ? null : next;
           }
-          invalidateEntries();
-          olderCursor = page.startCursor ?? null;
-          olderComplete = page.hasOlder === false || olderCursor === null;
+          // A newer gap may also have appeared while awaiting this page.
+          if (cursor === olderCursor) {
+            olderCursor = next;
+            olderComplete = page.hasOlder === false || !next;
+          }
           pages += 1;
           removeSatisfiedRequests();
           publishFinals();
@@ -900,7 +980,9 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     let operation: Promise<void>;
     operation = run().finally(() => {
       if (backfillInFlight === operation) backfillInFlight = null;
-      if (generation !== historyVersion) startBackfill();
+      // A real lookup may have joined a failed lookahead. Give it its
+      // normal attempt, without retrying a failed speculative read alone.
+      if (generation !== historyVersion || (ahead && pages === 0)) startBackfill();
     });
     backfillInFlight = operation;
   }
@@ -955,6 +1037,9 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       if (nextEpoch) timelineEpoch = nextEpoch;
       timelineAgentStatus = payload.agent?.status;
       olderCursor = payload.startCursor ?? null;
+      if (!olderCursor || payload.hasOlder === false || (historyEdge && olderCursor.seq <= historyEdge.seq)) {
+        historyEdge = null;
+      }
       if (payload.hasOlder === false || olderCursor === null) {
         olderEntries.clear();
         olderComplete = true;
@@ -1090,6 +1175,9 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     liveEntries.clear();
     olderCursor = null;
     olderComplete = false;
+    historyEdge = null;
+    lastBackfillStart = Number.POSITIVE_INFINITY;
+    firstPageThrough = Number.NEGATIVE_INFINITY;
     timelineEpoch = epoch;
     timelineAgentStatus = undefined;
     eventAgentStatus = undefined;
@@ -1107,7 +1195,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       const oldest = tailEntries.oldest();
       if (!Number.isFinite(oldest)) break;
       const row = tailEntries.get(oldest)!;
-      if (galleries.covers(row.seqStart) || peers.covers(oldest)) olderEntries.set(oldest, row);
+      if (oldest <= firstPageThrough || galleries.covers(row.seqStart) || peers.covers(oldest)) olderEntries.set(oldest, row);
       else tailTrimmed = true;
       tailEntries.delete(oldest);
     }
@@ -1319,7 +1407,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     activity(key) {
       if (!activity) {
         const entries = allEntries();
-        activity = cardActivity(entries, selectFinalEntries(entries, effectiveAgentStatus()));
+        activity = cardActivity(entries, selectFinalEntries(entries, effectiveAgentStatus()).selected);
       }
       return activity.get(key) ?? null;
     },
@@ -1367,22 +1455,24 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       startBackfill();
       return () => { visibleUsers.delete(row); };
     },
-    ensureKnown(sourceKey: string, messageId: string | null, text: string | null): void {
+    ensureKnown(sourceKey: string, messageId: string | null, text: string | null, iosMountTime?: number): void {
       if (stopped || (messageId === null && text === null)) return;
       liveCandidates.delete(sourceKey);
       flushIncrementalPublication();
       const request = { id: messageId, text };
       mountedMessages.set(sourceKey, request);
       const previousReconciliation = reconciledCompletedCandidates.get(sourceKey);
-      // Scrolling can mount a whole screenful of completed rows again.
-      // A unique, unchanged row followed by another reply in the same
-      // turn can't be the missing final. Don't re-fetch the entire turn.
+      // On remount only the latest eligible reply can reveal a missed close.
+      // Use the same tool launch order as final cards, including late results.
       const known = messageId ? publishedMessages.get(messageId) : null;
-      const tail = allEntries().at(-1);
-      const earlier = known?.idSafe && known.text === text && known.turnId &&
-        tail?.kind === "assistant" && tail.turnId === known.turnId && tail.seq > known.seq;
+      const earlier = known?.idSafe && known.text === text && known.turnId && known !== terminalCandidate;
+      // A fling can outrun the history request. A new mount strictly
+      // before our page needs that page, not another fetch of the tail.
+      const historical = iosMountTime !== undefined && iosMountTime > 0 && olderCursor && !olderComplete &&
+        messageId && !publishedMessages.has(messageId) &&
+        iosMountTime < (tailEntries.get(tailEntries.oldest())?.timestamp ?? earliestTime);
       const needsTerminalReconciliation =
-        !earlier && finalText(messageId, text) === null &&
+        !earlier && !historical && finalText(messageId, text) === null &&
         (effectiveAgentStatus() === "running" || effectiveAgentStatus() === "initializing") &&
         (
           !previousReconciliation ||
@@ -1396,6 +1486,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       }
       if (isKnown(request)) {
         requestedMessages.delete(sourceKey);
+        if (iosMountTime !== undefined && known?.idSafe && known.text === text) approachHistory(known);
         return;
       }
       // One mounted source owns one lookup. A completed snapshot replaces any
@@ -1550,6 +1641,7 @@ function pruneFinalFragmentSource(agentId: string, sourceKey: string): void {
 export type TurnFinalFragmentInput = {
   agentId: string;
   sourceKey: string;
+  virtualized?: boolean;
   messageId: string | null;
   text: string;
   timestamp: number;
@@ -1564,7 +1656,7 @@ export function mountTurnFinalFragment(input: TurnFinalFragmentInput): {
   update(next: Omit<TurnFinalFragmentInput, "agentId" | "sourceKey">): void;
   release(): void;
 } {
-  const { agentId, sourceKey } = input;
+  const { agentId, sourceKey, virtualized } = input;
   const fragments = finalFragments.get(agentId) ?? new Map<string, TurnFinalFragment>();
   const token = Symbol(sourceKey);
   finalFragments.set(agentId, fragments);
@@ -1602,7 +1694,11 @@ export function mountTurnFinalFragment(input: TurnFinalFragmentInput): {
       updateFragmentMessageIndex(agentId, sourceKey, previousMessageId, next.messageId);
     }
     if (next.phase === "streaming") index?.trackLiveCandidate(sourceKey, next.messageId, next.text);
-    else index?.ensureKnown(sourceKey, next.messageId, next.text);
+    else {
+      // The mount and update effects can report the same initial snapshot.
+      const mountTime = virtualized && (!existing || !topologyChanged) ? next.timestamp : undefined;
+      index?.ensureKnown(sourceKey, next.messageId, next.text, mountTime);
+    }
     if (affected) notifyFinalFragments(agentId, affected);
   }
 
@@ -1667,6 +1763,15 @@ export function getTurnFinalCardPosition(
   if (cached && cached.fragmentVersion === fragmentVersion && cached.indexVersion === index.version) {
     return cached.positions.get(sourceKey) ?? "none";
   }
+
+  // Scrolling mounts one row at a time. Only split final messages need
+  // the relative positions of other fragments.
+  const own = fragments.get(sourceKey);
+  if (!own?.visible) return "none";
+  if (own.messageId === null || !index.isFinal(own.messageId)) {
+    return index.finalText(own.messageId, own.text) === null ? "none" : "single";
+  }
+  if (finalFragmentSourcesByMessage.get(agentId)?.get(own.messageId)?.size === 1) return "single";
 
   const positions = new Map<string, TurnFinalCardPosition>();
   const groups = new Map<string, TurnFinalFragment[]>();
