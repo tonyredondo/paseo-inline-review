@@ -2521,10 +2521,12 @@ function nativeToolRun() {
     track(marker, { scope: "a", id: "p2", kind: "marker" }),
     track(end, { scope: "a", id: "end", kind: "reply" }),
   ];
-  const plan = { turnId: "t", commands: 3, others: 0, failed: 0, rows: ["p1", 1, "p2", 2, "end"] };
+  const plan: import("../client/timeline-gallery.ts").GalleryTools = {
+    turnId: "t", commands: 3, others: 0, failed: 0, rows: ["p1", 1, "p2", 2, "end"],
+  };
   let visible = false;
   const bind = (open = false) => module.exports.bindNativeToolRows(header, "a", plan, open, value => { visible = value; });
-  return { first, second, plan, bind, scroll, list, unmount, visible: () => visible };
+  return { first, second, end, plan, bind, scroll, list, unmount, visible: () => visible };
 }
 
 test("first measurements of an iOS photo burst share a resize budget with the tool disclosure", () => {
@@ -2641,6 +2643,27 @@ test("buffered iOS galleries do not resize distant moving cells or fold a discar
   } finally { release?.(); }
 });
 
+test("iOS leaves a receding gallery alone until it approaches from below", () => {
+  const run = nativeToolRun();
+  run.scroll.box = { ...run.scroll.box, y: -900 };
+  frames = new Set();
+  const frame = () => {
+    for (const fn of [...frames!]) if (frames!.delete(fn)) fn();
+  };
+  const release = run.bind();
+  try {
+    frame();
+    assert.equal(run.first.control.style.display, undefined, "wait for the direction of the recycled row");
+    run.scroll.box.y = -970;
+    frame();
+    assert.equal(run.first.control.style.display, undefined, "don't resize the trailing edge");
+    run.scroll.box.y = -880;
+    frame();
+    assert.equal(run.first.control.style.display, "none", "fold before the controls arrive");
+    assert.equal(frames.size, 0);
+  } finally { release?.(); frames = undefined; }
+});
+
 test("iOS uses the first positioned frames to compact approaching galleries before their tools come into view", () => {
   const { updateGallerySpacing: measure } = module.exports;
   const run = nativeToolRun();
@@ -2734,6 +2757,35 @@ test("iOS waits when folding the approaching tool run would remove over a quarte
   } finally { release?.(); }
 });
 
+test("iOS keeps a large buffered run stable through a slow approach and folds it at rest", () => {
+  const run = nativeToolRun();
+  // With the keyboard open these two rows account for over a quarter of
+  // the viewport. The reply is still more than a full screen away.
+  run.scroll.box = { ...run.scroll.box, height: 355, y: 1300 };
+  const release = run.bind();
+  try {
+    run.scroll.box.y = 1080;
+    advanceNativePrefetch();
+    assert.equal(run.first.control.style.display, undefined, "a premature fold can evict and remount the gallery");
+    advanceNativePrefetch();
+    assert.equal(run.visible(), true, "a stationary gallery can fold before the reply is on screen");
+    assert.equal(run.first.control.style.display, "none");
+  } finally { release?.(); }
+});
+
+test("iOS does not pull a visible reply up by a large fold after a fast swipe", () => {
+  const run = nativeToolRun();
+  run.scroll.box = { ...run.scroll.box, height: 355, y: 1300 };
+  const release = run.bind();
+  try {
+    run.scroll.box.y = 230;
+    advanceNativePrefetch();
+    advanceNativePrefetch();
+    assert.equal(run.visible(), false);
+    assert.equal(run.first.control.style.display, undefined);
+  } finally { release?.(); }
+});
+
 test("iOS does not fold controls across the reading position during a fling or reversal", () => {
   const count = timers.size;
   const run = nativeToolRun();
@@ -2752,6 +2804,20 @@ test("iOS does not fold controls across the reading position during a fling or r
     assert.equal(run.visible(), true, "fold once the visible controls stop moving");
     assert.equal(run.first.control.style.display, "none");
     assert.equal(timers.size, count);
+  } finally { release?.(); }
+});
+
+test("iOS folds all the tools when a swipe stops partway through the photo", () => {
+  const run = nativeToolRun();
+  run.scroll.box = { ...run.scroll.box, y: 1080 };
+  const release = run.bind();
+  try {
+    run.scroll.box.y = 230;
+    advanceNativePrefetch();
+    assert.equal(run.first.control.style.display, undefined, "wait for the swipe to settle");
+    advanceNativePrefetch();
+    assert.deepEqual([run.visible(), run.first.control.style.display, run.second.control.style.display],
+      [true, "none", "none"]);
   } finally { release?.(); }
 });
 
@@ -2969,6 +3035,29 @@ test("a verified iOS gallery restores failed tool controls on expand and on list
   } finally { release?.(); }
 });
 
+test("iOS requires the actual compaction divider in this chat and restores the tools when it leaves", () => {
+  const run = nativeToolRun();
+  run.plan.rows[4] = { compaction: 7 };
+  const release = run.bind();
+  try {
+    assert(!run.visible(), "a reply cannot substitute for the divider");
+    run.unmount[2]?.();
+    const other = module.exports.trackGalleryRow(run.end, { scope: "b", id: null, kind: "compaction" });
+    assert(!run.visible());
+    other?.();
+    const leave = module.exports.trackGalleryRow(run.end, { scope: "a", id: null, kind: "compaction" });
+    assert.ok(timers.has(nextTimer), "the mounted divider schedules a position check");
+    advanceNativePrefetch();
+    assert.equal(run.first.control.style.display, "none");
+    assert.equal(run.second.control.style.display, "none");
+    assert.deepEqual(run.end.style, {});
+    leave?.();
+    assert(!run.visible());
+    assert.equal(run.first.control.style.display, "flex");
+    assert.equal(run.second.control.style.display, "flex");
+  } finally { release?.(); }
+});
+
 test("unrecognized or unsealed native runs keep every badge visible", () => {
   const cases: ((run: ReturnType<typeof nativeToolRun>) => void)[] = [
     run => { run.plan.failed = 4; },
@@ -3003,46 +3092,91 @@ test("unrecognized or unsealed native runs keep every badge visible", () => {
   }
 });
 
-test("the iPhone gallery offers its sealed tools without moving onto the next visible photo", async t => {
+for (const platform of ["ios", "web"]) {
+  test(`${platform} keeps one gallery owner while the list recycles photos above the viewport`, async t => {
+    const render = registeredCards().get("inline-review")!;
+    const photos = Array.from({ length: 16 }, (_, i) => ({
+      type: "assistant_message", messageId: "pic" + i, text: "![Picture](/" + i + ".png)",
+    }));
+    const shell = (count: number) => Array.from({ length: count }, (_, i) => ({
+      ...work, name: i === 4 ? "read" : "shell",
+    }));
+    const items = [prompt, ...photos.slice(0, 6), ...shell(1), ...photos.slice(6, 10), ...shell(2),
+      ...photos.slice(10, 13), ...shell(5), ...photos.slice(13), ...shell(1), answer];
+    const entries = items.map((item, i) => ({
+      item: item.type === "tool_call" ? { ...item, callId: "tool-" + i } : item,
+      turnId: "turn", seqStart: i + 1, seqEnd: i + 1,
+    }));
+    const release = module.exports.retainTurnIndex("4:hostagent", {
+      subscribe: () => () => {}, refetch: async () => ({ agent: { status: "idle" }, entries }),
+    }, 0);
+    bridge.subscribeToStores = true;
+    const scopes = photos.map(() => new HookScope());
+    t.after(() => {
+      bridge.subscribeToStores = false;
+      scopes.forEach(scope => scope.dispose());
+      release();
+      module.exports.disposeTurnIndexes();
+    });
+    const row = (i: number) => scopes[i].renderCard(render, {
+      agentId: "agent", host: { id: "host" }, timestamp: new Date(i * 1000),
+      item: { data: { ...photos[i], phase: "complete" } }, layout: { platform, compact: platform === "ios" },
+      theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) },
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    for (let i = photos.length - 1; i > 0; --i) assert.equal(row(i).props.testID, "inline-review-gallery-continuation");
+    const summary = descendants(row(0)).find(node => node.props.tools)?.props.tools;
+    assert.deepEqual(structuredClone(summary), {
+      commands: 8, others: 1, failed: 0, turnId: "turn",
+      rows: ["pic0", "pic1", "pic2", "pic3", "pic4", "pic5", 1, "pic6", "pic7", "pic8", "pic9", 2,
+        "pic10", "pic11", "pic12", 5, "pic13", "pic14", "pic15", 1, "reply"],
+    });
+    // Leaving the overscan window must not move a full-height gallery to
+    // the next marker. Otherwise the list immediately remounts this range.
+    for (let i = 0; i < 4; ++i) {
+      scopes[i].dispose();
+      assert.equal(row(i + 1).props.testID, "inline-review-gallery-continuation");
+    }
+  });
+}
+
+test("Desktop resolves the previous page before measuring a split gallery on upward scroll", async t => {
   const render = registeredCards().get("inline-review")!;
-  const photos = Array.from({ length: 16 }, (_, i) => ({
-    type: "assistant_message", messageId: "pic" + i, text: "![Picture](/" + i + ".png)",
+  const entries = Array.from({ length: 14 }, (_, i) => ({
+    turnId: "turn", seqEnd: i + 1,
+    item: { ...answer, messageId: "r" + i, text: i < 6 ? `![Photo](/${i}.png)` : "Note " + i },
   }));
-  const shell = (count: number) => Array.from({ length: count }, (_, i) => ({
-    ...work, name: i === 4 ? "read" : "shell",
-  }));
-  const items = [prompt, ...photos.slice(0, 6), ...shell(1), ...photos.slice(6, 10), ...shell(2),
-    ...photos.slice(10, 13), ...shell(5), ...photos.slice(13), ...shell(1), answer];
-  const entries = items.map((item, i) => ({
-    item: item.type === "tool_call" ? { ...item, callId: "tool-" + i } : item,
-    turnId: "turn", seqStart: i + 1, seqEnd: i + 1,
-  }));
+  const requests: string[] = [];
   const release = module.exports.retainTurnIndex("4:hostagent", {
-    subscribe: () => () => {}, refetch: async () => ({ agent: { status: "idle" }, entries }),
+    subscribe: () => () => {},
+    async refetch({ direction }) {
+      requests.push(direction);
+      const older = direction === "before";
+      return {
+        entries: older ? entries.slice(0, 4) : entries.slice(4), agent: { status: "idle" },
+        startCursor: { epoch: "one", seq: older ? 1 : 5 }, hasOlder: !older,
+      };
+    },
   }, 0);
-  bridge.subscribeToStores = true;
-  const scopes = photos.map(() => new HookScope());
+  const scopes = entries.map(() => new HookScope());
   t.after(() => {
-    bridge.subscribeToStores = false;
     scopes.forEach(scope => scope.dispose());
     release();
     module.exports.disposeTurnIndexes();
   });
-  const row = (i: number) => scopes[i].renderCard(render, {
+  const mount = (i: number) => scopes[i].renderCard(render, {
     agentId: "agent", host: { id: "host" }, timestamp: new Date(i * 1000),
-    item: { data: { ...photos[i], phase: "complete" } }, layout: { platform: "ios", compact: true },
+    item: { data: { ...entries[i].item, phase: "complete" } }, layout: { platform: "web", compact: false },
     theme: { colors: new Proxy({}, { get: () => "#aaaaaa" }) },
   });
   await new Promise<void>(resolve => setImmediate(resolve));
-  for (let i = photos.length - 1; i > 0; --i) assert.equal(row(i).props.testID, "inline-review-gallery-continuation");
-  const summary = descendants(row(0)).find(node => node.props.tools)?.props.tools;
-  assert.deepEqual(structuredClone(summary), {
-    commands: 8, others: 1, failed: 0, turnId: "turn",
-    rows: ["pic0", "pic1", "pic2", "pic3", "pic4", "pic5", 1, "pic6", "pic7", "pic8", "pic9", 2,
-      "pic10", "pic11", "pic12", 5, "pic13", "pic14", "pic15", 1, "reply"],
-  });
-  scopes[0].dispose();
-  assert.equal(row(1).props.testID, "inline-review-gallery-continuation");
+  mount(13);
+  assert.deepEqual(requests, ["tail"]);
+  mount(7);
+  mount(6);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, ["tail", "before"]);
+  assert.equal(mount(4).props.testID, "inline-review-gallery-continuation");
 });
 
 test("grouping photos across tool calls only attaches native spacing to empty iOS rows", async t => {
@@ -3296,7 +3430,7 @@ test("gallery disclosure binds only the matching siblings and releases all host 
     const inner = { style: { display: "" }, childElementCount: 1, firstElementChild: tool };
     return {
       id, getAttribute: () => rows[i].id, childElementCount: 1, firstElementChild: inner,
-      parentElement: parent, style: { minHeight: "" }, querySelector: () => i === 2 ? {} : null,
+      parentElement: parent, style: { minHeight: "" }, querySelector: (_selector: string) => i === 2 ? {} : null,
       matches: () => false, nextElementSibling: null as unknown,
     };
   });
@@ -3359,6 +3493,92 @@ test("gallery disclosure binds only the matching siblings and releases all host 
   const open = bind(header, plan, true, update)!;
   assert.deepEqual(display(), plain);
   open();
+  rows[4].id = "compaction_123";
+  const divider = bind(header, { ...plan, rows: ["a", 2, "b", 1, { compaction: 7 }] }, false, update)!;
+  assert.deepEqual(display(), plain, "a loading or unknown divider is not a boundary");
+  rows[4].querySelector = (selector: string) => selector === '[data-testid="inline-review-compaction-complete"]' ? {} : null;
+  notify();
+  assert.deepEqual(display(), folded);
+  rows[4].id = "other";
+  notify();
+  assert.deepEqual(display(), plain);
+  divider();
+
+  rows[4].id = "c";
+  rows[1].firstElementChild.firstElementChild.childElementCount = 1;
+  let scroll: (() => void) | undefined;
+  const pane = {
+    getBoundingClientRect: () => ({ top: 100, bottom: 800 }),
+    addEventListener(type: string, callback: () => void) {
+      assert.equal(type, "scroll");
+      scroll = callback;
+    },
+    removeEventListener(_type: string, callback: () => void) { if (callback === scroll) scroll = undefined; },
+  };
+  let top = -500;
+  const firstTimer = nextTimer;
+  const settle = () => {
+    for (const [id, timer] of [...timers]) if (id > firstTimer && timers.delete(id)) timer.callback();
+  };
+  const move = () => { assert(scroll); scroll(); };
+  const virtual = {
+    ...header, closest: (selector: string) => selector === "[data-message-id]" ? rows[0] : pane,
+  };
+  Object.assign(rows[0], {
+    getAttribute: (key: string) => key === "data-index" ? "0" : rows[0].id,
+    getBoundingClientRect: () => ({ top, bottom: top + 400 }),
+  });
+  const leave = bind(virtual, plan, undefined, update)!;
+  assert.deepEqual(display(), plain, "a row entering the virtual buffer must not resize its own window");
+  settle();
+  assert.deepEqual(display(), plain);
+  top = -277; // Just 23px of the row remain above the tools.
+  move();
+  settle();
+  assert.deepEqual(display(), plain, "do not move the reply when only the edge of the gallery is visible");
+  move();
+  leave();
+  assert(!scroll && !connected && !timers.has(nextTimer), "a queued check cannot rebind a recycled gallery");
+  assert.deepEqual(display(), plain);
+  const visibleRun = bind(virtual, plan, undefined, update)!;
+  top = -30; // The first 130px of the photo have already scrolled out.
+  const initial = nextTimer;
+  move();
+  assert(!timers.has(initial), "scrolling cancels the pending fold");
+  frames = new Set();
+  try {
+    settle();
+    assert.deepEqual(display(), plain, "a queued scroll can still arrive before the next paint");
+    assert.equal(frames.size, 1);
+    move();
+    assert.equal(frames.size, 0, "a scroll at the frame boundary cancels the fold");
+  } finally { frames = undefined; }
+  settle();
+  assert.deepEqual(display(), folded, "a cropped photo still has a visible disclosure");
+  assert(!scroll && connected);
+  visibleRun();
+  assert.deepEqual(display(), plain);
+  assert(!connected);
+  const interrupted = bind(virtual, plan, undefined, update)!;
+  rows[1].childElementCount = 2;
+  settle();
+  assert.deepEqual(display(), plain, "a control added during the gesture stays accessible");
+  interrupted();
+  rows[1].childElementCount = 1;
+  const explicit = bind(virtual, plan, false, update)!;
+  assert.deepEqual(display(), folded, "explicit toggles do not wait for scrolling");
+  explicit();
+  assert(!scroll && !connected);
+  const opened = bind(virtual, plan, true, update)!;
+  rows[3].nextElementSibling = null;
+  notify();
+  assert(visible, "expanding the tools can push the reply out of the virtual window");
+  assert.deepEqual(display(), plain);
+  rows[3].nextElementSibling = rows[4];
+  notify();
+  assert(visible);
+  opened();
+  assert(!scroll && !connected);
 });
 
 test("a late bottom alignment cannot hide the beginning of a report opened at the bottom", () => {

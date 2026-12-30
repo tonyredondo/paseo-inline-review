@@ -8,7 +8,7 @@ export type GallerySource = {
   paragraph: string;
   refs: Map<string, string>;
   images: GalleryImage[];
-  virtualized?: boolean;
+  virtualized?: "ios" | "web";
 };
 
 /** Resolve reference labels within each message, before combining the images. */
@@ -37,14 +37,17 @@ export type GalleryTools = {
   others: number;
   failed: number;
   // Message IDs bracket each group. A number is the call count of one
-  // native row, not an instruction to hide that many timeline entries.
-  rows: (string | number)[];
+  // native row. A compaction can seal the run but must itself stay visible.
+  rows: (string | number | { compaction: number })[];
 };
 
 function sameTools(a?: GalleryTools, b?: GalleryTools) {
   return a === b || !!a && !!b && a.turnId === b.turnId && a.commands === b.commands &&
     a.others === b.others && a.failed === b.failed &&
-    a.rows.length === b.rows.length && a.rows.every((row, i) => row === b.rows[i]);
+    a.rows.length === b.rows.length && a.rows.every((row, i) => {
+      const other = b.rows[i];
+      return row === other || (typeof row === "object" && typeof other === "object" && row.compaction === other.compaction);
+    });
 }
 
 type Selection = { id: string; text: string; local: number; enabled: boolean; open: boolean; until?: number };
@@ -116,7 +119,10 @@ export function createTimelineGalleries(
   let entries: ReadonlyMap<string, Entry | null> = new Map();
   let finals: ReadonlyMap<string, string> = new Map();
   const collapsed = new WeakMap<Entry, GallerySource | null>();
-  const projected = new Map<Entry, TimelineGallery | undefined>();
+  const projected = {
+    ios: new Map<Entry, TimelineGallery | undefined>(),
+    web: new Map<Entry, TimelineGallery | undefined>(),
+  };
 
   function indexedSource(entry?: Entry) {
     if (!entry?.id || !entry.idSafe || !entry.turnId || !entry.text || entries.get(entry.id) !== entry) return;
@@ -128,7 +134,7 @@ export function createTimelineGalleries(
     return source;
   }
 
-  function groupFor(run: GallerySource[], old?: TimelineGallery, native = false) {
+  function groupFor(run: GallerySource[], old?: TimelineGallery, platform?: GallerySource["virtualized"]) {
     // Keep a single carousel's selection ready for the next image.
     if (!run.length || (run.length === 1 && run[0].images.length < 2)) return;
     const last = run[run.length - 1];
@@ -136,26 +142,31 @@ export function createTimelineGalleries(
     // A timeline refetch can replace the entries without changing a pixel.
     // Only the virtualized rows use canonical, independently parsed sources.
     const same = old && old.owner.id === owner.id && old.sources.length === run.length &&
-      old.sources.every((row, i) => row === run[i] || (native && row.id === run[i].id && row.text === run[i].text));
+      old.sources.every((row, i) => row === run[i] || (platform && row.id === run[i].id && row.text === run[i].text));
     const group: TimelineGallery = same ? old : combine(run, owner, selection);
     // When a photo ends a turn, Paseo already folds the preceding work.
     let tools: GalleryTools | undefined;
     if (run.length > 1 && owner === run[0]) {
       const first = entries.get(owner.id)!;
+      const native = platform === "ios";
       tools = toolsFor?.(first.seqStart ?? first.seq, run, native);
       const id = tools?.rows.at(-1);
-      const end = typeof id === "string" ? entries.get(id) : undefined;
-      if (!end || (native && (!end.idSafe || !end.text?.trim() || indexedSource(end)))) tools = undefined;
+      if (typeof id !== "object") {
+        const end = typeof id === "string" ? entries.get(id) : undefined;
+        if (!end || (native && (!end.idSafe || !end.text?.trim() || indexedSource(end)))) tools = undefined;
+      }
     }
     return sameTools(group.tools, tools) ? group : { ...group, tools };
   }
 
-  // LegendList mounts a window in either direction. Resolve the whole run
-  // before the first measurement, even when only its last row is mounted.
+  // Both virtual lists can mount the tail first. Transferring ownership to
+  // the next mounted photo changes its height by a whole gallery, which
+  // can make the desktop list repeatedly mount and evict the same range.
   function virtualGroup(row: GallerySource): TimelineGallery | undefined {
     const current = entries.get(row.id);
-    if (!current || row.text !== current.text) return;
-    if (projected.has(current)) return projected.get(current);
+    if (!current || row.text !== current.text || !row.virtualized) return;
+    const cache = projected[row.virtualized];
+    if (cache.has(current)) return cache.get(current);
     if (!indexedSource(current)) return;
     let first = current;
     for (;;) {
@@ -169,10 +180,10 @@ export function createTimelineGalleries(
       if (!source) break;
       run.push(source);
     }
-    const group = groupFor(run, groups.get(row), true);
-    for (const source of run) projected.set(entries.get(source.id)!, group);
+    const group = groupFor(run, groups.get(row), row.virtualized);
+    for (const source of run) cache.set(entries.get(source.id)!, group);
     // Both directions must agree before replacing this row with a marker.
-    return projected.get(current);
+    return cache.get(current);
   }
 
   function refresh() {
@@ -249,10 +260,10 @@ export function createTimelineGalleries(
       const first = entries.get(group.sources[0].id)!;
       const last = entries.get(group.sources.at(-1)!.id)!;
       keepPending(last);
-      // Include the message sealing the last group, but no later replies.
+      // Include the closing row so it survives a live tail eviction.
       const id = group.tools?.rows.at(-1);
-      const boundary = typeof id === "string" ? entries.get(id) : undefined;
-      spans.push({ start: first.seqStart ?? first.seq, end: Math.max(last.seq, boundary?.seq ?? 0) });
+      const boundary = typeof id === "object" ? id.compaction : typeof id === "string" ? entries.get(id)?.seq : undefined;
+      spans.push({ start: first.seqStart ?? first.seq, end: Math.max(last.seq, boundary ?? 0) });
     }
     const before = groups;
     groups = next;
@@ -272,7 +283,8 @@ export function createTimelineGalleries(
     publish(messages: ReadonlyMap<string, Entry | null>, completed: ReadonlyMap<string, string>) {
       entries = messages;
       finals = completed;
-      projected.clear();
+      projected.ios.clear();
+      projected.web.clear();
       const saved = selection.current;
       if (saved && entries.get(saved.id)?.text !== saved.text) selection.current = undefined;
       refresh();

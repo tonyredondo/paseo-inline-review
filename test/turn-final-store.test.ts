@@ -335,6 +335,10 @@ function imageSource({ item }: ReturnType<typeof photo>): GallerySource {
   return gallerySource(item.messageId, item.text)!;
 }
 
+function iosPhoto(row: ReturnType<typeof photo>): GallerySource {
+  return { ...imageSource(row), virtualized: "ios" };
+}
+
 test("gallery candidates are whole image messages with message-local references", () => {
   for (const text of [
     "[Photo](/one.jpg)", "![One](/one.jpg) and ![Two](/two.jpg)", "![Photo](/one.jpg)\n\ncaption",
@@ -417,7 +421,7 @@ test("virtualized photos have one stable owner before mount and across both scro
     subscribe: () => () => {}, refetch: async () => ({ entries, agent: { status: "idle" } }),
   }, 0));
   await new Promise<void>(resolve => setImmediate(resolve));
-  const sources = photos.map(p => ({ ...imageSource(p), virtualized: true }));
+  const sources = photos.map(iosPhoto);
   const [, middle, , last] = sources;
   const initial = getTimelineGallery(scope, last);
   assert.equal(initial?.owner.id, "p0", "the first paint of the bottom photo is a marker");
@@ -461,7 +465,7 @@ test("paging past a parallel command keeps existing message IDs indexed and tool
     },
   }, 0));
   await new Promise<void>(resolve => setImmediate(resolve));
-  const last = { ...imageSource(c), virtualized: true };
+  const last = iosPhoto(c);
   t.after(subscribeTimelineGallery(agentId, last, () => {}));
   const insert = t.mock.method(Set.prototype, "add");
   t.after(mountTurnFinalFragment({
@@ -517,7 +521,7 @@ test("scrolling towards a split iOS gallery resolves its owner before measuring 
   assert.deepEqual(requests, ["tail", "before:4"], "share the page already on the way");
   answer();
   await new Promise<void>(resolve => setImmediate(resolve));
-  const last = { ...imageSource(c), virtualized: true };
+  const last = iosPhoto(c);
   const gallery = getTimelineGallery(agentId, last);
   assert.equal(gallery?.owner.id, "a");
   assert.deepEqual(gallery?.tools?.rows, ["a", 1, "b", 1, "c", 1, "note0"]);
@@ -561,7 +565,7 @@ for (const demand of ["before", "after"]) {
     assert.equal(attempts, 1, "an older row joins the pending read");
     fail();
     await settle();
-    const source = { ...imageSource(last), virtualized: true };
+    const source = iosPhoto(last);
     if (demand === "before") assert.equal(attempts, 2, "the older row still needs its page");
     await mount(notes[0]);
     await mount(last);
@@ -576,7 +580,7 @@ for (const demand of ["before", "after"]) {
 }
 
 test("a refreshed iOS projection keeps a measured gallery, but never hides an unreachable photo", () => {
-  const rows = ["a", "b", "c"].map((id, i) => ({ ...imageSource(photo(id, i + 1)), virtualized: true }));
+  const rows = ["a", "b", "c"].map((id, i) => iosPhoto(photo(id, i + 1)));
   let entries = rows.map(({ id, text }, i) => ({ id, text, seq: i + 1, turnId: "turn", idSafe: true }));
   let through = entries.length;
   const store = createTimelineGalleries(seq => entries[seq - 2], undefined, seq => seq < through ? entries[seq] : undefined);
@@ -610,7 +614,7 @@ test("gallery failures between and after photos share one disclosure with exact 
     }),
     photo("reply", 20, "turn", "Here are the results"),
   ];
-  for (const virtualized of [true, false]) {
+  for (const virtualized of ["ios", "web", undefined] as const) {
     const scope = "gallery-alert-" + virtualized;
     t.after(retainTurnIndex(scope, {
       subscribe: () => () => {}, refetch: async () => ({ entries, agent: { status: "idle" } }),
@@ -635,7 +639,7 @@ test("even one failed row between photos gets a warning when a reply seals it", 
     const entries = [first, command(2, 2, status), second, photo("end", 4, "turn", "Done")];
     t.after(retainTurnIndex(scope, { subscribe: () => () => {}, refetch: async () => ({ entries }) }, 0));
     await new Promise<void>(resolve => setImmediate(resolve));
-    const group = getTimelineGallery(scope, { ...imageSource(first), virtualized: true });
+    const group = getTimelineGallery(scope, iosPhoto(first));
     assert.equal(group?.images.length, 2);
     assert.deepEqual(group.tools, status === "completed" ? undefined : {
       turnId: "turn", commands: 1, others: 0, failed: 1, rows: ["a", 1, "b", "end"],
@@ -645,7 +649,7 @@ test("even one failed row between photos gets a warning when a reply seals it", 
 
 test("native folding requires a reply and a complete run of ordinary tools", async t => {
   const first = photo("a", 1), second = photo("b", 3);
-  const source = { ...imageSource(first), virtualized: true };
+  const source = iosPhoto(first);
   const reply = photo("last", 7, "turn", "Here are the results");
   const variants = [
     { status: "running" }, { status: "pending" }, { status: "canceled" },
@@ -689,6 +693,41 @@ test("native folding requires a reply and a complete run of ordinary tools", asy
   }, 0));
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.deepEqual(getTimelineGallery(sealed, source)?.tools?.rows, ["a", 1, "b", 1, "c", "reply"]);
+});
+
+test("a compaction seals only the completed calls above it, including the last five after the photos", async t => {
+  const photos = [1, 3, 4, 6].map((seq, i) => photo("p" + i, seq));
+  const divider = (seq: number) => ({ seqEnd: seq, turnId: "turn", item: { type: "compaction" } });
+  const entries = [
+    photos[0], command(2), photos[1], photos[2], command(5), photos[3],
+    command(7), command(8), command(9), command(10), command(11),
+    divider(12), divider(13), command(14), photo("end", 15, "turn", "Next step"),
+  ];
+  for (const platform of ["ios", "web"] as const) {
+    const scope = "gallery-compaction-" + platform;
+    t.after(retainTurnIndex(scope, {
+      subscribe: () => () => {}, refetch: async () => ({ entries }),
+    }, 0));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const source = { ...imageSource(photos[0]), virtualized: platform };
+    assert.deepEqual(getTimelineGallery(scope, source)?.tools, {
+      turnId: "turn", commands: 7, others: 0, failed: 0,
+      rows: ["p0", 1, "p1", "p2", 1, "p3", 5, { compaction: 12 }],
+    });
+  }
+  const interrupted = "gallery-interrupted-before-compaction";
+  t.after(retainTurnIndex(interrupted, {
+    subscribe: () => () => {}, refetch: async () => ({ entries: [
+      ...entries.slice(0, 11),
+      { seqEnd: 12, turnId: "turn", item: { type: "user_message", messageId: "user", text: "Wait" } },
+      divider(13),
+    ] }),
+  }, 0));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const gallery = getTimelineGallery(interrupted, iosPhoto(photos[0]));
+  assert.equal(gallery?.images.length, 4);
+  assert.equal(gallery?.tools, undefined,
+    "a later divider must not fold tools across an intervening user message");
 });
 
 test("one gallery spans eight and four completed tools and retains all seven comment targets", async () => {
@@ -869,7 +908,7 @@ test("live commands don't rewind an iOS history walk or lose evicted rows on the
   assert.deepEqual(pages, [315, 215]);
   append(316);
   await advance(t, 50);
-  const last = { ...imageSource(rows[215]), virtualized: true };
+  const last = iosPhoto(rows[215]);
   assert.equal(getTimelineGallery(agentId, last)?.owner.id, "row214", "retain the seam until its first measurement");
   await mount(23);
   assert.deepEqual(pages, [315, 215, 15], "keep a longer lead once the user is paging through history");
@@ -918,7 +957,7 @@ test("an iOS scroll ahead of a slow history page doesn't restart a running tail"
   assert.deepEqual(reads, ["tail", "before"]);
   answer();
   await advance(t, 0);
-  assert.equal(getTimelineGallery(agentId, { ...imageSource(recent), virtualized: true })?.owner.id, "early");
+  assert.equal(getTimelineGallery(agentId, iosPhoto(recent))?.owner.id, "early");
   mount(latest);
   await advance(t, 0);
   assert.deepEqual(reads, ["tail", "before", "whole"], "new replies must still check for a missed close");
@@ -1023,7 +1062,7 @@ test("a tool already running on entry stays visible until its own terminal event
   release();
 });
 
-for (const virtualized of [false, true]) {
+for (const virtualized of [undefined, "web", "ios"] as const) {
   test("a live gallery absorbs late results at launch without refreshing: " + virtualized, async t => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const scope = "gallery-late-" + virtualized;
@@ -1055,7 +1094,8 @@ for (const virtualized of [false, true]) {
     await advance(t, 50);
     const joined = group();
     assert.equal(joined.images.length, 4);
-    if (!virtualized) assert.equal(joined.tools?.commands, 4, "only the sealed prefix may fold");
+    if (virtualized !== "ios") assert.equal(joined.tools?.commands, 4, "only the sealed prefix may fold");
+    else assert.equal(joined.tools, undefined, "a native fold needs a verified closing row");
     assert.equal(joined.tools?.rows.includes("end") ?? false, false);
     const progress = () => {
       for (let i = 0; i < 260; i++) emit(photo("progress-" + seq, seq + 1, "turn", "More progress").item);

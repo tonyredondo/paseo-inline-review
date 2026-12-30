@@ -68,12 +68,12 @@ interface TimelineHandle {
 
 const INITIAL_TAIL_ENTRIES = 100;
 const HISTORICAL_PAGE_ENTRIES = 200;
-const IOS_TAIL_LEAD = 8;
-const IOS_HISTORY_LEAD = 10;
+const TAIL_LEAD = 8;
+const HISTORY_LEAD = 10;
 const INCREMENTAL_PUBLISH_MS = 50;
 
 type Entry = {
-  kind: "user" | "assistant" | "tool" | "notice" | "reasoning";
+  kind: "user" | "assistant" | "tool" | "notice" | "reasoning" | "compaction";
   user?: TimelineUser;
   promptKey?: string;
   peerStart?: number;
@@ -258,7 +258,7 @@ interface AgentTurnIndex {
   finalText(messageId: string | null, text: string | null): string | null;
   trackLiveCandidate(sourceKey: string, messageId: string | null, text: string | null): void;
   watchUser(id: string | null, timestamp: number): () => void;
-  ensureKnown(sourceKey: string, messageId: string | null, text: string | null, iosMountTime?: number): void;
+  ensureKnown(sourceKey: string, messageId: string | null, text: string | null, mountTime?: number): void;
   forgetKnown(sourceKey: string): void;
   diagnostics(): { tailEntries: number; liveEntries: number };
 }
@@ -382,9 +382,10 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     live = false,
   ): Entry | null {
     const { type } = item;
-    // Keep only the position of Paseo's thinking row, never its content.
-    if (type === "reasoning") return {
-      kind: "reasoning", work: "progress", turnId: turnId ?? null, seqStart: seq, seq, previousSeq: seq - 1,
+    // Keep only the position of the divider or thinking row, never its content.
+    if (type === "reasoning" || type === "compaction") return {
+      kind: type, work: type === "reasoning" ? "progress" : undefined,
+      turnId: turnId ?? null, seqStart: seq, seq, previousSeq: seq - 1,
       id: null, idSafe: false, text: null,
     };
     const notice = type === "notification" || type === "plugin";
@@ -620,14 +621,17 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
         else others++;
         if (!tool.completedTool) failed++;
       } else {
-        // A streamed reply cannot be an image source. It can still seal
-        // the preceding group if its ID is unique and matches Paseo's row.
-        if (row.kind !== "assistant" || !row.id) break;
+        // A pair of loading/completed events renders as one divider.
+        // Stop at the first event. Both clients must also see our completed
+        // divider immediately after the badges before hiding any of them.
+        const boundary = row.kind === "compaction" ? { compaction: row.seq }
+          : row.kind === "assistant" ? row.id : null;
+        if (!boundary) break;
         const next = sources[source];
         const calls = commands + others;
-        // Native cells need a closing reply even when the last tool
+        // Native cells need a closing row even when the last tool
         // preceded the last photo. The web binds only up to the last call.
-        if (next ? !row.idSafe || row.id !== next.id : !native && !calls) break;
+        if (next ? !row.idSafe || boundary !== next.id : !native && !calls) break;
         if (calls) {
           groups++;
           result.rows.push(calls);
@@ -636,7 +640,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
           result.failed += failed;
           commands = others = failed = 0;
         }
-        result.rows.push(row.id);
+        result.rows.push(boundary);
         if (!next) break;
         source++;
       }
@@ -654,7 +658,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       lastToolSeq: number;
     }>();
     for (const entry of entries) {
-      if (entry.kind === "notice" || entry.kind === "reasoning") continue;
+      if (entry.kind === "notice" || entry.kind === "reasoning" || entry.kind === "compaction") continue;
       if (!entry.turnId) {
         if (entry.kind === "assistant") hasAnonymous = true;
         continue;
@@ -703,7 +707,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
         anonymousToolSeq = Number.NEGATIVE_INFINITY;
         continue;
       }
-      if (entry.turnId || entry.kind === "notice" || entry.kind === "reasoning") continue;
+      if (entry.turnId || entry.kind === "notice" || entry.kind === "reasoning" || entry.kind === "compaction") continue;
       if (entry.kind === "assistant") {
         anonymousAssistant = entry;
       } else {
@@ -804,7 +808,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     const messages = new Map<string, Entry | null>();
     // Keep the first load small. A sustained upward swipe needs more
     // runway when the next page also contains several compact galleries.
-    const lead = historyEdge ? IOS_HISTORY_LEAD : IOS_TAIL_LEAD;
+    const lead = historyEdge ? HISTORY_LEAD : TAIL_LEAD;
     let remaining = olderCursor && !olderComplete ? lead : 0;
     historyLeadEnd = Number.NEGATIVE_INFINITY;
     liveTools = undefined;
@@ -823,7 +827,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       }
       if (entry.kind === "assistant" && entry.id) {
         // A run of photos may occupy just one row. Allow a few text
-        // replies for the older page to arrive before iOS measures it.
+        // replies for the older page to arrive before the list measures it.
         if (remaining > 0) {
           historyLeadEnd = entry.seq;
           if (!entry.text?.includes("![")) remaining--;
@@ -1455,7 +1459,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       startBackfill();
       return () => { visibleUsers.delete(row); };
     },
-    ensureKnown(sourceKey: string, messageId: string | null, text: string | null, iosMountTime?: number): void {
+    ensureKnown(sourceKey: string, messageId: string | null, text: string | null, mountTime?: number): void {
       if (stopped || (messageId === null && text === null)) return;
       liveCandidates.delete(sourceKey);
       flushIncrementalPublication();
@@ -1468,9 +1472,9 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       const earlier = known?.idSafe && known.text === text && known.turnId && known !== terminalCandidate;
       // A fling can outrun the history request. A new mount strictly
       // before our page needs that page, not another fetch of the tail.
-      const historical = iosMountTime !== undefined && iosMountTime > 0 && olderCursor && !olderComplete &&
+      const historical = mountTime !== undefined && mountTime > 0 && olderCursor && !olderComplete &&
         messageId && !publishedMessages.has(messageId) &&
-        iosMountTime < (tailEntries.get(tailEntries.oldest())?.timestamp ?? earliestTime);
+        mountTime < (tailEntries.get(tailEntries.oldest())?.timestamp ?? earliestTime);
       const needsTerminalReconciliation =
         !earlier && !historical && finalText(messageId, text) === null &&
         (effectiveAgentStatus() === "running" || effectiveAgentStatus() === "initializing") &&
@@ -1486,7 +1490,7 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       }
       if (isKnown(request)) {
         requestedMessages.delete(sourceKey);
-        if (iosMountTime !== undefined && known?.idSafe && known.text === text) approachHistory(known);
+        if (mountTime !== undefined && known?.idSafe && known.text === text) approachHistory(known);
         return;
       }
       // One mounted source owns one lookup. A completed snapshot replaces any

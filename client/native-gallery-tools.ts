@@ -3,13 +3,16 @@ import {
 } from "./native-gallery-spacing.ts";
 import type { GalleryTools } from "./timeline-gallery";
 
-type Anchor = { scope: string; id: string; kind: "gallery" | "marker" | "reply" };
+type Anchor = { scope: string } & (
+  | { id: string; kind: "gallery" | "marker" | "reply" }
+  | { id: null; kind: "compaction" }
+);
 type Badge = { wrapper: NativeView; badge: NativeView };
 const anchors = new WeakMap<object, Anchor>();
 const watchers = new Set<(anchor: Anchor) => void>();
 
 // Native rows have no data-message-id. Identify only our own React roots,
-// including the reply which seals the last group of finished calls.
+// including the reply or divider sealing the last group of finished calls.
 export function trackGalleryRow(view: unknown, anchor: Anchor) {
   if (!view || typeof view !== "object") return;
   anchors.set(view, anchor);
@@ -58,8 +61,13 @@ function match(header: NativeView, scope: string, tools: GalleryTools, extent: n
   if (!(viewport.height > 0) || !(box.height > 0)) return;
   const top = distantTop(box, viewport, previousTop, waited, extent);
   if (top !== undefined) return { top };
+  const y = box.y - viewport.y;
+  const settled = waited && previousTop !== undefined && samePoint(y, previousTop);
+  // Scrolling up shrinks the buffer below the viewport. Resizing its
+  // trailing row can repeatedly evict and remount the closing anchor.
+  if (y > viewport.height && (previousTop === undefined || y > previousTop)) return { top: y };
   // LegendList reuses its absolute-positioned containers in arbitrary order.
-  // Require a contiguous slice with every photo and the reply mounted.
+  // Require a contiguous slice with every photo and its closing row mounted.
   const cells = Array.from(list.childNodes, cell => ({ cell, box: cell === first ? box : cell.getBoundingClientRect() }))
     .filter(({ box }) => box.height > 0).sort((a, b) => a.box.y - b.box.y);
   const start = cells.findIndex(({ cell }) => cell === first);
@@ -76,10 +84,15 @@ function match(header: NativeView, scope: string, tools: GalleryTools, extent: n
     const body = onlyChild(cell);
     const child = body && onlyChild(body);
     if (!body || !child) return;
-    if (typeof expected === "string") {
+    if (typeof expected !== "number") {
       const anchor = anchors.get(child);
-      const kind = !i ? "gallery" : i === tools.rows.length - 1 ? "reply" : "marker";
-      if (anchor?.scope !== scope || anchor.id !== expected || anchor.kind !== kind) return;
+      if (anchor?.scope !== scope) return;
+      if (typeof expected === "object") {
+        if (i !== tools.rows.length - 1 || anchor.kind !== "compaction") return;
+      } else {
+        const kind = !i ? "gallery" : i === tools.rows.length - 1 ? "reply" : "marker";
+        if (anchor.id !== expected || anchor.kind !== kind) return;
+      }
       owners.add(anchor);
     } else {
       if (!Number.isSafeInteger(expected) || expected < 1) return;
@@ -94,16 +107,20 @@ function match(header: NativeView, scope: string, tools: GalleryTools, extent: n
     // The gallery may remount while its controls are still in view. Keep
     // the whole changing range clear of the reader during a fling, with
     // a short lead for pending native layouts. Recheck after it settles.
-    const y = box.y - viewport.y;
     const end = cells[start + tools.rows.length - 1].box.y - viewport.y;
     const margin = Math.min(420, viewport.height * 0.6);
-    const settled = waited && previousTop !== undefined && samePoint(y, previousTop);
     // Large folds can move a buffered gallery out of the list and
     // immediately back in at full height. Keep the whole approach
     // window stable for these, even when the reply is still offscreen.
-    const lead = points > viewport.height / 4 ? 2 : 1;
+    const large = points > viewport.height / 4;
+    const lead = large ? 2 : 1;
     if (!settled && y + box.height < viewport.height + margin && end > -lead * viewport.height) return { top: y };
-    return { matches, owners, scroll, points, height: viewport.height, crossesTop: y < 0 && end > 0 };
+    // The disclosure sits at the bottom of the photo, before the host
+    // gap. Cropping the photo is fine unless a late fold would shift a
+    // visible reply by more than a quarter of the viewport.
+    const disclosureTop = y + box.height - GAP;
+    const crossesTop = end > 0 && (disclosureTop < 0 || (large && y < 0 && end < viewport.height));
+    return { matches, owners, scroll, points, height: viewport.height, crossesTop };
   }
 }
 
@@ -214,10 +231,12 @@ export function bindNativeToolRows(view: unknown, scope: string, tools: GalleryT
     show(false);
   }
   function schedule(anchor?: Anchor) {
-    if (anchor && (anchor.scope !== scope || (!paused && !tools.rows.includes(anchor.id)))) return;
+    if (anchor && anchor.scope !== scope) return;
+    if (anchor && !paused && (anchor.kind === "compaction"
+      ? typeof tools.rows.at(-1) !== "object" : !tools.rows.includes(anchor.id))) return;
     // The same thread can be open in a second pane.
     if (anchor && owners && !owners.has(anchor)) return;
-    const recycling = anchor && owners?.has(anchor) && anchor.kind !== "reply";
+    const recycling = anchor && owners?.has(anchor) && (anchor.kind === "marker" || anchor.kind === "gallery");
     paused = false;
     owners = undefined;
     restore(hidden, recycling ? 2 : 0);

@@ -141,14 +141,15 @@ function useMessageComments(agentId: string, data: ReviewItemData, sourceKey: st
     : NO_COMMENTS, [comments, gallery, owner]);
 }
 
-function useTimelineGallery(scope: string, id: string | null, text: string, paragraphs: string[], refs: Map<string, string>, virtualized: boolean) {
+function useTimelineGallery(scope: string, id: string | null, text: string, paragraphs: string[], refs: Map<string, string>,
+  platform: PluginHostProps["layout"]["platform"]) {
   // The host can leave the last photo streaming until the next activity.
   // Only the text actually displayed can match the timeline's snapshot.
   const source = useMemo(() => {
     const row = id ? gallerySource(id, text, paragraphs, refs) : undefined;
-    if (row && virtualized) row.virtualized = true;
+    if (row && (platform === "ios" || platform === "web")) row.virtualized = platform;
     return row;
-  }, [id, text, paragraphs, refs, virtualized]);
+  }, [id, text, paragraphs, refs, platform]);
   const subscribe = useCallback((listener: () => void) =>
     source ? subscribeTimelineGallery(scope, source, listener) : () => {}, [scope, source]);
   const read = useCallback(() => source && getTimelineGallery(scope, source), [scope, source]);
@@ -586,6 +587,8 @@ function CompactionRule({
 }
 
 function CompactionDivider({
+  host,
+  agentId,
   item,
   theme,
   layout,
@@ -606,11 +609,18 @@ function CompactionDivider({
   const label =
     item.data.status === "loading" ? t("compacting") : t("compacted");
   const rulePlatform = layout.platform === "web" ? "web" : "native";
+  const divider = useRef<View>(null);
+  const completed = item.data.status === "completed";
+  useLayoutEffect(() => {
+    if (completed && layout.platform === "ios") {
+      return trackGalleryRow(divider.current, { scope: turnFinalScopeKey(host.id, agentId), id: null, kind: "compaction" });
+    }
+  }, [completed, layout.platform, host.id, agentId]);
   return (
-    <View testID="inline-review-root" style={styles.root}>
+    <View testID="inline-review-root" style={styles.root} ref={divider}>
       <CompactionRule platform={rulePlatform} theme={theme} />
       <Icon name="Link" size={12} color={theme.colors.foregroundMuted} />
-      <Text style={styles.label}>{label}</Text>
+      <Text testID={completed ? "inline-review-compaction-complete" : undefined} style={styles.label}>{label}</Text>
       <CompactionRule platform={rulePlatform} theme={theme} />
     </View>
   );
@@ -1181,7 +1191,7 @@ function ReviewAssistantMessage({
     const handle = mountTurnFinalFragment({
       agentId: turnScopeId,
       sourceKey,
-      virtualized: layout.platform === "ios",
+      virtualized: layout.platform === "ios" || layout.platform === "web",
       messageId: data.messageId,
       text: revealed,
       timestamp: timestampValue,
@@ -1214,7 +1224,7 @@ function ReviewAssistantMessage({
   useLayoutEffect(() => {
     if (commentKey !== sourceKey) finishStreamingComments(agentId, sourceKey, commentKey, data.messageId);
   }, [agentId, sourceKey, commentKey, data.messageId]);
-  const gallery = useTimelineGallery(turnScopeId, data.messageId, revealed, paragraphs, refs, layout.platform === "ios");
+  const gallery = useTimelineGallery(turnScopeId, data.messageId, revealed, paragraphs, refs, layout.platform);
   const follower = gallery && gallery.owner.id !== data.messageId;
   const fragmentRole = reviewFragmentRole(turnScopeId, sourceKey);
   const review = useReplyReview({

@@ -27,6 +27,7 @@ export function messageCardSpacing(layout: PluginHostProps["layout"]) {
   return layout.platform === "web" ? webPhone : phone;
 }
 
+type Bounds = { getBoundingClientRect(): { top: number; bottom: number } };
 type ChatPane = EventTarget & { scrollTop: number; scrollHeight: number; clientHeight: number };
 type Header = {
   isConnected: boolean;
@@ -48,7 +49,6 @@ export function centerEditor(view: View | Text, block = "center", inset?: number
 // On mobile web a keyboard can resize the panel after the initial reveal.
 // Read bounds only on shrink, and never move a draft the user has left.
 export function revealClippedEditor(frame: View, editor: View) {
-  type Bounds = { getBoundingClientRect(): { top: number; bottom: number } };
   const element = editor as unknown as Bounds & { ownerDocument?: { activeElement?: unknown }; contains(node: unknown): boolean };
   const focused = element.ownerDocument?.activeElement;
   if (!focused || !element.contains(focused)) return;
@@ -67,7 +67,7 @@ function atEnd(pane: ChatPane | null): boolean {
   return !!pane && pane.scrollHeight - pane.clientHeight - pane.scrollTop <= 1;
 }
 
-type HostRow = {
+type HostRow = Bounds & EventTarget & {
   getAttribute(key: string): string | null;
   matches(selector: string): boolean;
   querySelector(selector: string): unknown;
@@ -84,6 +84,41 @@ type HostView = {
     disconnect(): void;
   } } };
 };
+
+// Folding badges in the leading virtual buffer can evict their gallery,
+// restore the badges and immediately mount the same gallery again. Wait for
+// a pause before measuring and never resize that buffer in a layout effect.
+function whenGallerySettles(pane: HostRow, anchor: HostRow, start: () => void) {
+  let timer: ReturnType<typeof setTimeout>;
+  let frame: number | undefined;
+  function cancel() {
+    clearTimeout(timer);
+    if (frame !== undefined) cancelAnimationFrame(frame);
+  }
+  function stop() {
+    cancel();
+    pane.removeEventListener("scroll", schedule);
+  }
+  function check() {
+    frame = undefined;
+    const bounds = pane.getBoundingClientRect();
+    const photo = anchor.getBoundingClientRect();
+    // A clipped photo still owns its disclosure. Require a button's height
+    // of the row in view so its trailing gap can't move the reply below.
+    const visible = Math.min(photo.bottom, bounds.bottom) - Math.max(photo.top, bounds.top);
+    if (visible < 44) return;
+    stop();
+    start();
+  }
+  function schedule() {
+    cancel();
+    // Let pending scroll events run before measuring a busy frame.
+    timer = setTimeout(() => { frame = requestAnimationFrame(check); }, 350);
+  }
+  pane.addEventListener("scroll", schedule, { passive: true });
+  schedule();
+  return stop;
+}
 
 // Peers have their own virtualized host rows. Watch only direct insertions
 // and removals, once per pane, never the body of a streaming reply.
@@ -187,11 +222,13 @@ export function bindToolRows(
   const Observer = header.ownerDocument.defaultView?.MutationObserver;
   const anchor = header.closest("[data-message-id]");
   const parent = anchor?.parentElement;
-  if (!Observer || !anchor || !parent || !header.closest('[data-testid="agent-chat-scroll"]')) return;
+  const pane = header.closest('[data-testid="agent-chat-scroll"]');
+  if (!Observer || !anchor || !parent || !pane) return;
   const hidden = new Map<HostRow, HostRow>();
   const anchorId = anchor.getAttribute("data-message-id");
   const prefix = "agent_tool_turn:" + tools.turnId + "/";
   const peer = "after" in tools ? peerControls(tools) : undefined;
+  const virtualGallery = !peer && /^\d+$/.test(anchor.getAttribute("data-index") ?? "");
   const observer = new Observer(refresh);
   const changes = { childList: true, attributes: true, attributeFilter: ["data-message-id", "data-testid", "role", "tabindex"] };
   function restore() {
@@ -204,7 +241,7 @@ export function bindToolRows(
   function match(row: HostRow | null) {
     const matched = new Map<HostRow, HostRow>();
     let preserve = false;
-    let rows: (string | number | Control)[];
+    let rows: GalleryTools["rows"] | Control[];
     if ("after" in tools) {
       // Start after the last peer in this group, not after an arbitrary
       // tool row. A collapsed Overview projects all commands into one row
@@ -236,6 +273,9 @@ export function bindToolRows(
       if (typeof expected === "string") {
         if (id !== expected || (i > 0 && i < rows.length - 1 &&
             !row.querySelector('[data-testid="inline-review-gallery-continuation"]'))) return;
+      } else if (typeof expected === "object" && "compaction" in expected) {
+        if (i !== rows.length - 1 || !id?.startsWith("compaction_") ||
+            !row.querySelector('[data-testid="inline-review-compaction-complete"]')) return;
       } else {
         const control = typeof expected === "number" ? (expected > 1 ? group : badge) : expected;
         if (control !== summary && !id?.startsWith(control.thought ? "thought_" : prefix)) return;
@@ -259,8 +299,15 @@ export function bindToolRows(
     // Observe sibling insertions, never the full chat subtree or its text.
     observer.observe(parent!, { childList: true });
     observer.observe(anchor!, { attributes: true, attributeFilter: ["data-message-id"] });
-    const found = anchor!.parentElement === parent && anchor!.getAttribute("data-message-id") === anchorId
-      ? match(anchor) : undefined;
+    const mounted = anchor!.parentElement === parent && anchor!.getAttribute("data-message-id") === anchorId;
+    // Opening a long group can evict the reply. Dropping the button then
+    // brings the reply back, toggling both on every measurement. Nothing
+    // is hidden while open. Revalidate the full run on the next fold.
+    if (mounted && virtualGallery && expanded) {
+      update(true, false);
+      return;
+    }
+    const found = mounted ? match(anchor) : undefined;
     if (!found || expanded || found.preserve) restore();
     else {
       for (const [host, body] of hidden) {
@@ -279,8 +326,11 @@ export function bindToolRows(
     }
     update(!!found, !!found?.preserve);
   }
-  refresh();
-  return () => { observer.disconnect(); restore(); };
+  let cancel: (() => void) | undefined;
+  if (virtualGallery && expanded === undefined) {
+    cancel = whenGallerySettles(pane, anchor, refresh);
+  } else refresh();
+  return () => { cancel?.(); observer.disconnect(); restore(); };
 }
 
 /** Expansion changes the scroll height before the host follows the new content. */

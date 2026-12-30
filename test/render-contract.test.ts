@@ -181,7 +181,7 @@ test("the compaction divider exposes the host-wide frame marker and a native dot
     timelineSource.indexOf("function CompactionDivider"),
     timelineSource.indexOf("function timestampLabel"),
   );
-  assert.match(component, /<View testID="inline-review-root" style=\{styles\.root\}>/);
+  assert.match(component, /<View testID="inline-review-root" style=\{styles\.root\} ref=\{divider\}>/);
   assert.match(component, /layout\.platform === "web"/);
   assert.equal(component.match(/<CompactionRule /g)?.length, 2);
 
