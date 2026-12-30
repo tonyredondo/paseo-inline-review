@@ -1,5 +1,5 @@
 import { ASSISTANT_EDGE_SEPARATOR, hasNonSeparatorLine, stripTrailingHiddenAssistantMetadata } from "../shared/assistant.ts";
-import { toolStatus } from "../shared/history.ts";
+import { galleryTool, toolStatus, TRIGGER_TOOLS } from "../shared/history.ts";
 import { createPeerGroups, type PeerActivity, type PeerDelivery, type PeerSlot } from "./peer-groups.ts";
 import { disposeTimelineUsers, forgetTimelineUsers, hasTimelineUser, publishTimelineUsers, type TimelineUser } from "./timeline-users.ts";
 import { createTimelineGalleries, type GallerySource, type GalleryTools } from "./timeline-gallery.ts";
@@ -23,6 +23,7 @@ type TimelineItem = {
   name?: string;
   detail?: { type?: string };
   error?: unknown;
+  galleryBarrier?: boolean;
   agentMessage?: { event: string };
   images?: readonly { path: string; fileName: string }[];
   status?: string;
@@ -77,7 +78,7 @@ type Entry = {
   finished?: boolean;
   work?: "tool" | "trigger" | "progress";
   completedTool?: boolean;
-  nativeBadge?: boolean;
+  galleryTool?: ReturnType<typeof galleryTool>;
   toolKind?: "command" | "other";
   liveToolId?: string;
   timestamp?: number;
@@ -101,11 +102,6 @@ export function timelineCardKey(kind: TimelineCard, id: string | null | undefine
 
 // Paseo shows lifecycle notifications as badges. Older history stores
 // the same notifications as agent_message calls with event metadata.
-const TRIGGER_TOOLS = new Set([
-  "agent_finished", "agent_errored", "agent_needs_permission", "agent_closed", "heartbeat",
-]);
-const SPECIAL_TOOL = /^(?:plan|speak)$|permission/i;
-
 function workRow(item: TimelineItem): Entry["work"] {
   if (item.type !== "tool_call") return;
   if (item.agentMessage?.event === "message") return;
@@ -315,10 +311,13 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
   const finalAnswers = new WeakMap<Entry, { visible: string; canonical: string }>();
   const olderEntries = new Map<number, Entry>();
   const tailEntries = new TimelineWindow<Entry>();
-  const galleries = createTimelineGalleries(previousGalleryMessage, galleryTools, nextGalleryMessage);
+  const galleries = createTimelineGalleries(previousGalleryMessage, galleryTools, nextGalleryMessage, pendingGalleryEnd);
   let publishedMessages = new Map<string, Entry | null>();
   let projection: Entry[] | undefined;
   let liveTools: Map<string, Entry> | undefined;
+  // The host updates the row where a call started. Keep its result for as
+  // long as that row is mounted, even after the completion leaves the tail.
+  const galleryCalls = new WeakMap<Entry, { launch: Entry; result?: Entry }>();
   const peers = createPeerGroups(allEntries, peerActivity);
   const liveEntries = new TimelineWindow<Entry | null>();
   let orderedEntries: Entry[] | null = null;
@@ -386,19 +385,20 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     const time = timestamp ? Date.parse(timestamp) : NaN;
     const delivery = type === "tool_call" && item.agentMessage?.event === "message" && item.status === "completed";
     const work = workRow(item);
+    const status = work === "tool" ? toolStatus(item) : undefined;
     return {
       kind: notice ? "notice" : type === "assistant_message" ? "assistant" : type === "user_message" ? "user" : "tool",
       promptKey: type === "user_message" ? timelineCardKey("user", id ?? item.clientMessageId, time)
         : delivery ? timelineCardKey("peer", item.callId, time) : undefined,
       work,
       finished: work === "trigger" && (item.agentMessage ? item.agentMessage.event === "finished" : item.name === "agent_finished"),
-      completedTool: work === "tool" && toolStatus(item) === "completed",
-      nativeBadge: work === "tool" && typeof item.name === "string" && !!item.name.trim() && item.error == null &&
-        !SPECIAL_TOOL.test(item.name.trim()) && !SPECIAL_TOOL.test(item.detail?.type ?? ""),
+      completedTool: status === "completed",
+      galleryTool: status ? galleryTool(item, status) : undefined,
       toolKind: work === "tool" && (item.status === "completed" || item.status === "failed")
         ? /^(?:shell|[Bb]ash|exec|exec_command|command)$/.test(item.name ?? "") ? "command" : "other"
         : undefined,
-      liveToolId: (live && work === "tool") || (work === "progress" && item.status === "running") ? item.callId : undefined,
+      liveToolId: item.callId && turnId && ((live && work === "tool") || (work === "progress" && item.status === "running"))
+        ? JSON.stringify([turnId, item.callId]) : undefined,
       id,
       idSafe: true,
       turnId: turnId ?? null,
@@ -485,21 +485,35 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     return entries;
   }
 
-  // Follow projection order, not completion order. Only ordinary successful
-  // calls are transparent. Missing rows, notices and peer messages end a run.
+  // Follow projection order. Ordinary calls can finish either way. Missing
+  // rows, notices, cancellations and peer messages still end the run.
   function previousGalleryMessage(seq: number): Entry | undefined {
     let row = tailEntries.get(seq) ?? olderEntries.get(seq);
     while (row?.turnId && row.previousSeq !== null) {
       const previous = tailEntries.get(row.previousSeq) ?? olderEntries.get(row.previousSeq);
       if (!previous || previous.turnId !== row.turnId || previous.seqStart >= row.seqStart) return;
       if (previous.kind === "assistant") return previous;
-      if (!previous.completedTool) {
-        // Live calls can arrive in several events before Paseo folds them
-        // into one row. A different call finishing is never sufficient.
-        const end = previous.work === "progress" && previous.liveToolId && liveTools?.get(previous.liveToolId);
-        if (!end || !end.completedTool || end.turnId !== row.turnId || end.seq <= previous.seq) return;
-      }
+      if (!previous.galleryTool && !galleryCalls.get(previous)?.result?.galleryTool) return;
       row = previous;
+    }
+  }
+
+  // A background command may outlive the following reply by many pages.
+  // Keep only the unsealed interval, never the intervening conversation.
+  function pendingGalleryEnd(start: number) {
+    if (!liveTools) return;
+    const rows = projection ??= projectedRows();
+    const i = projectionIndex(rows, start);
+    const first = rows[i];
+    if (!first?.turnId || first.seqStart !== start) return;
+    let pending = false;
+    for (let j = i + 1; j < rows.length; ++j) {
+      const row = rows[j];
+      if (row.turnId !== first.turnId || row.previousSeq !== rows[j - 1].seq) return;
+      if (row.kind === "assistant") return pending ? row.seq : undefined;
+      if (row.galleryTool || galleryCalls.get(row)?.result?.galleryTool) continue;
+      if (row.work !== "progress" || !row.liveToolId) return;
+      pending = true;
     }
   }
 
@@ -583,23 +597,23 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     const first = rows[start];
     if (!first?.turnId || first.seqStart !== startSeq || first.id !== sources[0].id) return;
     const result: GalleryTools = { turnId: first.turnId, commands: 0, others: 0, failed: 0, rows: [first.id] };
-    let source = 1, groups = 0, commands = 0, others = 0, failed = 0, pendingUntil = 0;
+    let source = 1, groups = 0, commands = 0, others = 0, failed = 0;
     for (let i = start + 1; i < rows.length; i++) {
       const row = rows[i];
       if (row.turnId !== first.turnId || row.previousSeq !== rows[i - 1].seq) break;
-      if (row.work === "progress" && row.liveToolId) {
-        const done = liveTools?.get(row.liveToolId);
-        if (!done?.toolKind || done.turnId !== row.turnId || done.seq <= row.seq) break;
-        pendingUntil = Math.max(pendingUntil, done.seq);
-      } else if (row.toolKind) {
-        if (native && (!row.nativeBadge || !row.completedTool)) return;
-        if (row.toolKind === "command") commands++;
+      const call = galleryCalls.get(row);
+      if (call && !call.result?.galleryTool) break;
+      if (call && call.launch !== row) continue;
+      const tool = call?.result ?? row;
+      if (tool.toolKind) {
+        if (tool.galleryTool !== "badge") return;
+        if (tool.toolKind === "command") commands++;
         else others++;
-        if (!row.completedTool) failed++;
+        if (!tool.completedTool) failed++;
       } else {
         // A streamed reply cannot be an image source. It can still seal
         // the preceding group if its ID is unique and matches Paseo's row.
-        if (row.kind !== "assistant" || !row.id || pendingUntil >= row.seqStart) break;
+        if (row.kind !== "assistant" || !row.id) break;
         const next = sources[source];
         const calls = commands + others;
         // Native cells need a closing reply even when the last tool
@@ -618,7 +632,8 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
         source++;
       }
     }
-    return groups >= 2 ? result : undefined;
+    // Even a single native summary can conceal a failure behind a count.
+    return groups >= 2 || result.failed > 0 ? result : undefined;
   }
 
   function selectFinalEntries(entries: Entry[], agentStatus: string | undefined): Entry[] {
@@ -637,7 +652,12 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
       };
       turn.firstSeq = Math.min(turn.firstSeq, entry.seq);
       if (entry.kind === "assistant") turn.lastAssistant = entry;
-      if (entry.kind === "tool") turn.lastToolSeq = Math.max(turn.lastToolSeq, entry.seq);
+      if (entry.kind === "tool") {
+        // A late result updates an existing control. It must not strip
+        // the comment action from a reply below it, live or on reopen.
+        const launch = galleryCalls.get(entry)?.launch ?? entry;
+        turn.lastToolSeq = Math.max(turn.lastToolSeq, launch.seqStart);
+      }
       turns.set(entry.turnId, turn);
     }
 
@@ -740,7 +760,18 @@ function createAgentTurnIndex(timeline: TimelineHandle, scope: string): AgentTur
     const messages = new Map<string, Entry | null>();
     liveTools = undefined;
     for (const entry of deduped) {
-      if (entry.liveToolId) (liveTools ??= new Map()).set(entry.liveToolId, entry);
+      if (entry.liveToolId) {
+        const previous = liveTools?.get(entry.liveToolId);
+        if (previous?.work === "progress") {
+          // All progress updates and the final event represent a single
+          // host control. Never move it to a later photo or count it twice.
+          const call = galleryCalls.get(previous) ?? { launch: previous };
+          if (entry.work === "tool") call.result = entry;
+          galleryCalls.set(previous, call);
+          galleryCalls.set(entry, call);
+        }
+        (liveTools ??= new Map()).set(entry.liveToolId, entry);
+      }
       if (entry.kind === "assistant" && entry.id) {
         messages.set(entry.id, messages.has(entry.id) ? null : entry);
       }

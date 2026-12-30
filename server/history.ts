@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { PluginHandlerContext, PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import {
-  appendReaderHints, atDestination, checkHistoryPage, collectReaderHint, collectTurnEnd, HistoryChanged,
+  appendReaderHints, atDestination, blocksGalleryDetail, checkHistoryPage, collectReaderHint, collectTurnEnd, HistoryChanged,
   readerChanged, readerPassage, READER_LIMIT, READER_PAGES, toolStatus,
   type HistoryPage, type HistoryRequest, type HistoryScope, type HistoryUpdate, type ReaderHint, type ReaderQuestion,
 } from "../shared/history.ts";
@@ -32,11 +32,15 @@ function projectItem(item: Item, reader: boolean, compact = false): Item | undef
       sender: sender && { id: sender.id, title: sender.title, serverId: sender.serverId },
     } };
   }
-  if (type === "tool_call") return {
-    type, name: item.name, status: toolStatus(item),
-    callId: !compact || agentMessage?.event === "message" ? item.callId : undefined,
-    agentMessage: agentMessage && { event: agentMessage.event },
-  };
+  if (type === "tool_call") {
+    const status = toolStatus(item);
+    return {
+      type, name: item.name, status,
+      ...(blocksGalleryDetail(item, status) && { galleryBarrier: true }),
+      callId: !compact || agentMessage?.event === "message" ? item.callId : undefined,
+      agentMessage: agentMessage && { event: agentMessage.event },
+    };
+  }
   // The card index uses adjacent sequences, even across rows it doesn't render.
   return { type };
 }
@@ -249,24 +253,28 @@ export async function publishHistory({ agentId, view, resume, batch }: HistorySc
   let pending: HistoryUpdate[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   let characters = 0;
-  // Only a gallery or an agent delivery can introduce a tool disclosure.
-  // Keep the rest of the stream free of tool IDs.
+  // Until the first turn boundary, a call from the opening snapshot can
+  // finish after any amount of text. Keep its opaque key across messages.
   let trackCalls: boolean | undefined;
   const activeTools = new Map<string, string>();
   function liveItem(item: Item, seq: number) {
     const row = projectItem(item, false, batch);
     if (!batch || !row) return row;
+    if (trackCalls === undefined && row.type !== "user_message") {
+      if (item.callId && !item.agentMessage) row.callId = outstandingKey(item.callId);
+      return row;
+    }
     if (item.agentMessage?.event === "message") {
       trackCalls = true;
     } else if (row.type !== "tool_call" && row.type !== "reasoning") {
       trackCalls = row.type === "assistant_message" && !!row.text?.includes("![");
     } else if (item.callId && !item.agentMessage) {
-      // Correlate updates with a short local key instead of provider IDs.
-      // No more calls can fit in the client's 100-event live window.
+      // For turns observed from the start, only a gallery or an agent
+      // delivery needs a key. Bound the number of simultaneous calls.
       if (trackCalls && item.status === "running" && !activeTools.has(item.callId) && activeTools.size < 100) {
         activeTools.set(item.callId, String(seq));
       }
-      row.callId = trackCalls === undefined ? outstandingKey(item.callId) : activeTools.get(item.callId);
+      row.callId = activeTools.get(item.callId);
       if (item.status !== "running") activeTools.delete(item.callId);
     }
     return row;
@@ -288,7 +296,7 @@ export async function publishHistory({ agentId, view, resume, batch }: HistorySc
       if (pending.length) flush();
       if (row.type !== "timeline" && row.type !== "ready") {
         activeTools.clear();
-        trackCalls = row.type === "turn_started" ? false : undefined;
+        trackCalls = row.type.startsWith("turn_") ? false : undefined;
       }
       publish(row);
     }

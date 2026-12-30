@@ -107,6 +107,7 @@ export function createTimelineGalleries(
   previousMessage: (seq: number) => Entry | undefined,
   toolsFor?: (start: number, sources: GallerySource[], native: boolean) => GalleryTools | undefined,
   nextMessage?: (start: number) => Entry | undefined,
+  pendingEnd?: (start: number) => number | undefined,
 ) {
   const listeners = new Map<GallerySource, () => void>();
   const selection: { current?: Selection } = {};
@@ -231,10 +232,23 @@ export function createTimelineGalleries(
       previous = entry;
     }
     finish();
+    // A live call can still join the next photo or the last disclosure.
+    // Remember the interval without folding anything until it finishes.
+    function keepPending(last: Entry) {
+      const start = last.seqStart ?? last.seq;
+      const end = pendingEnd?.(start);
+      if (end !== undefined) spans.push({ start, end });
+    }
+    for (const row of listeners.keys()) {
+      if (next.has(row)) continue;
+      const entry = entries.get(row.id);
+      if (entry?.idSafe && entry.text === row.text) keepPending(entry);
+    }
     for (const group of new Set(next.values())) {
       if (group.sources.length < 2) continue;
       const first = entries.get(group.sources[0].id)!;
       const last = entries.get(group.sources.at(-1)!.id)!;
+      keepPending(last);
       // Include the message sealing the last group, but no later replies.
       const id = group.tools?.rows.at(-1);
       const boundary = typeof id === "string" ? entries.get(id) : undefined;

@@ -33,7 +33,8 @@ export function ToolSummary({ tools, theme, compact, nativeScope }: {
     tools.commands && t("galleryCommands", { count: tools.commands }),
     tools.others && t("galleryTools", { count: tools.others }),
   ].filter(Boolean).join(" · ");
-  const label = failures ? counts + " · " + t("galleryFailures", { count: failures }) : counts;
+  const alert = failures ? t("galleryFailures", { count: failures }) : "";
+  const label = alert ? counts + " · " + alert : counts;
   const { colors } = theme;
   const ink = readableInk(colors.foregroundMuted, colors.surface2);
   const danger = readableInk(colors.statusDanger, colors.surface2);
@@ -51,10 +52,12 @@ export function ToolSummary({ tools, theme, compact, nativeScope }: {
         backgroundColor: pressed || hovered ? colors.surface2 : colors.surface1,
       })}>
       <Icon name="Wrench" size={15} color={ink} />
-      <Text style={{ color: ink, fontSize, flexShrink: 1 }}>{counts}</Text>
-      {failures > 0 && <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+      <Text style={{ color: ink, fontSize, flexShrink: 1 }}>
+        {alert ? counts.replace(/(\d) /g, "$1\u00a0") : counts}
+      </Text>
+      {!!alert && <View style={{ flexDirection: "row", alignItems: "center", gap: 4, maxWidth: "44%" }}>
         <Icon name="TriangleAlert" size={14} color={danger} />
-        <Text style={{ color: danger, fontSize, fontWeight: "600" }}>{failures}</Text>
+        <Text style={{ color: danger, fontSize, fontWeight: "600", flexShrink: 1 }}>{alert}</Text>
       </View>}
       <Icon name={open ? "ChevronUp" : "ChevronDown"} size={16} color={ink} />
     </Pressable>

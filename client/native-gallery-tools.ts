@@ -9,7 +9,7 @@ const anchors = new WeakMap<object, Anchor>();
 const watchers = new Set<(anchor: Anchor) => void>();
 
 // Native rows have no data-message-id. Identify only our own React roots,
-// including the reply which seals the last group of successful calls.
+// including the reply which seals the last group of finished calls.
 export function trackGalleryRow(view: unknown, anchor: Anchor) {
   if (!view || typeof view !== "object") return;
   anchors.set(view, anchor);
@@ -88,7 +88,7 @@ function match(header: NativeView, scope: string, tools: GalleryTools, previousT
       matches.push({ wrapper: body, badge: child });
     }
   }
-  return matches.length >= 2 && calls === tools.commands + tools.others ? { matches, owners } : undefined;
+  return matches.length >= (tools.failed ? 1 : 2) && calls === tools.commands + tools.others ? { matches, owners } : undefined;
 }
 
 function restore(rows: Badge[]) {
@@ -105,7 +105,8 @@ function restore(rows: Badge[]) {
 
 export function bindNativeToolRows(view: unknown, scope: string, tools: GalleryTools, expanded: boolean,
   show: (visible: boolean) => void) {
-  if (!view || tools.failed || typeof requestAnimationFrame !== "function") return;
+  if (!view || !Number.isSafeInteger(tools.failed) || tools.failed < 0 ||
+      tools.failed > tools.commands + tools.others || typeof requestAnimationFrame !== "function") return;
   if (expanded) {
     show(true);
     return;

@@ -2600,9 +2600,33 @@ test("the same iOS conversation in two panes owns two independent tool disclosur
   } finally { close?.(); release?.(); }
 });
 
+test("a verified iOS gallery restores failed tool controls on expand and on list recycling", () => {
+  const run = nativeToolRun();
+  run.plan.failed = 3;
+  let release = run.bind();
+  try {
+    assert.ok(run.visible());
+    assert.equal(run.first.control.style.display, "none");
+    assert.equal(run.second.control.style.display, "none");
+    release?.();
+    release = run.bind(true);
+    assert.equal(run.first.control.style.display, "flex");
+    assert.equal(run.second.control.style.display, "flex");
+    release?.();
+    release = run.bind();
+    run.unmount[1]?.();
+    assert.equal(run.visible(), false);
+    assert.equal(run.first.control.style.display, "flex");
+    assert.equal(run.second.control.style.display, "flex");
+  } finally { release?.(); }
+});
+
 test("unrecognized or unsealed native runs keep every badge visible", () => {
   const cases: ((run: ReturnType<typeof nativeToolRun>) => void)[] = [
-    run => { run.plan.failed = 1; },
+    run => { run.plan.failed = 4; },
+    run => { run.plan.failed = -1; },
+    run => { run.plan.failed = NaN; },
+    run => { run.plan.failed = 1; run.plan.rows[2] = "unknown"; },
     run => { run.scroll.id = "other-scroll"; },
     run => { run.second.control.childNodes.push(run.second.labels); },
     run => { run.second.labels.childNodes.push(run.second.labels); },

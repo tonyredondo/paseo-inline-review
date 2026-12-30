@@ -22,6 +22,7 @@ const entry = z.object({
     type: z.string(), text: optionalText, messageId: optionalText, clientMessageId: optionalText,
     images: z.array(z.object({ path: z.string(), fileName: z.string() })).optional(),
     message: optionalText, callId: optionalText, name: optionalText, status: optionalText,
+    galleryBarrier: z.literal(true).optional(),
     agentMessage: z.object({
       event: z.string(), text: optionalText,
       sender: z.object({ id: z.string(), title: optionalText, serverId: optionalText }).optional(),
@@ -109,12 +110,37 @@ export function toolStatus({ status, detail }: { status?: string; detail?: unkno
   return status;
 }
 
+export const TRIGGER_TOOLS = new Set([
+  "agent_finished", "agent_errored", "agent_needs_permission", "agent_closed", "heartbeat",
+]);
+const SPECIAL_TOOL = /^(?:plan|speak|agent_message)$|permission/i;
+
+// Keep interactive rows and inconsistent results out of a gallery. The compact
+// timeline only needs this flag when the evidence would be dropped with detail.
+export function blocksGalleryDetail(item: {
+  detail?: unknown; error?: unknown; galleryBarrier?: boolean;
+}, status: string | undefined) {
+  const detail = item.detail;
+  return item.galleryBarrier || (status === "completed" && item.error != null) ||
+    !!(detail && typeof detail === "object" && "type" in detail &&
+      typeof detail.type === "string" && SPECIAL_TOOL.test(detail.type.trim()));
+}
+
+export function galleryTool(item: {
+  name?: string; detail?: unknown; error?: unknown; agentMessage?: unknown; galleryBarrier?: boolean;
+}, status: string | undefined) {
+  if ((status !== "completed" && status !== "failed") || item.agentMessage || blocksGalleryDetail(item, status)) return;
+  const name = item.name?.trim();
+  if (!name) return "anonymous";
+  if (!TRIGGER_TOOLS.has(name) && !SPECIAL_TOOL.test(name)) return "badge";
+}
+
 // Capture just enough context to group adjacent screenshots and distinguish
 // an interrupted turn from one whose last tool failed. Runs of hidden barriers
 // cost one marker. The daemon never needs to send a command, result or call ID.
 export function collectReaderHint(hints: ReaderHint[], ends: Map<string, number | null>,
   { item, turnId, seqEnd: seq, timestamp }: ReaderEvent & {
-    item: { status?: string; agentMessage?: unknown };
+    item: { status?: string; name?: string; agentMessage?: unknown };
   }) {
   if (item.type === "assistant_message") {
     if (turnId && item.text?.includes("![")) hints.push({ seq, kind: "photo", turnId });
@@ -123,20 +149,19 @@ export function collectReaderHint(hints: ReaderHint[], ends: Map<string, number 
   if (item.type === "user_message" || item.type === "error") return;
   if (item.type === "tool_call") {
     const status = toolStatus(item);
-    if (status === "completed" && !item.agentMessage) return;
     if (status === "failed" && !ends.has(turnId || "")) {
       hints.push({ seq, kind: "failure", turnId, timestamp });
-      return;
     }
+    if (galleryTool(item, status)) return;
   }
   if (hints.at(-1)?.kind !== "barrier") hints.push({ seq, kind: "barrier" });
 }
 
-// Batches arrive newest first. An older failure followed by a retry in the
-// next page still separates galleries, but is no longer a terminal failure.
+// The first failure in an older page may already have a reply or retry
+// on a newer one. Only the terminal failure needs its own reader row.
 export function appendReaderHints(hints: ReaderHint[], ends: Map<string, number | null>, page: HistoryPage["hints"]) {
   if (page) for (const hint of page) {
-    hints.push(hint.kind === "failure" && ends.has(hint.turnId || "") ? { seq: hint.seq, kind: "barrier" } : hint);
+    if (hint.kind !== "failure" || !ends.has(hint.turnId || "")) hints.push(hint);
   }
 }
 

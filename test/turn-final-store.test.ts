@@ -467,13 +467,59 @@ test("a refreshed iOS projection keeps a measured gallery, but never hides an un
   release();
 });
 
-test("native folding requires a reply and a complete run of successful, ordinary tools", async t => {
+test("gallery failures between and after photos share one disclosure with exact counts", async t => {
+  const first = photo("a", 1), second = photo("b", 4);
+  const failed = { ...command(2).item, status: "failed", error: { message: "Failed" } };
+  const entries = [
+    first, { ...command(2), item: failed }, command(3), second,
+    ...Array.from({ length: 15 }, (_, i) => {
+      const step = command(i + 5);
+      if (i === 6) return { ...step, item: { ...step.item, detail: { type: "shell", exitCode: 1 } } };
+      if (i === 10) return { ...step, item: { ...failed, name: "fetch_file" } };
+      return i === 13 ? command(i + 5, i + 5, "completed", "read") : step;
+    }),
+    photo("reply", 20, "turn", "Here are the results"),
+  ];
+  for (const virtualized of [true, false]) {
+    const scope = "gallery-alert-" + virtualized;
+    t.after(retainTurnIndex(scope, {
+      subscribe: () => () => {}, refetch: async () => ({ entries, agent: { status: "idle" } }),
+    }, 0));
+    const [a, b] = [first, second].map(row => ({ ...imageSource(row), virtualized }));
+    for (const source of [b, a]) t.after(subscribeTimelineGallery(scope, source, () => {}));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const gallery = getTimelineGallery(scope, b);
+    assert.equal(gallery?.images.length, 2);
+    assert.equal(getTimelineGallery(scope, a), gallery);
+    assert.equal(gallery.anchor(1)?.galleryId, "b");
+    assert.deepEqual(gallery.tools, {
+      turnId: "turn", commands: 15, others: 2, failed: 3, rows: ["a", 2, "b", 15, "reply"],
+    });
+  }
+});
+
+test("even one failed row between photos gets a warning when a reply seals it", async t => {
+  const first = photo("a", 1), second = photo("b", 3);
+  for (const status of ["completed", "failed"]) {
+    const scope = "one-badge-" + status;
+    const entries = [first, command(2, 2, status), second, photo("end", 4, "turn", "Done")];
+    t.after(retainTurnIndex(scope, { subscribe: () => () => {}, refetch: async () => ({ entries }) }, 0));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const group = getTimelineGallery(scope, { ...imageSource(first), virtualized: true });
+    assert.equal(group?.images.length, 2);
+    assert.deepEqual(group.tools, status === "completed" ? undefined : {
+      turnId: "turn", commands: 1, others: 0, failed: 1, rows: ["a", 1, "b", "end"],
+    });
+  }
+});
+
+test("native folding requires a reply and a complete run of ordinary tools", async t => {
   const first = photo("a", 1), second = photo("b", 3);
   const source = { ...imageSource(first), virtualized: true };
   const reply = photo("last", 7, "turn", "Here are the results");
   const variants = [
-    { status: "running" }, { status: "failed" }, { status: "canceled" },
-    { detail: { type: "shell", exitCode: 1 } }, { error: "failed" },
+    { status: "running" }, { status: "pending" }, { status: "canceled" },
+    { status: "failed", name: "ask_permission" }, { error: "failed" },
     { name: "ask_permission" }, { name: "speak" }, { detail: { type: "plan" } },
     { detail: { type: "permission_request" } }, { name: "   " },
     { name: "agent_finished" }, { type: "notification" }, { type: "permission_request" },
@@ -719,6 +765,127 @@ test("a tool already running on entry stays visible until its own terminal event
   release();
 });
 
+for (const virtualized of [false, true]) {
+  test("a live gallery absorbs late results at launch without refreshing: " + virtualized, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const scope = "gallery-late-" + virtualized;
+    const [a, b, c, d] = [photo("a", 1), photo("b", 3), photo("c", 5), photo("d", 9)];
+    const call = (seq: number, callId: string, status = "running") => ({
+      ...command(seq), item: { ...command(seq, seq, status).item, callId },
+    });
+    const entries = [a, command(2), b, command(4), c, call(6, "late"), call(7, "late"),
+      call(8, "parallel"), d, call(10, "last"), command(11, 11, "completed", "read"),
+      photo("end", 12, "turn", "Report")];
+    let send!: (message: unknown) => void;
+    let reads = 0;
+    const release = retainTurnIndex(scope, {
+      subscribe(cb) { send = cb; return () => {}; },
+      async refetch() { reads++; return { entries, agent: { status: "running" }, hasOlder: false }; },
+    }, 0);
+    const sources = [a, b, c, d].map(row => ({ ...imageSource(row), virtualized }));
+    const stops = sources.map(source => subscribeTimelineGallery(scope, source, () => {}));
+    const group = () => getTimelineGallery(scope, sources[0])!;
+    let seq = 12;
+    const emit = (item: object, turnId = "turn") => send({ seq: ++seq, event: { type: "timeline", turnId, item } });
+    await advance(t, 0);
+    assert.equal(group().images.length, 3);
+    emit(call(13, "parallel", "failed").item);
+    emit(call(14, "late", "completed").item, "other-turn");
+    await advance(t, 50);
+    assert.equal(group().images.length, 3, "another turn cannot finish this call");
+    emit(call(15, "late", "completed").item);
+    await advance(t, 50);
+    const joined = group();
+    assert.equal(joined.images.length, 4);
+    if (!virtualized) assert.equal(joined.tools?.commands, 4, "only the sealed prefix may fold");
+    assert.equal(joined.tools?.rows.includes("end") ?? false, false);
+    const progress = () => {
+      for (let i = 0; i < 260; i++) emit(photo("progress-" + seq, seq + 1, "turn", "More progress").item);
+    };
+    progress();
+    await advance(t, 50);
+    emit(call(seq + 1, "last", "completed").item);
+    await advance(t, 50);
+    assert.equal(group().images, joined.images);
+    assert.deepEqual(group().tools, {
+      turnId: "turn", commands: 5, others: 1, failed: 1, rows: ["a", 1, "b", 1, "c", 2, "d", 2, "end"],
+    });
+    const sealed = group();
+    progress();
+    await advance(t, 50);
+    assert.equal(group(), sealed, "evicting the terminal events preserves the mounted result");
+    assert.equal(turnIndexDiagnostics(scope)?.tailEntries, 100);
+    assert.equal(reads, 1);
+    stops.forEach(stop => stop());
+    release();
+  });
+}
+
+test("a late gallery result keeps the reply commentable both live and on reopen", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const scope = "gallery-last-reply";
+  const a = photo("a", 1), b = photo("b", 3), end = photo("reply", 5, "turn", "Here you go");
+  const task = { ...command(4, 4, "running").item, callId: "late" };
+  let send!: (message: unknown) => void;
+  let reads = 0;
+  const release = retainTurnIndex(scope, {
+    subscribe(cb) { send = cb; return () => {}; },
+    async refetch() {
+      const call = ++reads === 1 ? { ...command(4), item: task } : command(4, 6);
+      return { entries: [a, command(2), b, call, end], agent: { status: "idle" }, hasOlder: false };
+    },
+  }, 0);
+  const first = imageSource(a);
+  const stops = [first, imageSource(b)].map(row => subscribeTimelineGallery(scope, row, () => {}));
+  await advance(t, 0);
+  assert.equal(isTurnFinalMessage(scope, "reply"), true);
+  send({ seq: 6, event: { type: "timeline", turnId: "turn", item: { ...task, status: "completed" } } });
+  await advance(t, 50);
+  assert.equal(isTurnFinalMessage(scope, "reply"), true, "finishing a call is not a new tool row");
+  assert.equal(getTimelineGallery(scope, first)?.tools?.commands, 2);
+  assert.equal(reads, 1);
+  send({ event: { type: "subscription_restored" } });
+  await advance(t, 0);
+  assert.equal(reads, 2);
+  assert.equal(isTurnFinalMessage(scope, "reply"), true, "projected calls follow launch order");
+  send({ seq: 7, event: { type: "timeline", turnId: "turn", item: { ...task, callId: "new" } } });
+  await advance(t, 50);
+  assert.equal(isTurnFinalMessage(scope, "reply"), false, "a genuinely new call still supersedes the reply");
+  stops.forEach(stop => stop());
+  release();
+});
+
+test("a late gallery failure belongs only to its original pair of photos", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const scope = "gallery-overlap";
+  const a = photo("a", 1), b = photo("b", 3), c = photo("c", 6), d = photo("d", 9);
+  const task = { ...command(2, 2, "running").item, callId: "late" };
+  const entries = [a, { ...command(2), item: task }, b, command(4),
+    photo("report", 5, "turn", "First report"), c, command(7)];
+  let send!: (message: unknown) => void;
+  const release = retainTurnIndex(scope, {
+    subscribe(cb) { send = cb; return () => {}; },
+    refetch: async () => ({ entries, agent: { status: "running" }, hasOlder: false }),
+  }, 0);
+  const sources = [a, b, c, d].map(imageSource);
+  const stops = sources.map(source => subscribeTimelineGallery(scope, source, () => {}));
+  await advance(t, 0);
+  assert.equal(getTimelineGallery(scope, sources[0]), undefined);
+  for (const [i, item] of [{ ...task, status: "failed" }, d.item, command(10).item,
+    photo("end", 11, "turn", "Last report").item].entries()) {
+    send({ seq: i + 8, event: { type: "timeline", turnId: "turn", item } });
+  }
+  await advance(t, 50);
+  assert.deepEqual(getTimelineGallery(scope, sources[0])?.tools, {
+    turnId: "turn", commands: 2, others: 0, failed: 1, rows: ["a", 1, "b", 1, "report"],
+  });
+  assert.deepEqual(getTimelineGallery(scope, sources[2])?.tools, {
+    turnId: "turn", commands: 2, others: 0, failed: 0, rows: ["c", 1, "d", 1, "end"],
+  });
+  stops.forEach(stop => stop());
+  release();
+});
+
 test("a refreshed long turn replaces the running projection of a late command", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const agentId = "late-command-refresh";
@@ -804,13 +971,15 @@ test("a collapsed final gallery follows projected tool order even when a command
   release();
 });
 
-test("a gallery stops at messages, notices, incomplete or failed work and ambiguous turns", async () => {
+test("a gallery stops at messages, notices, incomplete or special work and ambiguous turns", async () => {
   const tool = command(2);
   const boundaries = {
     ...Object.fromEntries(["user_message", "tool_call", "reasoning", "plugin", "notification", "compaction", "error", "assistant_message"]
       .map(type => [type, { ...photo("between", 2), item: { type, text: "caption" } }])),
     running: command(2, 2, "running"),
-    failed: command(2, 2, "failed"),
+    permission: command(2, 2, "failed", "ask_permission"),
+    special: { ...tool, item: { ...tool.item, detail: { type: "permission_request" } } },
+    plan: command(2, 2, "completed", "plan"),
     canceled: command(2, 2, "canceled"),
     trigger: command(2, 2, "completed", "agent_finished"),
     agent: command(2, 2, "completed", "agent_message"),
@@ -836,7 +1005,7 @@ test("a gallery stops at messages, notices, incomplete or failed work and ambigu
   }
 });
 
-test("live galleries cross matching tool updates only after completion and split again on failure", async t => {
+test("live galleries cross only matching terminal updates and count a failed call once", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let send!: (message: unknown) => void;
   const scope = "live-gallery-tools";
@@ -870,8 +1039,13 @@ test("live galleries cross matching tool updates only after completion and split
   }, "a running event and its completion count as one command");
   tool(5, "failed", "two");
   await advance(t, 50);
+  assert.equal(group()?.images.length, 3);
+  assert.equal(group()?.tools?.failed, 1);
+  assert.equal(group()?.tools?.commands, 2);
+  assert.equal(getTimelineGallery(scope, rows[2]), group());
+  tool(5, "canceled", "two");
+  await advance(t, 50);
   assert.equal(group()?.images.length, 2);
-  assert.equal(group()?.tools?.failed, 1, "a failure splits the galleries but remains in the summary");
   assert.equal(getTimelineGallery(scope, rows[2]), undefined);
   stop.forEach(dispose => dispose());
   release();

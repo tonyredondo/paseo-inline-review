@@ -590,14 +590,16 @@ test("a gallery opened mid-command correlates only its outstanding calls across 
     const entries = [image, step(2, "completed", "provider-old"), step(3, "running", "provider-one"),
       step(4, "running", "provider-two")];
     const page = projectHistory({ agentId: "a", epoch: "e", startCursor: null, hasOlder: false, entries }, "cards", undefined, true);
-    for (const { seqEnd: seq, item } of [step(5, "failed", "provider-two"), step(6, "completed", "provider-one")]) {
+    for (const { seqEnd: seq, item } of [reply(5, "Finished report"), step(6, "failed", "provider-two"),
+      reply(7, "![two](/two.png)"), step(8, "running", "provider-one"), step(9, "completed", "provider-one")]) {
       emit({ agentId: "a", seq, epoch: "e", event: { type: "timeline", turnId: "t", item } });
     }
     t.mock.timers.tick(50);
     const [, old, one, two] = page.entries.map(row => row.item.callId);
     assert.equal(old, undefined);
     assert.ok(one && two && one !== two);
-    assert.deepEqual(received.flatMap(event => event.batch ?? []).map(row => row.item?.callId), [two, one]);
+    assert.deepEqual(received.flatMap(event => event.batch ?? []).map(row => row.item?.callId),
+      [undefined, two, undefined, one, one]);
     assert.doesNotMatch(JSON.stringify([page, received]), /provider-/);
   } finally { controller.abort(); await running; }
 });
@@ -979,6 +981,22 @@ test("card snapshots keep nonzero shell exits out of successful runs without sen
   }
 });
 
+test("card projection preserves hidden gallery boundaries without sending error or permission data", () => {
+  const entries = [
+    { status: "failed", error: { message: "private" }, detail: { type: "shell", exitCode: 1 } },
+    { status: "failed", detail: { type: "permission_request", message: "private" } },
+    { status: "completed", error: "private" },
+    { status: "completed", detail: { type: "plan", text: "private" } },
+    { status: "completed", detail: { type: "shell", exitCode: 1 } },
+  ].map((item, i) => ({ seqEnd: i + 1, item: { type: "tool_call", name: "example", ...item } }));
+  for (const compact of [false, true]) {
+    const raw = projectHistory({ agentId: "a", epoch: "e", startCursor: null, hasOlder: false, entries }, "cards", undefined, compact);
+    const page = historyPageRpc.output.parse(raw);
+    assert.deepEqual(page.entries.map(row => row.item.galleryBarrier), [undefined, true, true, true, undefined]);
+    assert.doesNotMatch(JSON.stringify(raw), /private|permission_request|exitCode/);
+  }
+});
+
 test("Resume keeps a terminal tool failure without transmitting command data or stale attempts", async () => {
   const failed = (seq: number, turnId = "build"): Entry => ({ ...tool(seq), turnId, timestamp: "now",
     item: { type: "tool_call", status: "failed", name: "private command", text: "private details" } });
@@ -1043,6 +1061,26 @@ test("the on-demand question index returns bounded previews, reviews and photos 
   assert.equal((await read({ seq: 47, epoch: "other" })).staleCursor, true);
 });
 
+test("Resume groups photos across recovered failures on either side of a page boundary", async () => {
+  const { groupReaderRows } = await import("../client/reader-tools.ts");
+  const photo = (seq: number) => ({ turnId: "demo", seqEnd: seq,
+    item: { type: "assistant_message", text: "![Same](./same.png)", messageId: "pic" + seq } });
+  const fail = (seq: number) => ({ seqEnd: seq, turnId: "demo",
+    item: { type: "tool_call", status: "failed", name: "shell", error: { message: "private" } } });
+  const sequence = [prompt(1, "Show me"), photo(2), fail(3), photo(4), fail(5),
+    ...Array.from({ length: 199 }, (_, i) => ({ ...tool(6 + i), turnId: "demo" })), photo(205), fail(206)];
+  for (const raw of [true, false]) {
+    const { source } = history(sequence);
+    const block = await createResumeSearch(raw ? source : { refetch: () => readerHost(source).first([]) }, "a").read();
+    assert.equal(block.kind, "ready");
+    const rows = groupReaderRows(block.rows);
+    assert.deepEqual(rows.map(row => row.kind), ["user", "reply", "failure"]);
+    assert.equal(rows[1].gallery?.images.length, 3);
+    assert.equal(rows[1].gallery?.anchor(2)?.galleryId, "pic205");
+    assert.equal(rows[2].seq, 206);
+  }
+});
+
 test("Resume groups seven images over successful tools and retains exact local anchors and barriers", async () => {
   const { groupReaderRows, visibleInResults } = await import("../client/reader-tools.ts");
   const photo = (seq: number, turnId = "demo"): Entry => ({ turnId, seqEnd: seq,
@@ -1064,7 +1102,8 @@ test("Resume groups seven images over successful tools and retains exact local a
     assert.deepEqual(visibleInResults(cells, block.rows), cells);
   }
   for (const separator of [
-    { ...tool(3), item: { type: "tool_call", status: "failed" } },
+    { ...tool(3), item: { type: "tool_call", status: "canceled" } },
+    { ...tool(3), item: { type: "tool_call", status: "failed", name: "ask_permission" } },
     { ...tool(3), item: { type: "tool_call", status: "running" } },
     { ...tool(3), item: { type: "notice" } },
     { ...tool(3), item: { type: "tool_call", status: "completed", agentMessage: { event: "finished" } } },
